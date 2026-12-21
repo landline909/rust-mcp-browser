@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
@@ -142,6 +143,55 @@ pub fn default_profile_dir() -> PathBuf {
     std::env::temp_dir().join("rust-mcp-browser").join("profile")
 }
 
+
+/// If `RMB_CDP_WS` (full browser websocket URL) or `RMB_CDP_PORT` is set, attach to an already
+/// running Chromium/CEF browser instead of launching a new one. This is how the MCP server drives
+/// our own `rmb-shell` (CEF) window.
+async fn attach_target() -> Result<Option<String>> {
+    if let Ok(ws) = std::env::var("RMB_CDP_WS") {
+        let ws = ws.trim();
+        if !ws.is_empty() {
+            return Ok(Some(ws.to_string()));
+        }
+    }
+    if let Ok(port) = std::env::var("RMB_CDP_PORT") {
+        let port = port.trim();
+        if !port.is_empty() {
+            let port: u16 = port
+                .parse()
+                .with_context(|| format!("invalid RMB_CDP_PORT: {port}"))?;
+            return Ok(Some(resolve_browser_ws(port).await?));
+        }
+    }
+    Ok(None)
+}
+
+async fn resolve_browser_ws(port: u16) -> Result<String> {
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(&addr))
+        .await
+        .map_err(|_| anyhow!("timed out connecting to CDP port {port}"))?
+        .with_context(|| format!("connect to CDP port {port} (is rmb-shell running?)"))?;
+    let req = format!(
+        "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    // Some embedded Chromium builds keep the HTTP connection open; do not wait forever.
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut buf)).await;
+    let text = String::from_utf8_lossy(&buf);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(text.as_ref());
+    let v: Value = serde_json::from_str(body.trim())
+        .with_context(|| format!("unexpected /json/version response on port {port}"))?;
+    v.get("webSocketDebuggerUrl")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow!("no webSocketDebuggerUrl from CDP port {port}"))
+}
+
 fn find_browser() -> Result<PathBuf> {
     if let Ok(p) = std::env::var("RMB_BROWSER_PATH") {
         let p = PathBuf::from(p.trim());
@@ -265,12 +315,23 @@ impl BrowserSession {
         if !headless {
             builder = builder.with_head();
         }
-        let config = builder
-            .build()
-            .map_err(|e| anyhow!("invalid browser config: {e}"))?;
-        let (browser, mut handler) = Browser::launch(config)
-            .await
-            .with_context(|| format!("launch browser {}", exe.display()))?;
+        let mut attached = false;
+        let (mut browser, mut handler, via) = if let Some(ws) = attach_target().await? {
+            let (browser, handler) = Browser::connect(ws.as_str())
+                .await
+                .with_context(|| format!("attach to existing browser at {ws}"))?;
+            eprintln!("[rust-mcp-browser] connected via CDP: {ws}");
+            attached = true;
+            (browser, handler, format!("attached to {ws}"))
+        } else {
+            let config = builder
+                .build()
+                .map_err(|e| anyhow!("invalid browser config: {e}"))?;
+            let (browser, handler) = Browser::launch(config)
+                .await
+                .with_context(|| format!("launch browser {}", exe.display()))?;
+            (browser, handler, format!("launched {}", exe.display()))
+        };
         let handler_task = tokio::spawn(async move {
             while let Some(item) = handler.next().await {
                 if item.is_err() {
@@ -278,13 +339,31 @@ impl BrowserSession {
                 }
             }
         });
+        if attached {
+            // `connect` does not enumerate targets that already existed; ask for them explicitly
+            // (needed for CEF, which may not emit targetCreated for pre-existing tabs).
+            match browser.fetch_targets().await {
+                Ok(t) => eprintln!("[rust-mcp-browser] fetched {} target(s) from attached browser", t.len()),
+                Err(e) => eprintln!("[rust-mcp-browser] fetch_targets failed: {e:#}"),
+            }
+        }
         let mut tabs = browser.pages().await.unwrap_or_default();
+        if attached && tabs.is_empty() {
+            // Attaching to each discovered target happens asynchronously; give CEF a moment to
+            // report attachedToTarget before enumerating pages.
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                tabs = browser.pages().await.unwrap_or_default();
+                if !tabs.is_empty() {
+                    break;
+                }
+            }
+        }
         if tabs.is_empty() {
             tabs.push(browser.new_page("about:blank").await.context("open first tab")?);
         }
         eprintln!(
-            "[rust-mcp-browser] launched {} with {} tab(s), profile {}",
-            exe.display(),
+            "[rust-mcp-browser] {via} with {} tab(s), profile {}",
             tabs.len(),
             profile.display()
         );

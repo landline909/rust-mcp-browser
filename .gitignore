@@ -4,3 +4,5 @@
 /.smoke-profile
 /tests/out
 *.pdb
+/shell/target
+/shell/dist

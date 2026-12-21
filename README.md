@@ -2,7 +2,9 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-> 当前是 **P0 驱动层**（无自研浏览器壳）。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（多标签 / Space 隔离）→ P2 书签 / 密码库 / 扩展。
+> 状态：**P0 驱动层已完成**；**P1 CEF 自发浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页并暴露 CDP（端口 9222）。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（多标签 / Space 隔离）→ P2 书签 / 密码库 / 扩展。
+>
+> 仓库：<https://github.com/landline909/rust-mcp-browser>
 
 ## 工具
 
@@ -25,6 +27,20 @@
 | `RMB_BROWSER_PATH` | 指定浏览器可执行文件；不设时自动找 Edge / Chrome / Chromium |
 | `RMB_USER_DATA_DIR` | 浏览器 profile 目录，默认 `%LOCALAPPDATA%\rust-mcp-browser\profile`（Windows）或 `~/.local/share/rust-mcp-browser/profile`（Linux） |
 | `RMB_HEADLESS` | `1`/`true` 无头运行；默认有头（可见窗口） |
+| `RMB_CDP_PORT` | 实验性：附着到已运行的浏览器/`rmb-shell` 的 CDP 端口（如 `9222`），不再自己启动浏览器 |
+| `RMB_CDP_WS` | 实验性：直接给出浏览器级 CDP WebSocket 地址（优先于 `RMB_CDP_PORT`） |
+
+## P1：CEF 自发浏览器外壳（`shell/`）
+
+`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800）、加载 `--url=`（默认 example.com）、把弹窗放进新窗口，并同步页面标题；同时在 `127.0.0.1:9222` 暴露标准 CDP 接口。
+
+```sh
+cd shell && cargo build --release
+./rmb-shell.exe --url=https://example.com/
+curl http://127.0.0.1:9222/json/version
+```
+
+然后把 MCP 服务指向它：`RMB_CDP_PORT=9222 rust-mcp-browser.exe`。详细构建/运行时文件复制说明见 [`shell/README.md`](shell/README.md)。（附着模式目前能连上并枚举标签；在 CEF 里执行页面级命令仍在调试。）
 
 ## 构建
 

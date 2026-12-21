@@ -1,0 +1,48 @@
+# rmb-shell (P1)
+
+A minimal native browser window built on **Chromium Embedded Framework (CEF 158)** with a Rust host, written as the self-hosted shell for `rust-mcp-browser`.
+
+What it does today:
+
+- Opens a native top-level window (CEF Views, 1280x800) and loads `--url=` (default `https://example.com/`).
+- Opens `target=_blank` / `window.open` popups in their own top-level windows.
+- Updates the window title from the page title.
+- Accepts `--url=...`, `RMB_REMOTE_DEBUG_PORT` (default `9222`) and `RMB_USER_DATA_DIR` (default `<exe dir>/rmb-shell-data`).
+- Exposes a standard Chrome DevTools (CDP) endpoint on `http://127.0.0.1:9222` (`/json/version`, `/json/list`, browser/page WebSockets).
+
+## Usage
+
+```sh
+rmb-shell.exe --url=https://example.com/
+# in another terminal:
+curl http://127.0.0.1:9222/json/version
+```
+
+The MCP server can attach to it with `RMB_CDP_PORT=9222` (or a full `RMB_CDP_WS=ws://...` URL) instead of launching its own browser. Attach mode is experimental: connecting and enumerating tabs works; page commands against CEF are still being stabilised.
+
+## Build (Windows)
+
+CEF's Rust bindings need the C++ `libcef_dll_wrapper` (CMake + MSVC ABI). Requirements:
+
+- Rust (stable), a compiler/linker for `x86_64-pc-windows-msvc` (Visual Studio Build Tools, or `cargo-xwin` with LLVM tools);
+- CMake + Ninja (or Visual Studio generator);
+- CEF binary distribution 158.0.7 (downloaded automatically by `cef-dll-sys`'s build script).
+
+```sh
+cd shell
+cargo build --release
+```
+
+On success, `cef-dll-sys` leaves the CEF runtime in
+`target/<triple>/release/build/cef-dll-sys-*/out/cef_windows_x86_64/`.
+Copy the runtime files next to `rmb-shell.exe`:
+
+```
+libcef.dll  chrome_elf.dll  *.pak  icudtl.dat  v8_context_snapshot.bin
+locales/  vk_swiftshader.dll  vk_swiftshader_icd.json  vulkan-1.dll
+d3dcompiler_47.dll  dxcompiler.dll
+```
+
+Then run `rmb-shell.exe`.
+
+> Note: the sandbox is disabled (`no_sandbox: 1`) so the shell can launch without `bootstrap.exe`; run it as a normal desktop app.

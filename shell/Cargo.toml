@@ -1,0 +1,10 @@
+[package]
+name = "rmb-shell"
+version = "0.1.0"
+edition = "2021"
+description = "CEF-based native browser shell for rust-mcp-browser"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+cef = { version = "158.1.1", default-features = false }
