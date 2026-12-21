@@ -2,7 +2,7 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-> 状态：**P0 驱动层已完成**；**P1 CEF 自发浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页并暴露 CDP（端口 9222）。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（多标签 / Space 隔离）→ P2 书签 / 密码库 / 扩展。
+> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）并暴露 CDP（端口 9222），MCP 可完整驱动它。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 / Space 隔离）→ P2 书签 / 密码库 / 扩展。
 >
 > 仓库：<https://github.com/landline909/rust-mcp-browser>
 
@@ -32,7 +32,7 @@
 
 ## P1：CEF 自发浏览器外壳（`shell/`）
 
-`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800）、加载 `--url=`（默认 example.com）、把弹窗放进新窗口，并同步页面标题；同时在 `127.0.0.1:9222` 暴露标准 CDP 接口。
+`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800），带后退 / 前进 / 刷新按钮和地址栏（回车导航，裸域名自动补 `https://`，无协议内容走搜索，Esc 恢复当前网址，地址栏跟随页面导航自动更新），把弹窗放进新窗口，并同步页面标题；同时在 `127.0.0.1:9222` 暴露标准 CDP 接口。
 
 ```sh
 cd shell && cargo build --release

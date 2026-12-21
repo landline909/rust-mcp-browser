@@ -4,10 +4,11 @@ A minimal native browser window built on **Chromium Embedded Framework (CEF 158)
 
 What it does today:
 
-- Opens a native top-level window (CEF Views, 1280x800) and loads `--url=` (default `https://example.com/`).
-- Opens `target=_blank` / `window.open` popups in their own top-level windows.
+- Opens a native top-level window (CEF Views, 1280x800) with a browser toolbar: Back / Forward / Reload buttons and an address bar.
+- Address bar: type a URL (or search terms) and press Enter; `https://` is added automatically for hosts (`example.org` → `https://example.org/`), plain words fall back to a Bing search. Esc restores the current page URL. The bar follows navigation automatically (including CDP-driven navigation).
+- Opens `target=_blank` / `window.open` popups in their own top-level windows (no toolbar).
 - Updates the window title from the page title.
-- Accepts `--url=...`, `RMB_REMOTE_DEBUG_PORT` (default `9222`) and `RMB_USER_DATA_DIR` (default `<exe dir>/rmb-shell-data`).
+- Accepts `--url=...`, `RMB_REMOTE_DEBUG_PORT` (default `9222`), `RMB_USER_DATA_DIR` (default `<exe dir>/rmb-shell-data`) and `RMB_DEBUG_KEYS=1` (log address-bar key events).
 - Exposes a standard Chrome DevTools (CDP) endpoint on `http://127.0.0.1:9222` (`/json/version`, `/json/list`, browser/page WebSockets).
 
 ## Usage
