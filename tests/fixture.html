@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>RMB Fixture</title>
+</head>
+<body>
+  <h1>Rust MCP Browser fixture</h1>
+  <form id="f" onsubmit="return false">
+    <label for="name">Name</label>
+    <input id="name" name="name" placeholder="Your name">
+    <button id="go" type="button"
+      onclick="document.getElementById('out').textContent = document.getElementById('name').value">Greet</button>
+  </form>
+  <p id="out"></p>
+  <a id="link" href="https://example.com/">Example link</a>
+  <div style="height: 2000px">spacer</div>
+</body>
+</html>

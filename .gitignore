@@ -1,0 +1,6 @@
+/target
+/build.log
+/release-build.log
+/.smoke-profile
+/tests/out
+*.pdb

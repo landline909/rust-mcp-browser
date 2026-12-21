@@ -1,0 +1,505 @@
+use anyhow::{anyhow, Context, Result};
+use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
+use chromiumoxide::layout::Point;
+use chromiumoxide::page::{Page, ScreenshotParams};
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+pub enum Action {
+    Click { target: String },
+    Fill { target: String, text: String },
+    Scroll { dx: f64, dy: f64 },
+    Wait { ms: u64 },
+}
+
+struct State {
+    browser: Browser,
+    handler_task: JoinHandle<()>,
+    tabs: Vec<Page>,
+    active: usize,
+}
+
+#[derive(Clone)]
+pub struct BrowserSession {
+    state: Arc<Mutex<Option<State>>>,
+    profile_dir: PathBuf,
+}
+
+const SNAPSHOT_JS: &str = r#"(() => {
+  const MAX = __MAX__;
+  const els = new Map();
+  globalThis.__rmbEls = els;
+  const clean = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+  const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="combobox"],[role="tab"],[contenteditable="true"],[onclick]';
+  const nodes = Array.from(document.querySelectorAll(selector));
+  const items = [];
+  for (const el of nodes) {
+    if (items.length >= MAX) break;
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'input' && type === 'hidden') continue;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none') continue;
+    let label = '';
+    if (tag === 'input' || tag === 'textarea') {
+      if (type === 'submit' || type === 'button' || type === 'reset') label = el.value || '';
+      else label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '';
+    } else if (tag === 'select') {
+      label = el.getAttribute('aria-label') || el.getAttribute('name') || '';
+    } else {
+      label = el.getAttribute('aria-label') || el.innerText || el.textContent || '';
+    }
+    label = clean(label).slice(0, 80);
+    const ref = 'e' + (items.length + 1);
+    els.set(ref, el);
+    const item = { ref: ref, tag: tag };
+    if (type) item.type = type;
+    if (label) item.text = label;
+    if (el.id) item.id = el.id;
+    if (tag === 'a' && el.getAttribute('href')) item.href = el.getAttribute('href').slice(0, 160);
+    if ((tag === 'input' || tag === 'textarea') && el.value) item.value = clean(el.value).slice(0, 80);
+    items.push(item);
+  }
+  const text = clean(document.body ? document.body.innerText : '').slice(0, 2000);
+  return { title: document.title, url: location.href, count: items.length, elements: items, text: text };
+})()"#;
+
+const CLICK_JS: &str = r#"(() => {
+  const t = __TARGET__;
+  const el = /^e\d+$/.test(t) && globalThis.__rmbEls ? globalThis.__rmbEls.get(t) : document.querySelector(t);
+  if (!el) return { ok: false, error: 'element not found: ' + t };
+  el.scrollIntoView({ block: 'center', inline: 'center' });
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return { ok: false, error: 'element is not visible: ' + t };
+  return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+})()"#;
+
+const FILL_JS: &str = r#"(() => {
+  const t = __TARGET__;
+  const text = __TEXT__;
+  const el = /^e\d+$/.test(t) && globalThis.__rmbEls ? globalThis.__rmbEls.get(t) : document.querySelector(t);
+  if (!el) return { ok: false, error: 'element not found: ' + t };
+  el.scrollIntoView({ block: 'center', inline: 'center' });
+  el.focus();
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'input' || tag === 'textarea') {
+    const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (!setter) return { ok: false, error: 'cannot set value on ' + tag };
+    setter.call(el, text);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { ok: true, value: el.value };
+  }
+  if (el.isContentEditable) {
+    el.innerText = text;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return { ok: true };
+  }
+  return { ok: false, error: 'element is not fillable: ' + tag };
+})()"#;
+
+fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+pub fn default_profile_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("RMB_USER_DATA_DIR") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if cfg!(target_os = "windows") {
+        if let Ok(l) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(l).join("rust-mcp-browser").join("profile");
+        }
+    }
+    if cfg!(target_os = "macos") {
+        if let Ok(h) = std::env::var("HOME") {
+            return PathBuf::from(h)
+                .join("Library/Application Support/rust-mcp-browser/profile");
+        }
+    }
+    if let Ok(x) = std::env::var("XDG_DATA_HOME") {
+        if !x.trim().is_empty() {
+            return PathBuf::from(x).join("rust-mcp-browser/profile");
+        }
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        return PathBuf::from(h).join(".local/share/rust-mcp-browser/profile");
+    }
+    std::env::temp_dir().join("rust-mcp-browser").join("profile")
+}
+
+fn find_browser() -> Result<PathBuf> {
+    if let Ok(p) = std::env::var("RMB_BROWSER_PATH") {
+        let p = PathBuf::from(p.trim());
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(anyhow!(
+            "RMB_BROWSER_PATH does not point to a file: {}",
+            p.display()
+        ));
+    }
+    let candidates: Vec<PathBuf> = if cfg!(target_os = "windows") {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
+        let pf86 =
+            std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| "C:\\Program Files (x86)".into());
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        vec![
+            PathBuf::from(&pf86).join("Microsoft\\Edge\\Application\\msedge.exe"),
+            PathBuf::from(&pf).join("Microsoft\\Edge\\Application\\msedge.exe"),
+            PathBuf::from(&pf).join("Google\\Chrome\\Application\\chrome.exe"),
+            PathBuf::from(&pf86).join("Google\\Chrome\\Application\\chrome.exe"),
+            PathBuf::from(&local).join("Google\\Chrome\\Application\\chrome.exe"),
+            PathBuf::from(&local).join("Chromium\\Application\\chrome.exe"),
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec![
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        ]
+    } else {
+        let mut found = Vec::new();
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                for name in [
+                    "google-chrome",
+                    "google-chrome-stable",
+                    "chromium",
+                    "chromium-browser",
+                    "microsoft-edge",
+                ] {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        found.push(candidate);
+                    }
+                }
+            }
+        }
+        found
+    };
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            anyhow!("no Chromium-based browser found; set RMB_BROWSER_PATH to chrome/msedge/chromium")
+        })
+}
+
+fn normalize_url(input: &str) -> Result<String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(anyhow!("url is empty"));
+    }
+    if let Some((scheme, _)) = s.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        if matches!(scheme.as_str(), "http" | "https" | "file") {
+            return Ok(s.to_string());
+        }
+        return Err(anyhow!("unsupported URL scheme: {scheme} (use http/https/file/about/data)"));
+    }
+    let lower = s.to_ascii_lowercase();
+    for prefix in ["about:", "data:", "file:"] {
+        if lower.starts_with(prefix) {
+            return Ok(s.to_string());
+        }
+    }
+    Ok(format!("https://{s}"))
+}
+
+async fn eval_value(page: &Page, js: &str) -> Result<Value> {
+    let res = page
+        .evaluate(js)
+        .await
+        .context("page.evaluate failed (is the page loaded and scriptable?)")?;
+    Ok(res.value().cloned().unwrap_or(Value::Null))
+}
+
+async fn page_title(page: &Page) -> String {
+    page.evaluate("document.title")
+        .await
+        .ok()
+        .and_then(|r| r.value().and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+impl BrowserSession {
+    pub fn new(profile_dir: PathBuf) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(None)),
+            profile_dir,
+        }
+    }
+
+    async fn ensure_started(&self) -> Result<()> {
+        let mut guard = self.state.lock().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let profile = &self.profile_dir;
+        std::fs::create_dir_all(profile)
+            .with_context(|| format!("create profile dir {}", profile.display()))?;
+        let exe = find_browser()?;
+        let mut builder = BrowserConfig::builder()
+            .chrome_executable(&exe)
+            .user_data_dir(profile)
+            .window_size(1280, 900)
+            .arg("--no-default-browser-check");
+        let headless = std::env::var("RMB_HEADLESS")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false);
+        if !headless {
+            builder = builder.with_head();
+        }
+        let config = builder
+            .build()
+            .map_err(|e| anyhow!("invalid browser config: {e}"))?;
+        let (browser, mut handler) = Browser::launch(config)
+            .await
+            .with_context(|| format!("launch browser {}", exe.display()))?;
+        let handler_task = tokio::spawn(async move {
+            while let Some(item) = handler.next().await {
+                if item.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut tabs = browser.pages().await.unwrap_or_default();
+        if tabs.is_empty() {
+            tabs.push(browser.new_page("about:blank").await.context("open first tab")?);
+        }
+        eprintln!(
+            "[rust-mcp-browser] launched {} with {} tab(s), profile {}",
+            exe.display(),
+            tabs.len(),
+            profile.display()
+        );
+        *guard = Some(State {
+            browser,
+            handler_task,
+            tabs,
+            active: 0,
+        });
+        Ok(())
+    }
+
+    async fn active_page(&self) -> Result<(usize, Page)> {
+        self.ensure_started().await?;
+        let guard = self.state.lock().await;
+        let st = guard.as_ref().ok_or_else(|| anyhow!("browser state missing"))?;
+        let idx = st.active;
+        let page = st
+            .tabs
+            .get(idx)
+            .ok_or_else(|| anyhow!("no active tab"))?
+            .clone();
+        Ok((idx, page))
+    }
+
+    pub async fn open(&self, url: &str, new_tab: bool, wait_ms: Option<u64>) -> Result<Value> {
+        let url = normalize_url(url)?;
+        self.ensure_started().await?;
+        let mut guard = self.state.lock().await;
+        let st = guard.as_mut().ok_or_else(|| anyhow!("browser state missing"))?;
+        if new_tab || st.tabs.is_empty() {
+            let page = st.browser.new_page("about:blank").await.context("open new tab")?;
+            st.tabs.push(page);
+            st.active = st.tabs.len() - 1;
+        }
+        let idx = st.active;
+        let page = st.tabs[idx].clone();
+        page.goto(url.as_str())
+            .await
+            .with_context(|| format!("navigate to {url}"))?;
+        tokio::time::sleep(Duration::from_millis(wait_ms.unwrap_or(400).min(30_000))).await;
+        let url_now = page.url().await.ok().flatten().unwrap_or_default();
+        let title = page_title(&page).await;
+        Ok(json!({ "tab": idx, "url": url_now, "title": title }))
+    }
+
+    pub async fn snapshot(&self, max_elements: usize) -> Result<Value> {
+        let (_idx, page) = self.active_page().await?;
+        let js = SNAPSHOT_JS.replace("__MAX__", &max_elements.clamp(1, 300).to_string());
+        eval_value(&page, &js).await
+    }
+
+    pub async fn eval(&self, expression: &str) -> Result<Value> {
+        let (_idx, page) = self.active_page().await?;
+        eval_value(&page, expression).await
+    }
+
+    pub async fn screenshot(&self, path: Option<&str>, full_page: bool) -> Result<Value> {
+        let (_idx, page) = self.active_page().await?;
+        let params = ScreenshotParams::builder()
+            .format(CaptureScreenshotFormat::Png)
+            .full_page(full_page)
+            .build();
+        let bytes = page.screenshot(params).await.context("take screenshot")?;
+        let path_buf = match path {
+            Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+            _ => std::env::temp_dir().join(format!("rmb-screenshot-{}.png", unix_millis())),
+        };
+        if let Some(parent) = path_buf.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).ok();
+            }
+        }
+        std::fs::write(&path_buf, &bytes)
+            .with_context(|| format!("write screenshot {}", path_buf.display()))?;
+        Ok(json!({
+            "path": path_buf.display().to_string(),
+            "bytes": bytes.len(),
+            "full_page": full_page
+        }))
+    }
+
+    pub async fn act(&self, actions: &[Action]) -> Result<Value> {
+        self.ensure_started().await?;
+        let mut guard = self.state.lock().await;
+        let st = guard.as_mut().ok_or_else(|| anyhow!("browser state missing"))?;
+        let idx = st.active;
+        let page = st
+            .tabs
+            .get(idx)
+            .ok_or_else(|| anyhow!("no active tab"))?
+            .clone();
+        let mut done = Vec::new();
+        for (i, action) in actions.iter().enumerate() {
+            match action {
+                Action::Wait { ms } => {
+                    tokio::time::sleep(Duration::from_millis((*ms).min(60_000))).await;
+                    done.push(json!({ "step": i, "op": "wait", "ok": true }));
+                }
+                Action::Scroll { dx, dy } => {
+                    let js = format!(
+                        "(() => {{ window.scrollBy({dx}, {dy}); return {{ x: window.scrollX, y: window.scrollY }}; }})()"
+                    );
+                    let v = eval_value(&page, &js).await?;
+                    done.push(json!({ "step": i, "op": "scroll", "ok": true, "position": v }));
+                }
+                Action::Click { target } => {
+                    let js = CLICK_JS.replace("__TARGET__", &serde_json::to_string(target)?);
+                    let v = eval_value(&page, &js).await?;
+                    if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
+                        return Err(anyhow!("step {i} click failed: {v}"));
+                    }
+                    let x = v
+                        .get("x")
+                        .and_then(|n| n.as_f64())
+                        .ok_or_else(|| anyhow!("step {i}: click point missing x"))?;
+                    let y = v
+                        .get("y")
+                        .and_then(|n| n.as_f64())
+                        .ok_or_else(|| anyhow!("step {i}: click point missing y"))?;
+                    page.click(Point::new(x, y))
+                        .await
+                        .with_context(|| format!("step {i} mouse click at ({x}, {y})"))?;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    done.push(json!({ "step": i, "op": "click", "ok": true, "target": target }));
+                }
+                Action::Fill { target, text } => {
+                    let js = FILL_JS
+                        .replace("__TARGET__", &serde_json::to_string(target)?)
+                        .replace("__TEXT__", &serde_json::to_string(text)?);
+                    let v = eval_value(&page, &js).await?;
+                    if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
+                        return Err(anyhow!("step {i} fill failed: {v}"));
+                    }
+                    done.push(json!({ "step": i, "op": "fill", "ok": true, "target": target }));
+                }
+            }
+        }
+        let url_now = page.url().await.ok().flatten().unwrap_or_default();
+        let title = page_title(&page).await;
+        Ok(json!({ "steps": done, "url": url_now, "title": title }))
+    }
+
+    pub async fn tabs(&self, op: &str, index: Option<usize>, url: Option<&str>) -> Result<Value> {
+        self.ensure_started().await?;
+        let mut guard = self.state.lock().await;
+        let st = guard.as_mut().ok_or_else(|| anyhow!("browser state missing"))?;
+        match op {
+            "list" => {
+                let mut out = Vec::new();
+                for (i, page) in st.tabs.iter().enumerate() {
+                    out.push(json!({
+                        "index": i,
+                        "active": i == st.active,
+                        "url": page.url().await.ok().flatten().unwrap_or_default(),
+                        "title": page_title(page).await,
+                    }));
+                }
+                Ok(json!({ "tabs": out }))
+            }
+            "new" => {
+                let page = st.browser.new_page("about:blank").await.context("open new tab")?;
+                st.tabs.push(page);
+                let new_idx = st.tabs.len() - 1;
+                st.active = new_idx;
+                if let Some(u) = url {
+                    let u = normalize_url(u)?;
+                    let page = st.tabs[new_idx].clone();
+                    page.goto(u.as_str())
+                        .await
+                        .with_context(|| format!("navigate to {u}"))?;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                Ok(json!({ "tab": new_idx }))
+            }
+            "switch" => {
+                let i = index.ok_or_else(|| anyhow!("index is required for switch"))?;
+                if i >= st.tabs.len() {
+                    return Err(anyhow!("tab index {i} out of range (0..{})", st.tabs.len()));
+                }
+                st.active = i;
+                let page = st.tabs[i].clone();
+                page.bring_to_front().await.ok();
+                let url_now = page.url().await.ok().flatten().unwrap_or_default();
+                let title = page_title(&page).await;
+                Ok(json!({ "tab": i, "url": url_now, "title": title }))
+            }
+            "close" => {
+                if st.tabs.len() <= 1 {
+                    return Err(anyhow!("refusing to close the last tab"));
+                }
+                let i = index.unwrap_or(st.active);
+                if i >= st.tabs.len() {
+                    return Err(anyhow!("tab index {i} out of range (0..{})", st.tabs.len()));
+                }
+                let page = st.tabs.remove(i);
+                page.close().await.ok();
+                if st.active >= st.tabs.len() {
+                    st.active = st.tabs.len() - 1;
+                } else if i < st.active {
+                    st.active -= 1;
+                }
+                Ok(json!({ "closed": i, "active": st.active }))
+            }
+            other => Err(anyhow!(
+                "unknown tabs op: {other} (expected list|new|switch|close)"
+            )),
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let mut guard = self.state.lock().await;
+        if let Some(mut st) = guard.take() {
+            st.handler_task.abort();
+            let _ = st.browser.close().await;
+        }
+    }
+}

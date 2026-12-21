@@ -1,0 +1,17 @@
+[package]
+name = "rust-mcp-browser"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "MCP server that drives a local Chromium-based browser over CDP, written in Rust"
+license = "AGPL-3.0-or-later"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1.0.105"
+chromiumoxide = "0.9.1"
+futures-util = "0.3.34"
+rmcp = { version = "3.16.0", features = ["transport-io"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["full"] }
