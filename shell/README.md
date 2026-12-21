@@ -18,7 +18,7 @@ rmb-shell.exe --url=https://example.com/
 curl http://127.0.0.1:9222/json/version
 ```
 
-The MCP server can attach to it with `RMB_CDP_PORT=9222` (or a full `RMB_CDP_WS=ws://...` URL) instead of launching its own browser. Attach mode is experimental: connecting and enumerating tabs works; page commands against CEF are still being stabilised.
+The MCP server can attach to it with `RMB_CDP_PORT=9222` (or a full `RMB_CDP_WS=ws://...` URL) instead of launching its own browser. Attach mode uses the raw CDP client in `src/cdp.rs` and drives CEF tabs end to end (navigate / snapshot / click / fill / eval / screenshot / tabs); the whole `tests/smoke.py` suite passes against `rmb-shell`. The MCP server never closes a browser it did not launch.
 
 ## Build (Windows)
 

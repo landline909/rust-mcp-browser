@@ -1,4 +1,5 @@
 mod browser;
+mod cdp;
 
 use browser::{Action, BrowserSession};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};

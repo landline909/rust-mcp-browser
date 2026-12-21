@@ -27,8 +27,8 @@
 | `RMB_BROWSER_PATH` | 指定浏览器可执行文件；不设时自动找 Edge / Chrome / Chromium |
 | `RMB_USER_DATA_DIR` | 浏览器 profile 目录，默认 `%LOCALAPPDATA%\rust-mcp-browser\profile`（Windows）或 `~/.local/share/rust-mcp-browser/profile`（Linux） |
 | `RMB_HEADLESS` | `1`/`true` 无头运行；默认有头（可见窗口） |
-| `RMB_CDP_PORT` | 实验性：附着到已运行的浏览器/`rmb-shell` 的 CDP 端口（如 `9222`），不再自己启动浏览器 |
-| `RMB_CDP_WS` | 实验性：直接给出浏览器级 CDP WebSocket 地址（优先于 `RMB_CDP_PORT`） |
+| `RMB_CDP_PORT` | 附着到已运行的浏览器/`rmb-shell` 的 CDP 端口（如 `9222`），不再自己启动浏览器 |
+| `RMB_CDP_WS` | 直接给出浏览器级 CDP WebSocket 地址（优先于 `RMB_CDP_PORT`） |
 
 ## P1：CEF 自发浏览器外壳（`shell/`）
 
@@ -40,7 +40,9 @@ cd shell && cargo build --release
 curl http://127.0.0.1:9222/json/version
 ```
 
-然后把 MCP 服务指向它：`RMB_CDP_PORT=9222 rust-mcp-browser.exe`。详细构建/运行时文件复制说明见 [`shell/README.md`](shell/README.md)。（附着模式目前能连上并枚举标签；在 CEF 里执行页面级命令仍在调试。）
+然后把 MCP 服务指向它：`RMB_CDP_PORT=9222 rust-mcp-browser.exe`。详细构建/运行时文件复制说明见 [`shell/README.md`](shell/README.md)。
+
+附着模式（`RMB_CDP_PORT` / `RMB_CDP_WS`）不经过 chromiumoxide，改用自带的轻量 CDP 客户端（`src/cdp.rs`，单条浏览器级 WebSocket + `Target.attachToTarget { flatten: true }`），因此能完整驱动 CEF 里的页面：导航、快照、点击/填表、eval、截图、多标签都已在 `rmb-shell` 上通过冒烟测试，与默认启动模式等价。附着模式下退出服务不会关闭被附着的浏览器。
 
 ## 构建
 
@@ -80,6 +82,12 @@ python tests/smoke.py [target/debug/rust-mcp-browser.exe]
 
 会启动 MCP 进程 → `tools/list` → 在无头 Edge 打开 `tests/fixture.html` → 快照 / 填表 / 点击 / eval / 截图 / 滚动 / 标签页增删切换，任一断言失败即非零退出。`RMB_HEADLESS=0 python tests/smoke.py` 可验证有头模式。
 
+附着模式回归（先启动 `rmb-shell.exe`）：
+
+```bash
+RMB_CDP_PORT=9222 python tests/smoke.py target/release/rust-mcp-browser.exe
+```
+
 ## 已知限制（P0）
 
 - 未处理页面自己弹出的新窗口 / `target=_blank` 新标签；只管理 `browser_tabs` 创建的标签。
@@ -90,7 +98,7 @@ python tests/smoke.py [target/debug/rust-mcp-browser.exe]
 
 - 工具形态与调用循环参考了 ego / ego-browser 的 MCP 工作方式。
 - 传输层：[`rmcp`](https://crates.io/crates/rmcp)（官方 Rust MCP SDK）
-- 浏览器控制：[`chromiumoxide`](https://crates.io/crates/chromiumoxide)（CDP）
+- 浏览器控制：启动模式用 [`chromiumoxide`](https://crates.io/crates/chromiumoxide)（CDP）；附着模式用自带的轻量 CDP 客户端（`src/cdp.rs`，基于 `async-tungstenite` + `base64`）
 
 ## License
 

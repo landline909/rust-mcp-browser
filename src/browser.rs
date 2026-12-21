@@ -1,3 +1,4 @@
+use crate::cdp::{Attached, CdpClient, RawTab};
 use anyhow::{anyhow, Context, Result};
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
@@ -20,10 +21,120 @@ pub enum Action {
 }
 
 struct State {
-    browser: Browser,
-    handler_task: JoinHandle<()>,
-    tabs: Vec<Page>,
+    /// Set when we launched our own Chromium.
+    browser: Option<Browser>,
+    /// Set when attached to an external browser (e.g. our CEF `rmb-shell`).
+    raw: Option<Arc<CdpClient>>,
+    handler_task: Option<JoinHandle<()>>,
+    tabs: Vec<Tab>,
     active: usize,
+}
+
+#[derive(Clone)]
+enum Tab {
+    /// Tab driven by chromiumoxide (launch mode).
+    Ox(Page),
+    /// Tab driven by the raw CDP client (attach mode).
+    Raw(RawTab),
+}
+
+impl Tab {
+    async fn url(&self) -> String {
+        match self {
+            Tab::Ox(p) => p.url().await.ok().flatten().unwrap_or_default(),
+            Tab::Raw(t) => t.url().await,
+        }
+    }
+
+    async fn title(&self) -> String {
+        match self {
+            Tab::Ox(p) => page_title(p).await,
+            Tab::Raw(t) => t.title().await,
+        }
+    }
+
+    async fn goto(&self, url: &str) -> Result<()> {
+        match self {
+            Tab::Ox(p) => p
+                .goto(url)
+                .await
+                .with_context(|| format!("navigate to {url}"))
+                .map(|_| ()),
+            Tab::Raw(t) => t
+                .goto(url)
+                .await
+                .with_context(|| format!("navigate to {url}")),
+        }
+    }
+
+    async fn eval(&self, js: &str) -> Result<Value> {
+        match self {
+            Tab::Ox(p) => eval_value(p, js).await,
+            Tab::Raw(t) => t.eval(js).await,
+        }
+    }
+
+    async fn click(&self, x: f64, y: f64) -> Result<()> {
+        match self {
+            Tab::Ox(p) => p
+                .click(Point::new(x, y))
+                .await
+                .with_context(|| format!("mouse click at ({x}, {y})"))
+                .map(|_| ()),
+            Tab::Raw(t) => t
+                .click(x, y)
+                .await
+                .with_context(|| format!("mouse click at ({x}, {y})")),
+        }
+    }
+
+    async fn screenshot_png(&self, full_page: bool) -> Result<Vec<u8>> {
+        match self {
+            Tab::Ox(p) => {
+                let params = ScreenshotParams::builder()
+                    .format(CaptureScreenshotFormat::Png)
+                    .full_page(full_page)
+                    .build();
+                p.screenshot(params).await.context("take screenshot")
+            }
+            Tab::Raw(t) => t.screenshot(full_page).await.context("take screenshot"),
+        }
+    }
+
+    async fn bring_to_front(&self) {
+        match self {
+            Tab::Ox(p) => {
+                p.bring_to_front().await.ok();
+            }
+            Tab::Raw(t) => t.bring_to_front().await,
+        }
+    }
+
+    async fn close(&self) {
+        match self {
+            Tab::Ox(p) => {
+                p.clone().close().await.ok();
+            }
+            Tab::Raw(t) => {
+                t.close().await.ok();
+            }
+        }
+    }
+}
+
+async fn open_tab(st: &State, url: &str) -> Result<Tab> {
+    if let Some(b) = &st.browser {
+        Ok(Tab::Ox(b.new_page(url).await.context("open new tab")?))
+    } else if let Some(c) = &st.raw {
+        Ok(Tab::Raw(
+            Attached::new(c.clone())
+                .create_tab(url)
+                .await
+                .context("open new tab")?,
+        ))
+    } else {
+        Err(anyhow!("browser state missing"))
+    }
 }
 
 #[derive(Clone)]
@@ -303,6 +414,40 @@ impl BrowserSession {
         let profile = &self.profile_dir;
         std::fs::create_dir_all(profile)
             .with_context(|| format!("create profile dir {}", profile.display()))?;
+
+        if let Some(ws) = attach_target().await? {
+            let client = CdpClient::connect(&ws)
+                .await
+                .with_context(|| format!("attach to browser CDP at {ws}"))?;
+            eprintln!("[rust-mcp-browser] connected via CDP: {ws}");
+            let att = Attached::new(client.clone());
+            let mut tabs = Vec::new();
+            let target_ids = client.page_targets().await.context("list page targets")?;
+            for tid in &target_ids {
+                match att.attach(tid).await {
+                    Ok(t) => tabs.push(Tab::Raw(t)),
+                    Err(e) => eprintln!("[rust-mcp-browser] skip target {tid}: {e:#}"),
+                }
+            }
+            if tabs.is_empty() {
+                tabs.push(Tab::Raw(
+                    att.create_tab("about:blank").await.context("open first tab")?,
+                ));
+            }
+            eprintln!(
+                "[rust-mcp-browser] attached to {ws} with {} tab(s)",
+                tabs.len()
+            );
+            *guard = Some(State {
+                browser: None,
+                raw: Some(client),
+                handler_task: None,
+                tabs,
+                active: 0,
+            });
+            return Ok(());
+        }
+
         let exe = find_browser()?;
         let mut builder = BrowserConfig::builder()
             .chrome_executable(&exe)
@@ -315,23 +460,12 @@ impl BrowserSession {
         if !headless {
             builder = builder.with_head();
         }
-        let mut attached = false;
-        let (mut browser, mut handler, via) = if let Some(ws) = attach_target().await? {
-            let (browser, handler) = Browser::connect(ws.as_str())
-                .await
-                .with_context(|| format!("attach to existing browser at {ws}"))?;
-            eprintln!("[rust-mcp-browser] connected via CDP: {ws}");
-            attached = true;
-            (browser, handler, format!("attached to {ws}"))
-        } else {
-            let config = builder
-                .build()
-                .map_err(|e| anyhow!("invalid browser config: {e}"))?;
-            let (browser, handler) = Browser::launch(config)
-                .await
-                .with_context(|| format!("launch browser {}", exe.display()))?;
-            (browser, handler, format!("launched {}", exe.display()))
-        };
+        let config = builder
+            .build()
+            .map_err(|e| anyhow!("invalid browser config: {e}"))?;
+        let (browser, mut handler) = Browser::launch(config)
+            .await
+            .with_context(|| format!("launch browser {}", exe.display()))?;
         let handler_task = tokio::spawn(async move {
             while let Some(item) = handler.next().await {
                 if item.is_err() {
@@ -339,54 +473,42 @@ impl BrowserSession {
                 }
             }
         });
-        if attached {
-            // `connect` does not enumerate targets that already existed; ask for them explicitly
-            // (needed for CEF, which may not emit targetCreated for pre-existing tabs).
-            match browser.fetch_targets().await {
-                Ok(t) => eprintln!("[rust-mcp-browser] fetched {} target(s) from attached browser", t.len()),
-                Err(e) => eprintln!("[rust-mcp-browser] fetch_targets failed: {e:#}"),
-            }
-        }
-        let mut tabs = browser.pages().await.unwrap_or_default();
-        if attached && tabs.is_empty() {
-            // Attaching to each discovered target happens asynchronously; give CEF a moment to
-            // report attachedToTarget before enumerating pages.
-            for _ in 0..30 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                tabs = browser.pages().await.unwrap_or_default();
-                if !tabs.is_empty() {
-                    break;
-                }
-            }
-        }
+        let mut tabs: Vec<Tab> = browser
+            .pages()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(Tab::Ox)
+            .collect();
         if tabs.is_empty() {
-            tabs.push(browser.new_page("about:blank").await.context("open first tab")?);
+            tabs.push(Tab::Ox(
+                browser.new_page("about:blank").await.context("open first tab")?,
+            ));
         }
         eprintln!(
-            "[rust-mcp-browser] {via} with {} tab(s), profile {}",
+            "[rust-mcp-browser] launched {} with {} tab(s), profile {}",
+            exe.display(),
             tabs.len(),
             profile.display()
         );
         *guard = Some(State {
-            browser,
-            handler_task,
+            browser: Some(browser),
+            raw: None,
+            handler_task: Some(handler_task),
             tabs,
             active: 0,
         });
         Ok(())
     }
 
-    async fn active_page(&self) -> Result<(usize, Page)> {
+    async fn active_tab(&self) -> Result<Tab> {
         self.ensure_started().await?;
         let guard = self.state.lock().await;
         let st = guard.as_ref().ok_or_else(|| anyhow!("browser state missing"))?;
-        let idx = st.active;
-        let page = st
-            .tabs
-            .get(idx)
-            .ok_or_else(|| anyhow!("no active tab"))?
-            .clone();
-        Ok((idx, page))
+        st.tabs
+            .get(st.active)
+            .cloned()
+            .ok_or_else(|| anyhow!("no active tab"))
     }
 
     pub async fn open(&self, url: &str, new_tab: bool, wait_ms: Option<u64>) -> Result<Value> {
@@ -395,39 +517,35 @@ impl BrowserSession {
         let mut guard = self.state.lock().await;
         let st = guard.as_mut().ok_or_else(|| anyhow!("browser state missing"))?;
         if new_tab || st.tabs.is_empty() {
-            let page = st.browser.new_page("about:blank").await.context("open new tab")?;
-            st.tabs.push(page);
+            let tab = open_tab(st, "about:blank").await?;
+            st.tabs.push(tab);
             st.active = st.tabs.len() - 1;
         }
         let idx = st.active;
-        let page = st.tabs[idx].clone();
-        page.goto(url.as_str())
+        let tab = st.tabs[idx].clone();
+        tab.goto(url.as_str())
             .await
             .with_context(|| format!("navigate to {url}"))?;
         tokio::time::sleep(Duration::from_millis(wait_ms.unwrap_or(400).min(30_000))).await;
-        let url_now = page.url().await.ok().flatten().unwrap_or_default();
-        let title = page_title(&page).await;
+        let url_now = tab.url().await;
+        let title = tab.title().await;
         Ok(json!({ "tab": idx, "url": url_now, "title": title }))
     }
 
     pub async fn snapshot(&self, max_elements: usize) -> Result<Value> {
-        let (_idx, page) = self.active_page().await?;
+        let tab = self.active_tab().await?;
         let js = SNAPSHOT_JS.replace("__MAX__", &max_elements.clamp(1, 300).to_string());
-        eval_value(&page, &js).await
+        tab.eval(&js).await
     }
 
     pub async fn eval(&self, expression: &str) -> Result<Value> {
-        let (_idx, page) = self.active_page().await?;
-        eval_value(&page, expression).await
+        let tab = self.active_tab().await?;
+        tab.eval(expression).await
     }
 
     pub async fn screenshot(&self, path: Option<&str>, full_page: bool) -> Result<Value> {
-        let (_idx, page) = self.active_page().await?;
-        let params = ScreenshotParams::builder()
-            .format(CaptureScreenshotFormat::Png)
-            .full_page(full_page)
-            .build();
-        let bytes = page.screenshot(params).await.context("take screenshot")?;
+        let tab = self.active_tab().await?;
+        let bytes = tab.screenshot_png(full_page).await?;
         let path_buf = match path {
             Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
             _ => std::env::temp_dir().join(format!("rmb-screenshot-{}.png", unix_millis())),
@@ -447,15 +565,7 @@ impl BrowserSession {
     }
 
     pub async fn act(&self, actions: &[Action]) -> Result<Value> {
-        self.ensure_started().await?;
-        let mut guard = self.state.lock().await;
-        let st = guard.as_mut().ok_or_else(|| anyhow!("browser state missing"))?;
-        let idx = st.active;
-        let page = st
-            .tabs
-            .get(idx)
-            .ok_or_else(|| anyhow!("no active tab"))?
-            .clone();
+        let tab = self.active_tab().await?;
         let mut done = Vec::new();
         for (i, action) in actions.iter().enumerate() {
             match action {
@@ -467,12 +577,12 @@ impl BrowserSession {
                     let js = format!(
                         "(() => {{ window.scrollBy({dx}, {dy}); return {{ x: window.scrollX, y: window.scrollY }}; }})()"
                     );
-                    let v = eval_value(&page, &js).await?;
+                    let v = tab.eval(&js).await?;
                     done.push(json!({ "step": i, "op": "scroll", "ok": true, "position": v }));
                 }
                 Action::Click { target } => {
                     let js = CLICK_JS.replace("__TARGET__", &serde_json::to_string(target)?);
-                    let v = eval_value(&page, &js).await?;
+                    let v = tab.eval(&js).await?;
                     if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
                         return Err(anyhow!("step {i} click failed: {v}"));
                     }
@@ -484,7 +594,7 @@ impl BrowserSession {
                         .get("y")
                         .and_then(|n| n.as_f64())
                         .ok_or_else(|| anyhow!("step {i}: click point missing y"))?;
-                    page.click(Point::new(x, y))
+                    tab.click(x, y)
                         .await
                         .with_context(|| format!("step {i} mouse click at ({x}, {y})"))?;
                     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -494,7 +604,7 @@ impl BrowserSession {
                     let js = FILL_JS
                         .replace("__TARGET__", &serde_json::to_string(target)?)
                         .replace("__TEXT__", &serde_json::to_string(text)?);
-                    let v = eval_value(&page, &js).await?;
+                    let v = tab.eval(&js).await?;
                     if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
                         return Err(anyhow!("step {i} fill failed: {v}"));
                     }
@@ -502,8 +612,8 @@ impl BrowserSession {
                 }
             }
         }
-        let url_now = page.url().await.ok().flatten().unwrap_or_default();
-        let title = page_title(&page).await;
+        let url_now = tab.url().await;
+        let title = tab.title().await;
         Ok(json!({ "steps": done, "url": url_now, "title": title }))
     }
 
@@ -514,25 +624,25 @@ impl BrowserSession {
         match op {
             "list" => {
                 let mut out = Vec::new();
-                for (i, page) in st.tabs.iter().enumerate() {
+                for (i, tab) in st.tabs.iter().enumerate() {
                     out.push(json!({
                         "index": i,
                         "active": i == st.active,
-                        "url": page.url().await.ok().flatten().unwrap_or_default(),
-                        "title": page_title(page).await,
+                        "url": tab.url().await,
+                        "title": tab.title().await,
                     }));
                 }
                 Ok(json!({ "tabs": out }))
             }
             "new" => {
-                let page = st.browser.new_page("about:blank").await.context("open new tab")?;
-                st.tabs.push(page);
-                let new_idx = st.tabs.len() - 1;
+                let tab = open_tab(st, "about:blank").await?;
+                let new_idx = st.tabs.len();
+                st.tabs.push(tab);
                 st.active = new_idx;
                 if let Some(u) = url {
                     let u = normalize_url(u)?;
-                    let page = st.tabs[new_idx].clone();
-                    page.goto(u.as_str())
+                    let tab = st.tabs[new_idx].clone();
+                    tab.goto(u.as_str())
                         .await
                         .with_context(|| format!("navigate to {u}"))?;
                     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -545,10 +655,11 @@ impl BrowserSession {
                     return Err(anyhow!("tab index {i} out of range (0..{})", st.tabs.len()));
                 }
                 st.active = i;
-                let page = st.tabs[i].clone();
-                page.bring_to_front().await.ok();
-                let url_now = page.url().await.ok().flatten().unwrap_or_default();
-                let title = page_title(&page).await;
+                let tab = st.tabs[i].clone();
+                drop(guard);
+                tab.bring_to_front().await;
+                let url_now = tab.url().await;
+                let title = tab.title().await;
                 Ok(json!({ "tab": i, "url": url_now, "title": title }))
             }
             "close" => {
@@ -559,14 +670,16 @@ impl BrowserSession {
                 if i >= st.tabs.len() {
                     return Err(anyhow!("tab index {i} out of range (0..{})", st.tabs.len()));
                 }
-                let page = st.tabs.remove(i);
-                page.close().await.ok();
+                let tab = st.tabs.remove(i);
                 if st.active >= st.tabs.len() {
                     st.active = st.tabs.len() - 1;
                 } else if i < st.active {
                     st.active -= 1;
                 }
-                Ok(json!({ "closed": i, "active": st.active }))
+                let active_after = st.active;
+                drop(guard);
+                tab.close().await;
+                Ok(json!({ "closed": i, "active": active_after }))
             }
             other => Err(anyhow!(
                 "unknown tabs op: {other} (expected list|new|switch|close)"
@@ -577,8 +690,14 @@ impl BrowserSession {
     pub async fn shutdown(&self) {
         let mut guard = self.state.lock().await;
         if let Some(mut st) = guard.take() {
-            st.handler_task.abort();
-            let _ = st.browser.close().await;
+            if let Some(t) = st.handler_task.take() {
+                t.abort();
+            }
+            // Only shut down a browser we launched ourselves; an attached browser
+            // (e.g. rmb-shell) belongs to the user.
+            if let Some(mut b) = st.browser.take() {
+                let _ = b.close().await;
+            }
         }
     }
 }
