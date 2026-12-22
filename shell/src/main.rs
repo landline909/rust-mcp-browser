@@ -2507,6 +2507,21 @@ fn remove_tab_by_browser(browser_id: i32, browser_view: Option<&BrowserView>) ->
     remove_tab(id)
 }
 
+wrap_task! {
+    struct RmbExternalCloseTask {
+        browser_id: i32,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            dbg_ui!("[rmb-tab] external close task browser={}", self.browser_id);
+            if let Some(plan) = remove_tab_by_browser(self.browser_id, None) {
+                finish_removed_tab(plan, true);
+            }
+        }
+    }
+}
+
 wrap_display_handler! {
     struct RmbDisplayHandler;
 
@@ -2542,7 +2557,24 @@ wrap_life_span_handler! {
         fn do_close(&self, browser: Option<&mut Browser>) -> i32 {
             // Allowing every close lets TryCloseBrowser()/CloseBrowser() finish on the CEF side;
             // the owning window or BrowserView reference is torn down by the shell.
-            let _ = browser;
+            if let Some(browser) = browser {
+                let id = browser.identifier();
+                // Tabs closed from outside the shell UI (CDP Target.closeTarget / Page.close /
+                // window.close) reach DoClose without going through the close button, so tear
+                // their BrowserView down on a later turn to let CEF finish closing the target.
+                // Shell-initiated closes have already removed the tab from UI before closing.
+                let known = UI.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|ui| ui.locate(id, None).is_some())
+                        .unwrap_or(false)
+                });
+                if known {
+                    let mut task = RmbExternalCloseTask::new(id);
+                    let ok = post_task(ThreadId::UI, Some(&mut task));
+                    dbg_ui!("[rmb-tab] schedule external close browser={id} post_task={ok}");
+                }
+            }
             1
         }
 
@@ -2568,6 +2600,115 @@ wrap_life_span_handler! {
     }
 }
 
+/// Keep in sync with `default_download_dir()` in ../../src/browser.rs: both sides must resolve
+/// the same folder so MCP `browser_downloads` can find files saved by the shell.
+fn downloads_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("RMB_DOWNLOAD_DIR") {
+        let d = d.trim();
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    if cfg!(target_os = "windows") {
+        if let Ok(p) = std::env::var("USERPROFILE") {
+            let p = p.trim();
+            if !p.is_empty() {
+                return PathBuf::from(p).join("Downloads");
+            }
+        }
+    } else if let Ok(h) = std::env::var("HOME") {
+        let h = h.trim();
+        if !h.is_empty() {
+            return PathBuf::from(h).join("Downloads");
+        }
+    }
+    std::env::temp_dir().join("rmb-downloads")
+}
+
+fn safe_download_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".to_string()
+    } else {
+        trimmed
+    }
+}
+
+wrap_download_handler! {
+    struct RmbDownloadHandler;
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> i32 {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> i32 {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let suggested = suggested_name
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "download".to_string());
+            let dir = downloads_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(safe_download_name(&suggested));
+            dbg_ui!(
+                "[rmb-download] before name={suggested} path={}",
+                path.display()
+            );
+            // Chromium's download target handling expects native separators on Windows.
+            let path_string = normalized_dir(&path);
+            callback.cont(Some(&CefString::from(path_string.as_str())), 0);
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            _callback: Option<&mut DownloadItemCallback>,
+        ) {
+            if !debug_ui() {
+                return;
+            }
+            let Some(item) = download_item else {
+                return;
+            };
+            let path = CefString::from(&item.full_path()).to_string();
+            dbg_ui!(
+                "[rmb-download] updated path={path} received={} total={} percent={} complete={} canceled={}",
+                item.received_bytes(),
+                item.total_bytes(),
+                item.percent_complete(),
+                item.is_complete(),
+                item.is_canceled()
+            );
+        }
+    }
+}
+
 wrap_client! {
     struct RmbClient;
 
@@ -2582,6 +2723,10 @@ wrap_client! {
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(RmbLifeSpanHandler::new())
+        }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(RmbDownloadHandler::new())
         }
     }
 }

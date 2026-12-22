@@ -16,10 +16,71 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type DialogStates = Arc<std::sync::Mutex<HashMap<String, DialogState>>>;
+
+/// Tracks JavaScript dialog events (`Page.javascriptDialogOpening` / `Closed`) for one tab.
+///
+/// A JS dialog blocks the renderer, so any `Runtime.evaluate` sent while it is open stalls until
+/// the dialog is handled. The MCP layer reads this state first and steers the caller to
+/// `browser_dialog` instead of hanging.
+#[derive(Clone, Default)]
+pub struct DialogState {
+    inner: Arc<std::sync::Mutex<DialogInner>>,
+}
+
+#[derive(Default)]
+struct DialogInner {
+    open: Option<Value>,
+    closed: Vec<Value>,
+}
+
+impl DialogState {
+    pub fn on_opening(&self, p: &Value) {
+        let dialog = json!({
+            "type": p.get("type").and_then(|x| x.as_str()).unwrap_or("alert"),
+            "message": p.get("message").and_then(|x| x.as_str()).unwrap_or(""),
+            "default_prompt": p.get("defaultPrompt").and_then(|x| x.as_str()),
+            "url": p.get("url").and_then(|x| x.as_str()).unwrap_or(""),
+        });
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.open = Some(dialog);
+    }
+
+    pub fn on_closed(&self, p: &Value) {
+        let closed = json!({
+            "result": p.get("result").and_then(|x| x.as_bool()).unwrap_or(false),
+            "user_input": p.get("userInput").and_then(|x| x.as_str()).unwrap_or(""),
+        });
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.open = None;
+        g.closed.push(closed);
+        if g.closed.len() > 10 {
+            g.closed.remove(0);
+        }
+    }
+
+    pub fn open_dialog(&self) -> Option<Value> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open
+            .clone()
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "open": g.open.is_some(),
+            "dialog": g.open,
+            "recent_closed": g.closed,
+        })
+    }
+}
 
 pub struct CdpClient {
     tx: mpsc::UnboundedSender<async_tungstenite::tungstenite::Message>,
     pending: Pending,
+    dialogs: DialogStates,
     next_id: AtomicU64,
     closed: AtomicBool,
 }
@@ -34,6 +95,7 @@ impl CdpClient {
         let (mut write, mut read) = stream.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<async_tungstenite::tungstenite::Message>();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let dialogs: DialogStates = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
         // Writer task.
         tokio::spawn(async move {
@@ -44,8 +106,9 @@ impl CdpClient {
             }
         });
 
-        // Reader task: resolve pending requests, ignore events (we poll state instead).
+        // Reader task: resolve pending requests; record JS dialog events per target session.
         let pending_reader = pending.clone();
+        let dialogs_reader = dialogs.clone();
         tokio::spawn(async move {
             while let Some(item) = read.next().await {
                 let msg = match item {
@@ -74,6 +137,26 @@ impl CdpClient {
                         };
                         let _ = txr.send(outcome);
                     }
+                } else if let (Some(sid), Some(method)) = (
+                    v.get("sessionId").and_then(|x| x.as_str()),
+                    v.get("method").and_then(|x| x.as_str()),
+                ) {
+                    if method == "Page.javascriptDialogOpening"
+                        || method == "Page.javascriptDialogClosed"
+                    {
+                        let params = v.get("params").cloned().unwrap_or(Value::Null);
+                        let state = dialogs_reader
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .entry(sid.to_string())
+                            .or_default()
+                            .clone();
+                        if method == "Page.javascriptDialogOpening" {
+                            state.on_opening(&params);
+                        } else {
+                            state.on_closed(&params);
+                        }
+                    }
                 }
             }
             // Connection closed: fail every waiter.
@@ -86,9 +169,19 @@ impl CdpClient {
         Ok(Arc::new(CdpClient {
             tx,
             pending,
+            dialogs,
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
         }))
+    }
+
+    pub fn dialog_state(&self, session_id: &str) -> DialogState {
+        self.dialogs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id.to_string())
+            .or_default()
+            .clone()
     }
 
     pub async fn call(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
@@ -182,10 +275,20 @@ impl Attached {
             .and_then(|x| x.as_str())
             .ok_or_else(|| anyhow!("Target.attachToTarget returned no sessionId"))?
             .to_string();
+        // Page events (notably javascriptDialogOpening/Closed) only fire while the domain is
+        // enabled. Best effort with a short timeout: a renderer blocked on a JS dialog does not
+        // answer Page.enable, and attaching must not stall on that.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(800),
+            self.client.call_on(&session_id, "Page.enable", json!({})),
+        )
+        .await;
+        let dialogs = self.client.dialog_state(&session_id);
         Ok(RawTab {
             client: self.client.clone(),
             target_id: target_id.to_string(),
             session_id,
+            dialogs,
         })
     }
 
@@ -211,9 +314,23 @@ pub struct RawTab {
     client: Arc<CdpClient>,
     pub target_id: String,
     pub session_id: String,
+    dialogs: DialogState,
 }
 
 impl RawTab {
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.client.call_on(&self.session_id, method, params).await
+    }
+
+    /// Browser-scoped command (no target session), e.g. `Storage.getCookies`.
+    pub async fn call_browser(&self, method: &str, params: Value) -> Result<Value> {
+        self.client.call(method, params, None).await
+    }
+
+    pub fn dialogs(&self) -> DialogState {
+        self.dialogs.clone()
+    }
+
     pub async fn eval(&self, expression: &str) -> Result<Value> {
         let v = self
             .client
@@ -288,31 +405,6 @@ impl RawTab {
         }
     }
 
-    pub async fn click(&self, x: f64, y: f64) -> Result<()> {
-        self.client
-            .call_on(
-                &self.session_id,
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseMoved", "x": x, "y": y }),
-            )
-            .await?;
-        self.client
-            .call_on(
-                &self.session_id,
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
-            )
-            .await?;
-        self.client
-            .call_on(
-                &self.session_id,
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
-            )
-            .await?;
-        Ok(())
-    }
-
     pub async fn screenshot(&self, full_page: bool) -> Result<Vec<u8>> {
         let v = self
             .client
@@ -342,7 +434,39 @@ impl RawTab {
             .await;
     }
 
+    async fn target_exists(&self) -> bool {
+        self.client
+            .page_targets()
+            .await
+            .map(|t| t.contains(&self.target_id))
+            .unwrap_or(true)
+    }
+
     pub async fn close(&self) -> Result<()> {
-        self.client.close_target(&self.target_id).await
+        let _ = self.client.close_target(&self.target_id).await;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !self.target_exists().await {
+                return Ok(());
+            }
+        }
+        // CEF ignores Target.closeTarget for some tabs (e.g. window.open popups). Try the
+        // page-level close paths instead.
+        let _ = self
+            .client
+            .call_on(&self.session_id, "Page.close", json!({}))
+            .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if !self.target_exists().await {
+            return Ok(());
+        }
+        let _ = self.eval("window.close()").await;
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !self.target_exists().await {
+                return Ok(());
+            }
+        }
+        Err(anyhow!("target {} is still open after close", self.target_id))
     }
 }

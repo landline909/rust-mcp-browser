@@ -2,7 +2,7 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。**P2** 已落地书签（星标 + 书签栏）与加密密码库（独立管理窗口 + 登录页自动填充），扩展能力 CEF 暂不支持，留作后续。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 ✓ / 密码库 ✓ / 扩展（待评估）。
+> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。**P2** 已落地书签（星标 + 书签栏）与加密密码库（独立管理窗口 + 登录页自动填充）。**P3** 已补齐 MCP 工具：键盘按键、Cookie 读写、JS 对话框（alert/confirm/prompt）处理、文件下载等待与列出，以及 `target=_blank` / `window.open` 弹窗标签的自动发现与关闭。扩展能力 CEF 暂不支持，留作后续。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 ✓ / 密码库 ✓ → P3 按键 ✓ / Cookie ✓ / 对话框 ✓ / 下载 ✓ → 扩展（待评估）。
 >
 > 仓库：<https://github.com/landline909/rust-mcp-browser>
 
@@ -15,10 +15,21 @@
 | `browser_act` | 按顺序执行步骤：`click`、`fill`、`scroll`、`wait`；`target` 用快照 `ref` 或 CSS 选择器 |
 | `browser_eval` | 在页面上下文执行 JS 表达式并返回 JSON 值 |
 | `browser_screenshot` | 截 PNG 存本地文件（可全页） |
-| `browser_tabs` | 标签页管理：`list` / `new` / `switch` / `close` |
+| `browser_tabs` | 标签页管理：`list` / `new` / `switch` / `close`；`list` 会自动纳入页面自己弹出的 `window.open` / `target=_blank` 新标签 |
+| `browser_key` | 发送键盘按键或直接输入文本：`key`（如 `Enter` / `Control+A` / `Shift+B` / `ArrowLeft` / `Backspace`，或单字符）、`text`（逐字符键入，支持换行/制表）、`repeat`、`delay_ms` |
+| `browser_cookies` | Cookie 管理：`list`（可按 `url` 过滤）、`set`（`name`+`value`，可带 `url`/`domain`/`path`/`secure`/`http_only`/`same_site`/`expires`；未给 `url`/`domain` 时用当前页面）、`delete`、`clear` |
+| `browser_dialog` | 处理 alert / confirm / prompt：`info`（查看当前对话框，可 `wait_ms` 等待它出现）、`accept`（可带 `prompt_text`）、`dismiss` |
+| `browser_downloads` | 下载：`wait`（轮询下载目录直到出现新完成文件，可按 `filename` 子串过滤，`timeout_ms` 默认超时保护）、`list`（按修改时间倒序列出目录文件）；可选 `dir` 覆盖下载目录 |
 
 典型循环：`browser_open` → `browser_snapshot` → `browser_act`（用快照里的 ref）→ `browser_snapshot`。
 快照 ref 在下一次 `browser_snapshot` 之前保持有效；点击使用真实鼠标事件（CDP `Input`），填表用原生 value setter 并派发 `input`/`change`。
+
+### 对话框、下载与弹窗（P3）
+
+- **对话框**：页面弹 `alert`/`confirm`/`prompt` 时渲染进程会阻塞，此时 `browser_act` / `browser_open` 会直接返回 `dialog: {type, message, default_prompt}`，`browser_eval` / `browser_snapshot` / `browser_key` 会报错提示先用 `browser_dialog` 处理；`browser_dialog` 的 `info` 可查看当前对话框（含最近 10 条已处理记录），`accept`/`dismiss` 关闭它，`prompt` 可用 `prompt_text` 传入文本。
+- **下载**：`rmb-shell` 自带下载处理器（`can_download` 允许，`on_before_download` 指定保存路径到下载目录）；launch 模式启动后通过 `Browser.setDownloadBehavior` 把下载目录指向同一位置。`browser_downloads wait` 只认「新出现的、大小已稳定的、非 `.crdownload/.part/.tmp/.download` 的」文件，并记住已返回过的文件避免重复命中。
+- **弹窗标签**：`browser_tabs list` 会把页面 `window.open` / `target=_blank` 产生的 CDP target 纳入标签列表，可直接 `switch` / `eval` / `close`；`rmb-shell` 里关弹窗通过 `do_close` 调度 UI 线程移除标签并销毁 target，保证 CDP 侧也能正常关闭。
+- **下载目录**：默认 `%USERPROFILE%\Downloads`，可用 `RMB_DOWNLOAD_DIR` 覆盖（MCP 服务与 `rmb-shell` 读取同一变量）；Windows 下传给 Chromium 的路径使用反斜杠（Chromium 对正斜杠 `downloadPath` 会静默不保存）。
 
 ## 环境变量
 
@@ -29,8 +40,9 @@
 | `RMB_HEADLESS` | `1`/`true` 无头运行；默认有头（可见窗口） |
 | `RMB_CDP_PORT` | 附着到已运行的浏览器/`rmb-shell` 的 CDP 端口（如 `9222`），不再自己启动浏览器 |
 | `RMB_CDP_WS` | 直接给出浏览器级 CDP WebSocket 地址（优先于 `RMB_CDP_PORT`） |
+| `RMB_DOWNLOAD_DIR` | 下载保存目录（MCP 服务与 `rmb-shell` 共用），默认 `%USERPROFILE%\Downloads` |
 
-## P1–P2：CEF 自研浏览器外壳（`shell/`）
+## P1–P3：CEF 自研浏览器外壳（`shell/`）
 
 `shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800），带后退 / 前进 / 刷新按钮和地址栏（回车导航，裸域名自动补 `https://`，无协议内容走搜索，Esc 恢复当前网址，地址栏跟随页面导航自动更新）；顶部是 Space 栏（每个 Space 一个标签芯片 + `+` 新建）和标签栏，支持 `+` 新建标签、点击标题切换、点 `×` 关闭（关闭当前标签自动切到相邻标签，关掉某个 Space 的最后一个标签会跳到其他还有页面的 Space，全部关完才退出），快捷键 Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+L / Ctrl+R / Ctrl+Shift+N（新 Space）/ Ctrl+1..9（切 Space），页面里 `target=_blank` / `window.open` 直接在标签栏新开标签（DevTools 才用独立窗口）；每个 Space 用独立的 CEF RequestContext，Cookie / localStorage / 缓存互不可见（落在 `<数据目录>/space-<id>` 独立 profile 里，重启后保留）。同时同步页面标题，并在 `127.0.0.1:9222` 暴露标准 CDP 接口。
 
@@ -39,6 +51,12 @@ P2 能力：
 - **书签**：工具栏星标 `☆/★`（或 Ctrl+D）切换当前页书签，书签栏显示书签芯片（点标题在当前标签打开、点 `×` 删除），存入 `<数据目录>/bookmarks.json`，所有 Space 共享、重启保留。
 - **密码库**：工具栏 `🔑` 打开独立密码库窗口：按站点/用户名过滤、点行载入表单、`Fill` 填入当前标签、`Del` 删除、`Save` 新增或更新。凭据整体用 AES-256-GCM 加密存于 `<数据目录>/vault.json`；随机 256 位主密钥用 Windows DPAPI（当前用户范围）包裹后存 `<数据目录>/vault.key`，换 Windows 用户或换机器无法解密，启动时静默解锁。
 - **自动填充**：http/https 页面加载完成时按域名匹配凭据（精确主机优先，其次父子域），注入脚本填用户名与密码并派发 `input`/`change` 事件，不覆盖用户已输入的密码；也可随时在密码库点 `Fill` 手动填入当前标签。
+
+P3 能力（外壳侧）：
+
+- **下载**：注册 CEF `DownloadHandler`，`on_before_download` 把文件保存到下载目录（`RMB_DOWNLOAD_DIR` 或 `%USERPROFILE%\Downloads`，文件名清理非法字符，Windows 路径统一反斜杠），`RMB_DEBUG_UI=1` 时可看到 `[rmb-download] updated …` 进度日志。
+- **弹窗/外部关闭**：`target=_blank` / `window.open` 已在标签栏开新标签；`do_close` 被外部（CDP `Target.closeTarget` / `Page.close`）触发时调度 `RmbExternalCloseTask` 在 UI 线程移除标签并销毁 target，避免残留空白标签。
+- **对话框**：`Page.javascriptDialogOpening/Closed` 事件被 CEF CDP 透传，配合 `browser_dialog` 工具可 accept/dismiss/prompt。
 
 ```sh
 cd shell && cargo build --release
@@ -94,12 +112,12 @@ python tests/smoke.py [target/debug/rust-mcp-browser.exe]
 RMB_CDP_PORT=9222 python tests/smoke.py target/release/rust-mcp-browser.exe
 ```
 
-## 已知限制（P0）
+## 已知限制
 
-- 未处理页面自己弹出的新窗口 / `target=_blank` 新标签；只管理 `browser_tabs` 创建的标签。
-- 没有 `press`（回车等按键）、下载、Cookie、网络拦截、文件上传工具——用 `browser_eval` 兜底。
-- 单进程单会话模型，工具调用在进程内串行执行；还没做多 Space 隔离和 MCP 端口鉴权（stdio 本地通信）。
-- Chrome 扩展（`--load-extension` / Chrome Web Store）在 CEF 合金运行时下不受支持，`rmb-shell` 的扩展能力暂未实现（P2 仅评估）。
+- 下载仅支持普通 HTTP(S) 文件；`browser_downloads wait` 以文件系统轮询判定完成（大小稳定 250ms 且非临时后缀），不跟踪进度百分比。
+- 连续下载同名文件时由浏览器自行重命名（如 `report (1).txt`）或覆盖，`wait` 以（大小 + 修改时间）变化识别新文件，若两次下载大小且修改时间完全相同可能漏判。
+- 网络拦截、文件上传、扩展（`--load-extension` / Chrome Web Store）暂不支持——用 `browser_eval` 兜底；扩展在 CEF 合金运行时下本身不受支持（P2 仅评估）。
+- 单进程单会话模型，工具调用在进程内串行执行；还没做多 Space 隔离的 MCP 侧感知和 MCP 端口鉴权（stdio 本地通信）。
 - 密码库目前为自动解锁模式（DPAPI 绑定当前 Windows 用户），尚未提供主密码二次校验与导入/导出界面。
 
 ## 参考与致谢

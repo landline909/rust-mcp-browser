@@ -1,7 +1,7 @@
 mod browser;
 mod cdp;
 
-use browser::{Action, BrowserSession};
+use browser::{Action, BrowserSession, CookieOp, CookieSpec};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{ServerCapabilities, ServerConfig};
 use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler, ServiceExt};
@@ -103,6 +103,64 @@ struct TabsParams {
     index: Option<usize>,
     /// Optional URL to load when op=new.
     url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct KeyParams {
+    /// Key or combo to press, e.g. "Enter", "Escape", "Tab", "ArrowDown", "Backspace", "F5", "Control+A", "Ctrl+Shift+R".
+    key: Option<String>,
+    /// Type literal text into the focused element, one key event per character (non-ASCII via insertText).
+    text: Option<String>,
+    /// Repeat count for `key` (default 1, max 50).
+    repeat: Option<u32>,
+    /// Delay between key events in ms (default 0 for `key`, 8 for `text`; max 2000).
+    delay_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CookiesParams {
+    /// One of: list, set, delete, clear.
+    op: String,
+    /// For list: only cookies applicable to this URL (default: all cookies). For set/delete: cookie URL (defaults to the active tab URL when http/https).
+    url: Option<String>,
+    /// Cookie name (required for set/delete).
+    name: Option<String>,
+    /// Cookie value (set only; default empty string).
+    value: Option<String>,
+    /// Cookie domain (set/delete; alternative to url).
+    domain: Option<String>,
+    /// Cookie path (set/delete; default "/").
+    path: Option<String>,
+    /// Cookie Secure flag (set only).
+    secure: Option<bool>,
+    /// Cookie HttpOnly flag (set only).
+    http_only: Option<bool>,
+    /// Cookie SameSite: Strict | Lax | None (set only).
+    same_site: Option<String>,
+    /// Expiry as Unix timestamp in seconds; omit for a session cookie (set only).
+    expires: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DialogParams {
+    /// One of: info, accept, dismiss.
+    op: String,
+    /// Text to enter for a prompt() dialog when op=accept.
+    prompt_text: Option<String>,
+    /// For op=info: wait up to this many ms for a dialog to open (default 0, max 30000).
+    wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DownloadsParams {
+    /// One of: list (files in the download directory), wait (wait for a fresh completed download).
+    op: String,
+    /// For op=wait: only consider files whose name contains this text (case-insensitive).
+    filename: Option<String>,
+    /// For op=wait: max wait in ms (default 15000, max 120000).
+    timeout_ms: Option<u64>,
+    /// Directory to inspect (default: RMB_DOWNLOAD_DIR, else the user's Downloads folder).
+    dir: Option<String>,
 }
 
 fn mcp_err(e: anyhow::Error) -> ErrorData {
@@ -211,13 +269,103 @@ impl BrowserServer {
             .map_err(mcp_err)?;
         pretty(v)
     }
+
+    #[tool(
+        description = "Press a key or combo, and/or type text, in the active tab. Use key like \"Enter\", \"Escape\", \"Tab\", \"ArrowDown\", \"F5\", \"Control+A\", \"Ctrl+Shift+R\"; text types literal characters into the focused element. Returns pressed/typed counts and dialog info if a JavaScript dialog opened."
+    )]
+    async fn browser_key(&self, Parameters(p): Parameters<KeyParams>) -> Result<String, ErrorData> {
+        let v = self
+            .session
+            .key(p.key.as_deref(), p.text.as_deref(), p.repeat, p.delay_ms)
+            .await
+            .map_err(mcp_err)?;
+        pretty(v)
+    }
+
+    #[tool(
+        description = "Read or modify cookies via CDP. op=list (optional url filter; default all cookies), op=set (name, value, url or domain, path, secure, http_only, same_site, expires), op=delete (name, url or domain, optional path), op=clear (all cookies in the browser profile)."
+    )]
+    async fn browser_cookies(
+        &self,
+        Parameters(p): Parameters<CookiesParams>,
+    ) -> Result<String, ErrorData> {
+        let op = match p.op.as_str() {
+            "list" => CookieOp::List { url: p.url },
+            "set" => {
+                let name = p.name.ok_or_else(|| {
+                    ErrorData::invalid_params("cookies set requires name", None)
+                })?;
+                CookieOp::Set(CookieSpec {
+                    name,
+                    value: p.value.unwrap_or_default(),
+                    url: p.url,
+                    domain: p.domain,
+                    path: p.path,
+                    secure: p.secure,
+                    http_only: p.http_only,
+                    same_site: p.same_site,
+                    expires: p.expires,
+                })
+            }
+            "delete" => {
+                let name = p.name.ok_or_else(|| {
+                    ErrorData::invalid_params("cookies delete requires name", None)
+                })?;
+                CookieOp::Delete {
+                    name,
+                    url: p.url,
+                    domain: p.domain,
+                    path: p.path,
+                }
+            }
+            "clear" => CookieOp::Clear,
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown cookies op '{other}' (expected list|set|delete|clear)"),
+                    None,
+                ))
+            }
+        };
+        let v = self.session.cookies(op).await.map_err(mcp_err)?;
+        pretty(v)
+    }
+
+    #[tool(
+        description = "Inspect or handle a JavaScript dialog (alert / confirm / prompt) in the active tab. op=info (optional wait_ms to wait for one to open) returns whether a dialog is open, its type/message/default_prompt and recent closed results; op=accept or op=dismiss handles it (prompt_text is used for prompt() on accept). While a dialog is open, snapshot/eval/act/key fail fast and point here."
+    )]
+    async fn browser_dialog(
+        &self,
+        Parameters(p): Parameters<DialogParams>,
+    ) -> Result<String, ErrorData> {
+        let v = self
+            .session
+            .dialog(&p.op, p.prompt_text.as_deref(), p.wait_ms)
+            .await
+            .map_err(mcp_err)?;
+        pretty(v)
+    }
+
+    #[tool(
+        description = "List files in the download directory or wait for a download to finish. op=list returns dir/count/files (name, path, bytes, modified_ms, partial). op=wait polls until a matching completed file appears or changes (use after clicking a download link; already-just-finished files count) and returns found + file, or timed_out with the current files."
+    )]
+    async fn browser_downloads(
+        &self,
+        Parameters(p): Parameters<DownloadsParams>,
+    ) -> Result<String, ErrorData> {
+        let v = self
+            .session
+            .downloads(&p.op, p.filename.as_deref(), p.timeout_ms, p.dir.as_deref())
+            .await
+            .map_err(mcp_err)?;
+        pretty(v)
+    }
 }
 
 #[tool_handler]
 impl ServerHandler for BrowserServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Local Chromium browser driven over CDP from Rust. Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_eval for custom JS and browser_screenshot for visuals.",
+            "Local Chromium browser driven over CDP from Rust. Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_eval for custom JS and browser_screenshot for visuals.",
         )
     }
 }

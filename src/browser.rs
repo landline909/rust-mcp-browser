@@ -1,14 +1,19 @@
-use crate::cdp::{Attached, CdpClient, RawTab};
+use crate::cdp::{Attached, CdpClient, DialogState, RawTab};
 use anyhow::{anyhow, Context, Result};
 use chromiumoxide::browser::{Browser, BrowserConfig};
-use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
-use chromiumoxide::layout::Point;
+use chromiumoxide::cdp::browser_protocol::page::{
+    CaptureScreenshotFormat, EventJavascriptDialogClosed, EventJavascriptDialogOpening,
+};
+use chromiumoxide::keys;
 use chromiumoxide::page::{Page, ScreenshotParams};
+use chromiumoxide::{Command, Method};
 use futures_util::StreamExt;
+use serde::Serialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -31,31 +36,125 @@ struct State {
 }
 
 #[derive(Clone)]
+struct OxTab {
+    page: Page,
+    dialogs: DialogState,
+}
+
+#[derive(Clone)]
 enum Tab {
     /// Tab driven by chromiumoxide (launch mode).
-    Ox(Page),
+    Ox(OxTab),
     /// Tab driven by the raw CDP client (attach mode).
     Raw(RawTab),
 }
 
+/// Generic CDP command for chromiumoxide's launch mode: serializes `params` verbatim and sends it
+/// on the page session, mirroring `CdpClient::call_on` in attach mode.
+struct RawCmd {
+    method: &'static str,
+    params: Value,
+}
+
+impl std::fmt::Debug for RawCmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RawCmd({})", self.method)
+    }
+}
+
+impl Serialize for RawCmd {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.params.serialize(serializer)
+    }
+}
+
+impl Method for RawCmd {
+    fn identifier(&self) -> chromiumoxide::types::MethodId {
+        std::borrow::Cow::Borrowed(self.method)
+    }
+}
+
+impl Command for RawCmd {
+    type Response = Value;
+}
+
+/// Wrap a chromiumoxide page with dialog tracking so JS dialogs behave like in attach mode.
+async fn ox_tab(page: Page) -> Tab {
+    let dialogs = DialogState::default();
+    // Page events (notably javascriptDialogOpening/Closed) only fire once the domain is enabled.
+    let _ = page
+        .execute(RawCmd {
+            method: "Page.enable",
+            params: json!({}),
+        })
+        .await;
+    if let Ok(mut opening) = page.event_listener::<EventJavascriptDialogOpening>().await {
+        let d = dialogs.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = opening.next().await {
+                if let Ok(v) = serde_json::to_value(ev.as_ref()) {
+                    d.on_opening(&v);
+                }
+            }
+        });
+    }
+    if let Ok(mut closed) = page.event_listener::<EventJavascriptDialogClosed>().await {
+        let d = dialogs.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = closed.next().await {
+                if let Ok(v) = serde_json::to_value(ev.as_ref()) {
+                    d.on_closed(&v);
+                }
+            }
+        });
+    }
+    Tab::Ox(OxTab { page, dialogs })
+}
+
 impl Tab {
+    async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
+        match self {
+            Tab::Ox(o) => {
+                let resp = o
+                    .page
+                    .execute(RawCmd { method, params })
+                    .await
+                    .with_context(|| format!("CDP {method}"))?;
+                Ok(resp.result)
+            }
+            Tab::Raw(t) => t.call(method, params).await,
+        }
+    }
+
+    fn dialog_state(&self) -> DialogState {
+        match self {
+            Tab::Ox(o) => o.dialogs.clone(),
+            Tab::Raw(t) => t.dialogs(),
+        }
+    }
+
+    fn open_dialog(&self) -> Option<Value> {
+        self.dialog_state().open_dialog()
+    }
+
     async fn url(&self) -> String {
         match self {
-            Tab::Ox(p) => p.url().await.ok().flatten().unwrap_or_default(),
+            Tab::Ox(o) => o.page.url().await.ok().flatten().unwrap_or_default(),
             Tab::Raw(t) => t.url().await,
         }
     }
 
     async fn title(&self) -> String {
         match self {
-            Tab::Ox(p) => page_title(p).await,
+            Tab::Ox(o) => page_title(&o.page).await,
             Tab::Raw(t) => t.title().await,
         }
     }
 
     async fn goto(&self, url: &str) -> Result<()> {
         match self {
-            Tab::Ox(p) => p
+            Tab::Ox(o) => o
+                .page
                 .goto(url)
                 .await
                 .with_context(|| format!("navigate to {url}"))
@@ -69,33 +168,58 @@ impl Tab {
 
     async fn eval(&self, js: &str) -> Result<Value> {
         match self {
-            Tab::Ox(p) => eval_value(p, js).await,
+            Tab::Ox(o) => eval_value(&o.page, js).await,
             Tab::Raw(t) => t.eval(js).await,
         }
     }
 
     async fn click(&self, x: f64, y: f64) -> Result<()> {
-        match self {
-            Tab::Ox(p) => p
-                .click(Point::new(x, y))
-                .await
-                .with_context(|| format!("mouse click at ({x}, {y})"))
-                .map(|_| ()),
-            Tab::Raw(t) => t
-                .click(x, y)
-                .await
-                .with_context(|| format!("mouse click at ({x}, {y})")),
+        let _ = self
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y }),
+            )
+            .await?;
+        // A click that opens alert/confirm/prompt blocks the renderer before the event ack is
+        // sent back, so the CDP request for mousePressed/mouseReleased would hang for the full
+        // 20s timeout. Treat "still pending while a dialog is open" as a successful click.
+        for kind in ["mousePressed", "mouseReleased"] {
+            let params = json!({
+                "type": kind,
+                "x": x,
+                "y": y,
+                "button": "left",
+                "clickCount": 1,
+            });
+            let fut = self.call("Input.dispatchMouseEvent", params);
+            match tokio::time::timeout(Duration::from_millis(1_200), fut).await {
+                Ok(r) => {
+                    r?;
+                }
+                Err(_) => {
+                    if self.open_dialog().is_none() {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    if self.open_dialog().is_none() {
+                        return Err(anyhow!("mouse {kind} at ({x}, {y}): timed out"));
+                    }
+                    if kind == "mouseReleased" {
+                        break;
+                    }
+                }
+            }
         }
+        Ok(())
     }
 
     async fn screenshot_png(&self, full_page: bool) -> Result<Vec<u8>> {
         match self {
-            Tab::Ox(p) => {
+            Tab::Ox(o) => {
                 let params = ScreenshotParams::builder()
                     .format(CaptureScreenshotFormat::Png)
                     .full_page(full_page)
                     .build();
-                p.screenshot(params).await.context("take screenshot")
+                o.page.screenshot(params).await.context("take screenshot")
             }
             Tab::Raw(t) => t.screenshot(full_page).await.context("take screenshot"),
         }
@@ -103,28 +227,28 @@ impl Tab {
 
     async fn bring_to_front(&self) {
         match self {
-            Tab::Ox(p) => {
-                p.bring_to_front().await.ok();
+            Tab::Ox(o) => {
+                o.page.bring_to_front().await.ok();
             }
             Tab::Raw(t) => t.bring_to_front().await,
         }
     }
 
-    async fn close(&self) {
+    async fn close(&self) -> Result<()> {
         match self {
-            Tab::Ox(p) => {
-                p.clone().close().await.ok();
+            Tab::Ox(o) => {
+                o.page.clone().close().await.ok();
+                Ok(())
             }
-            Tab::Raw(t) => {
-                t.close().await.ok();
-            }
+            Tab::Raw(t) => t.close().await,
         }
     }
 }
 
 async fn open_tab(st: &State, url: &str) -> Result<Tab> {
     if let Some(b) = &st.browser {
-        Ok(Tab::Ox(b.new_page(url).await.context("open new tab")?))
+        let page = b.new_page(url).await.context("open new tab")?;
+        Ok(ox_tab(page).await)
     } else if let Some(c) = &st.raw {
         Ok(Tab::Raw(
             Attached::new(c.clone())
@@ -141,6 +265,8 @@ async fn open_tab(st: &State, url: &str) -> Result<Tab> {
 pub struct BrowserSession {
     state: Arc<Mutex<Option<State>>>,
     profile_dir: PathBuf,
+    /// Files already returned by `browser_downloads op=wait`, keyed by path -> (bytes, mtime ms).
+    seen_downloads: Arc<std::sync::Mutex<HashMap<PathBuf, (u64, u64)>>>,
 }
 
 const SNAPSHOT_JS: &str = r#"(() => {
@@ -303,6 +429,313 @@ async fn resolve_browser_ws(port: u16) -> Result<String> {
         .ok_or_else(|| anyhow!("no webSocketDebuggerUrl from CDP port {port}"))
 }
 
+struct KeySpec {
+    key: String,
+    code: String,
+    vk: i64,
+    text: Option<String>,
+    modifiers: i64,
+}
+
+fn lookup_key(name: &str) -> Option<&'static keys::KeyDefinition> {
+    if let Some(d) = keys::get_key_definition(name) {
+        return Some(d);
+    }
+    let alias = match name.to_ascii_lowercase().as_str() {
+        "esc" => Some("Escape"),
+        "return" => Some("Enter"),
+        "del" => Some("Delete"),
+        "ins" => Some("Insert"),
+        "up" => Some("ArrowUp"),
+        "down" => Some("ArrowDown"),
+        "left" => Some("ArrowLeft"),
+        "right" => Some("ArrowRight"),
+        "space" | "spacebar" => Some(" "),
+        "pgup" | "pageup" | "page_up" => Some("PageUp"),
+        "pgdn" | "pagedown" | "page_down" => Some("PageDown"),
+        "plus" => Some("+"),
+        "minus" => Some("-"),
+        "comma" => Some(","),
+        "period" | "dot" => Some("."),
+        "slash" => Some("/"),
+        "backslash" => Some("\\"),
+        "semicolon" => Some(";"),
+        "quote" | "apostrophe" => Some("'"),
+        "backquote" | "backtick" => Some("`"),
+        "leftbracket" | "bracketleft" | "openbracket" => Some("["),
+        "rightbracket" | "bracketright" | "closebracket" => Some("]"),
+        "ctrl" => Some("Control"),
+        "cmd" | "command" | "win" | "windows" | "super" => Some("Meta"),
+        "option" | "opt" => Some("Alt"),
+        _ => None,
+    };
+    if let Some(a) = alias {
+        if let Some(d) = keys::get_key_definition(a) {
+            return Some(d);
+        }
+    }
+    keys::USKEYBOARD_LAYOUT
+        .iter()
+        .find(|d| d.key.eq_ignore_ascii_case(name) || d.code.eq_ignore_ascii_case(name))
+}
+
+/// Parse a key name or combo such as `Enter`, `Control+A`, `Ctrl+Shift+R`.
+fn build_key(spec: &str) -> Result<KeySpec> {
+    let mut modifiers = 0i64;
+    let mut rest = spec.trim();
+    if rest.is_empty() {
+        return Err(anyhow!("key is empty"));
+    }
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let mut found = None;
+        for (prefix, bit) in [
+            ("control+", 2),
+            ("ctrl+", 2),
+            ("shift+", 8),
+            ("alt+", 1),
+            ("option+", 1),
+            ("meta+", 4),
+            ("cmd+", 4),
+            ("command+", 4),
+            ("win+", 4),
+        ] {
+            if lower.starts_with(prefix) {
+                found = Some((prefix.len(), bit));
+                break;
+            }
+        }
+        match found {
+            Some((len, bit)) => {
+                modifiers |= bit;
+                rest = &rest[len..];
+                if rest.is_empty() {
+                    return Err(anyhow!("missing key after modifier in '{spec}'"));
+                }
+            }
+            None => break,
+        }
+    }
+    let (mut key, code, vk, base_text) = match lookup_key(rest) {
+        Some(d) => (
+            d.key.to_string(),
+            d.code.to_string(),
+            d.key_code,
+            d.text.map(|t| t.to_string()),
+        ),
+        None => {
+            let chars: Vec<char> = rest.chars().collect();
+            if chars.len() == 1 {
+                let ch = chars[0];
+                let vk = if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_uppercase() as i64
+                } else {
+                    0
+                };
+                (ch.to_string(), String::new(), vk, Some(ch.to_string()))
+            } else {
+                return Err(anyhow!("unknown key '{rest}'"));
+            }
+        }
+    };
+    // Shift + letter yields the uppercase key/text.
+    if modifiers & 8 != 0 && key.len() == 1 {
+        let upper = key.to_ascii_uppercase();
+        if upper != key && upper.chars().all(|c| c.is_ascii_alphabetic()) {
+            key = upper;
+        }
+    }
+    let mut text = if key.chars().count() == 1 {
+        Some(key.clone())
+    } else {
+        base_text
+    };
+    // Shortcut combos (Ctrl/Alt/Meta) do not insert text.
+    if modifiers & (1 | 2 | 4) != 0 {
+        text = None;
+    }
+    Ok(KeySpec {
+        key,
+        code,
+        vk,
+        text,
+        modifiers,
+    })
+}
+
+fn key_event_params(ev: &KeySpec, kind: &str) -> Value {
+    let mut m = json!({
+        "type": kind,
+        "modifiers": ev.modifiers,
+        "key": ev.key,
+        "code": ev.code,
+        "windowsVirtualKeyCode": ev.vk,
+        "nativeVirtualKeyCode": ev.vk,
+    });
+    if kind != "keyUp" {
+        if let Some(t) = &ev.text {
+            m["text"] = json!(t);
+            m["unmodifiedText"] = json!(t);
+        }
+    }
+    m
+}
+
+async fn press_spec(tab: &Tab, spec: &KeySpec) -> Result<()> {
+    let down = if spec.text.is_some() {
+        "keyDown"
+    } else {
+        "rawKeyDown"
+    };
+    tab.call("Input.dispatchKeyEvent", key_event_params(spec, down))
+        .await?;
+    tab.call("Input.dispatchKeyEvent", key_event_params(spec, "keyUp"))
+        .await?;
+    Ok(())
+}
+
+fn dialog_open_error(d: &Value) -> anyhow::Error {
+    let kind = d.get("type").and_then(|x| x.as_str()).unwrap_or("dialog");
+    let msg = d.get("message").and_then(|x| x.as_str()).unwrap_or("");
+    anyhow!(
+        "a JavaScript {kind} dialog is open ({msg:?}); handle it with browser_dialog (op=accept|dismiss|info)"
+    )
+}
+
+/// Chromium on Windows only accepts native `\` separators in paths sent over CDP
+/// (e.g. `Browser.setDownloadBehavior.downloadPath`); forward slashes are silently ignored.
+fn cdp_path(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    if cfg!(target_os = "windows") {
+        s.replace('/', "\\")
+    } else {
+        s
+    }
+}
+
+/// Where `rmb-shell` and the MCP `browser_downloads` tool both look for downloaded files.
+/// Override with `RMB_DOWNLOAD_DIR`.
+pub fn default_download_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("RMB_DOWNLOAD_DIR") {
+        let d = d.trim();
+        if !d.is_empty() {
+            let d = if cfg!(target_os = "windows") {
+                d.replace('/', "\\")
+            } else {
+                d.to_string()
+            };
+            return PathBuf::from(d);
+        }
+    }
+    if cfg!(target_os = "windows") {
+        if let Ok(p) = std::env::var("USERPROFILE") {
+            let p = p.trim();
+            if !p.is_empty() {
+                return PathBuf::from(p).join("Downloads");
+            }
+        }
+    } else if let Ok(h) = std::env::var("HOME") {
+        let h = h.trim();
+        if !h.is_empty() {
+            return PathBuf::from(h).join("Downloads");
+        }
+    }
+    std::env::temp_dir().join("rmb-downloads")
+}
+
+fn is_partial_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.ends_with(".crdownload")
+        || l.ends_with(".part")
+        || l.ends_with(".tmp")
+        || l.ends_with(".download")
+}
+
+fn modified_ms(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn download_entry(path: &Path, meta: &std::fs::Metadata) -> Value {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    json!({
+        "name": name,
+        "path": path.display().to_string(),
+        "bytes": meta.len(),
+        "modified_ms": modified_ms(meta),
+        "partial": is_partial_name(&name),
+    })
+}
+
+fn scan_downloads(dir: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                out.push((path, meta));
+            }
+        }
+    }
+    out
+}
+
+fn normalize_cookie(c: &Value) -> Value {
+    let expires = c.get("expires").and_then(|x| x.as_f64());
+    let session = expires.map(|e| e < 0.0).unwrap_or(true);
+    let mut out = json!({
+        "name": c.get("name").cloned().unwrap_or(Value::Null),
+        "value": c.get("value").cloned().unwrap_or(Value::Null),
+        "domain": c.get("domain").cloned().unwrap_or(Value::Null),
+        "path": c.get("path").cloned().unwrap_or(Value::Null),
+        "expires": expires.map(Value::from).unwrap_or_else(|| json!(-1.0)),
+        "session": session,
+        "httpOnly": c.get("httpOnly").and_then(|x| x.as_bool()).unwrap_or(false),
+        "secure": c.get("secure").and_then(|x| x.as_bool()).unwrap_or(false),
+    });
+    if let Some(ss) = c.get("sameSite").and_then(|x| x.as_str()) {
+        if !ss.is_empty() {
+            out["sameSite"] = json!(ss);
+        }
+    }
+    out
+}
+
+pub struct CookieSpec {
+    pub name: String,
+    pub value: String,
+    pub url: Option<String>,
+    pub domain: Option<String>,
+    pub path: Option<String>,
+    pub secure: Option<bool>,
+    pub http_only: Option<bool>,
+    pub same_site: Option<String>,
+    pub expires: Option<f64>,
+}
+
+pub enum CookieOp {
+    List {
+        url: Option<String>,
+    },
+    Set(CookieSpec),
+    Delete {
+        name: String,
+        url: Option<String>,
+        domain: Option<String>,
+        path: Option<String>,
+    },
+    Clear,
+}
+
 fn find_browser() -> Result<PathBuf> {
     if let Ok(p) = std::env::var("RMB_BROWSER_PATH") {
         let p = PathBuf::from(p.trim());
@@ -403,6 +836,7 @@ impl BrowserSession {
         Self {
             state: Arc::new(Mutex::new(None)),
             profile_dir,
+            seen_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -473,17 +907,44 @@ impl BrowserSession {
                 }
             }
         });
-        let mut tabs: Vec<Tab> = browser
-            .pages()
+        // Make launch-mode downloads land in the same folder `browser_downloads` inspects.
+        // Chromium on Windows rejects forward-slash `downloadPath` values by silently saving
+        // nothing, so force native separators before handing the path to CDP.
+        // Fall back to Page.setDownloadBehavior on the first page for older Chromium builds.
+        let dl_dir = default_download_dir();
+        let _ = std::fs::create_dir_all(&dl_dir);
+        let dl_path = cdp_path(&dl_dir);
+        match browser
+            .execute(RawCmd {
+                method: "Browser.setDownloadBehavior",
+                params: json!({ "behavior": "allow", "downloadPath": dl_path, "eventsEnabled": true }),
+            })
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(Tab::Ox)
-            .collect();
+        {
+            Ok(_) => eprintln!("[rust-mcp-browser] downloads -> {dl_path}"),
+            Err(e) => {
+                eprintln!("[rust-mcp-browser] Browser.setDownloadBehavior failed: {e:#}");
+                if let Some(first) = browser.pages().await.ok().and_then(|p| p.into_iter().next()) {
+                    match first
+                        .execute(RawCmd {
+                            method: "Page.setDownloadBehavior",
+                            params: json!({ "behavior": "allow", "downloadPath": dl_path }),
+                        })
+                        .await
+                    {
+                        Ok(_) => eprintln!("[rust-mcp-browser] downloads -> {dl_path} (page)"),
+                        Err(e) => eprintln!("[rust-mcp-browser] Page.setDownloadBehavior failed: {e:#}"),
+                    }
+                }
+            }
+        }
+        let mut tabs: Vec<Tab> = Vec::new();
+        for page in browser.pages().await.unwrap_or_default() {
+            tabs.push(ox_tab(page).await);
+        }
         if tabs.is_empty() {
-            tabs.push(Tab::Ox(
-                browser.new_page("about:blank").await.context("open first tab")?,
-            ));
+            let page = browser.new_page("about:blank").await.context("open first tab")?;
+            tabs.push(ox_tab(page).await);
         }
         eprintln!(
             "[rust-mcp-browser] launched {} with {} tab(s), profile {}",
@@ -527,6 +988,9 @@ impl BrowserSession {
             .await
             .with_context(|| format!("navigate to {url}"))?;
         tokio::time::sleep(Duration::from_millis(wait_ms.unwrap_or(400).min(30_000))).await;
+        if let Some(d) = tab.open_dialog() {
+            return Ok(json!({ "tab": idx, "url": Value::Null, "title": Value::Null, "dialog": d }));
+        }
         let url_now = tab.url().await;
         let title = tab.title().await;
         Ok(json!({ "tab": idx, "url": url_now, "title": title }))
@@ -534,12 +998,18 @@ impl BrowserSession {
 
     pub async fn snapshot(&self, max_elements: usize) -> Result<Value> {
         let tab = self.active_tab().await?;
+        if let Some(d) = tab.open_dialog() {
+            return Err(dialog_open_error(&d));
+        }
         let js = SNAPSHOT_JS.replace("__MAX__", &max_elements.clamp(1, 300).to_string());
         tab.eval(&js).await
     }
 
     pub async fn eval(&self, expression: &str) -> Result<Value> {
         let tab = self.active_tab().await?;
+        if let Some(d) = tab.open_dialog() {
+            return Err(dialog_open_error(&d));
+        }
         tab.eval(expression).await
     }
 
@@ -566,6 +1036,9 @@ impl BrowserSession {
 
     pub async fn act(&self, actions: &[Action]) -> Result<Value> {
         let tab = self.active_tab().await?;
+        if let Some(d) = tab.open_dialog() {
+            return Err(dialog_open_error(&d));
+        }
         let mut done = Vec::new();
         for (i, action) in actions.iter().enumerate() {
             match action {
@@ -599,6 +1072,15 @@ impl BrowserSession {
                         .with_context(|| format!("step {i} mouse click at ({x}, {y})"))?;
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     done.push(json!({ "step": i, "op": "click", "ok": true, "target": target }));
+                    // A click may open alert/confirm/prompt, which freezes Runtime.evaluate.
+                    if let Some(d) = tab.open_dialog() {
+                        return Ok(json!({
+                            "steps": done,
+                            "url": Value::Null,
+                            "title": Value::Null,
+                            "dialog": d,
+                        }));
+                    }
                 }
                 Action::Fill { target, text } => {
                     let js = FILL_JS
@@ -612,6 +1094,14 @@ impl BrowserSession {
                 }
             }
         }
+        if let Some(d) = tab.open_dialog() {
+            return Ok(json!({
+                "steps": done,
+                "url": Value::Null,
+                "title": Value::Null,
+                "dialog": d,
+            }));
+        }
         let url_now = tab.url().await;
         let title = tab.title().await;
         Ok(json!({ "steps": done, "url": url_now, "title": title }))
@@ -623,14 +1113,61 @@ impl BrowserSession {
         let st = guard.as_mut().ok_or_else(|| anyhow!("browser state missing"))?;
         match op {
             "list" => {
+                // Attach mode: pick up page targets created outside MCP (window.open popups, shell
+                // shortcuts) and forget targets that were closed.
+                if let Some(client) = st.raw.clone() {
+                    if let Ok(targets) = client.page_targets().await {
+                        let known: Vec<String> = st
+                            .tabs
+                            .iter()
+                            .filter_map(|t| match t {
+                                Tab::Raw(r) => Some(r.target_id.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        for tid in &targets {
+                            if !known.contains(tid) {
+                                let att = Attached::new(client.clone());
+                                if let Ok(rt) = att.attach(tid).await {
+                                    st.tabs.push(Tab::Raw(rt));
+                                }
+                            }
+                        }
+                        let mut i = 0;
+                        while i < st.tabs.len() {
+                            let gone = match &st.tabs[i] {
+                                Tab::Raw(r) => !targets.contains(&r.target_id),
+                                _ => false,
+                            };
+                            if gone && st.tabs.len() > 1 {
+                                st.tabs.remove(i);
+                                if st.active >= st.tabs.len() {
+                                    st.active = st.tabs.len() - 1;
+                                } else if i < st.active {
+                                    st.active -= 1;
+                                }
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
                 let mut out = Vec::new();
                 for (i, tab) in st.tabs.iter().enumerate() {
-                    out.push(json!({
+                    let mut item = json!({
                         "index": i,
                         "active": i == st.active,
-                        "url": tab.url().await,
-                        "title": tab.title().await,
-                    }));
+                    });
+                    if let Some(d) = tab.open_dialog() {
+                        item["url"] = Value::Null;
+                        item["title"] = Value::Null;
+                        item["dialog_open"] = json!(true);
+                        item["dialog"] = d;
+                    } else {
+                        item["url"] = json!(tab.url().await);
+                        item["title"] = json!(tab.title().await);
+                    }
+                    out.push(item);
                 }
                 Ok(json!({ "tabs": out }))
             }
@@ -658,6 +1195,9 @@ impl BrowserSession {
                 let tab = st.tabs[i].clone();
                 drop(guard);
                 tab.bring_to_front().await;
+                if let Some(d) = tab.open_dialog() {
+                    return Ok(json!({ "tab": i, "url": Value::Null, "title": Value::Null, "dialog": d }));
+                }
                 let url_now = tab.url().await;
                 let title = tab.title().await;
                 Ok(json!({ "tab": i, "url": url_now, "title": title }))
@@ -670,19 +1210,386 @@ impl BrowserSession {
                 if i >= st.tabs.len() {
                     return Err(anyhow!("tab index {i} out of range (0..{})", st.tabs.len()));
                 }
-                let tab = st.tabs.remove(i);
-                if st.active >= st.tabs.len() {
-                    st.active = st.tabs.len() - 1;
-                } else if i < st.active {
-                    st.active -= 1;
-                }
-                let active_after = st.active;
+                let tab = st.tabs[i].clone();
                 drop(guard);
-                tab.close().await;
-                Ok(json!({ "closed": i, "active": active_after }))
+                tab.close()
+                    .await
+                    .with_context(|| format!("close tab {i}"))?;
+                let mut guard = self.state.lock().await;
+                let st = guard.as_mut().ok_or_else(|| anyhow!("browser state missing"))?;
+                let pos = match &tab {
+                    Tab::Raw(rt) => st
+                        .tabs
+                        .iter()
+                        .position(|t| matches!(t, Tab::Raw(x) if x.target_id == rt.target_id)),
+                    _ => Some(i),
+                };
+                match pos {
+                    Some(pos) if pos < st.tabs.len() => {
+                        st.tabs.remove(pos);
+                        if st.active >= st.tabs.len() {
+                            st.active = st.tabs.len() - 1;
+                        } else if pos < st.active {
+                            st.active -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(json!({ "closed": i, "active": st.active }))
             }
             other => Err(anyhow!(
                 "unknown tabs op: {other} (expected list|new|switch|close)"
+            )),
+        }
+    }
+
+    pub async fn key(
+        &self,
+        key: Option<&str>,
+        text: Option<&str>,
+        repeat: Option<u32>,
+        delay_ms: Option<u64>,
+    ) -> Result<Value> {
+        let tab = self.active_tab().await?;
+        if let Some(d) = tab.open_dialog() {
+            return Err(dialog_open_error(&d));
+        }
+        let delay = Duration::from_millis(delay_ms.unwrap_or(0).min(2_000));
+        let mut pressed = 0u32;
+        if let Some(k) = key.map(str::trim).filter(|s| !s.is_empty()) {
+            let spec = build_key(k)?;
+            let n = repeat.unwrap_or(1).clamp(1, 50);
+            for i in 0..n {
+                if i > 0 && !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                press_spec(&tab, &spec).await?;
+                pressed += 1;
+            }
+        }
+        let mut typed = 0usize;
+        if let Some(t) = text {
+            let char_delay = if delay_ms.is_some() {
+                delay
+            } else {
+                Duration::from_millis(8)
+            };
+            let mut first = true;
+            for ch in t.chars() {
+                if !first && !char_delay.is_zero() {
+                    tokio::time::sleep(char_delay).await;
+                }
+                first = false;
+                if ch == '\n' {
+                    press_spec(&tab, &build_key("Enter")?).await?;
+                } else if ch == '\t' {
+                    press_spec(&tab, &build_key("Tab")?).await?;
+                } else if ch.is_ascii() {
+                    press_spec(&tab, &build_key(&ch.to_string())?).await?;
+                } else {
+                    tab.call("Input.insertText", json!({ "text": ch.to_string() }))
+                        .await?;
+                }
+                typed += 1;
+            }
+        }
+        if pressed == 0 && typed == 0 {
+            return Err(anyhow!("browser_key needs a non-empty key or text"));
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        Ok(json!({
+            "ok": true,
+            "pressed": pressed,
+            "typed": typed,
+            "dialog": tab.open_dialog(),
+        }))
+    }
+
+    pub async fn cookies(&self, op: CookieOp) -> Result<Value> {
+        let tab = self.active_tab().await?;
+        match op {
+            CookieOp::List { url } => {
+                let res = match &url {
+                    Some(u) => tab.call("Network.getCookies", json!({ "urls": [u] })).await,
+                    None => tab.call("Network.getAllCookies", json!({})).await,
+                };
+                let res = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Some embedders do not expose Network.getAllCookies; try the
+                        // browser-scoped Storage domain instead.
+                        if url.is_none() {
+                            if let Tab::Raw(t) = &tab {
+                                t.call_browser("Storage.getCookies", json!({})).await?
+                            } else {
+                                return Err(e);
+                            }
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                };
+                let cookies = res
+                    .get("cookies")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let out: Vec<Value> = cookies.iter().map(normalize_cookie).collect();
+                Ok(json!({ "count": out.len(), "cookies": out }))
+            }
+            CookieOp::Set(c) => {
+                if let Some(d) = tab.open_dialog() {
+                    return Err(dialog_open_error(&d));
+                }
+                let mut url_final = c.url;
+                if url_final.is_none() && c.domain.is_none() {
+                    let current = tab.url().await;
+                    if current.starts_with("http://") || current.starts_with("https://") {
+                        url_final = Some(current);
+                    }
+                }
+                if url_final.is_none() && c.domain.is_none() {
+                    return Err(anyhow!(
+                        "cookies set requires url or domain (active tab is not http/https)"
+                    ));
+                }
+                let mut p = json!({ "name": &c.name, "value": &c.value });
+                if let Some(u) = url_final {
+                    p["url"] = json!(u);
+                }
+                if let Some(d) = c.domain {
+                    p["domain"] = json!(d);
+                }
+                if let Some(pt) = c.path {
+                    p["path"] = json!(pt);
+                }
+                if let Some(b) = c.secure {
+                    p["secure"] = json!(b);
+                }
+                if let Some(b) = c.http_only {
+                    p["httpOnly"] = json!(b);
+                }
+                if let Some(e) = c.expires {
+                    p["expires"] = json!(e);
+                }
+                if let Some(ss) = c.same_site {
+                    let canon = match ss.trim().to_ascii_lowercase().as_str() {
+                        "strict" => "Strict",
+                        "lax" => "Lax",
+                        "none" => "None",
+                        other => {
+                            return Err(anyhow!(
+                                "invalid same_site '{other}' (expected Strict|Lax|None)"
+                            ))
+                        }
+                    };
+                    p["sameSite"] = json!(canon);
+                }
+                let res = tab.call("Network.setCookie", p).await?;
+                let ok = res.get("success").and_then(|x| x.as_bool()).unwrap_or(false);
+                if !ok {
+                    return Err(anyhow!(
+                        "browser refused cookie '{}' (check url/domain/path/sameSite rules)",
+                        c.name
+                    ));
+                }
+                Ok(json!({ "ok": true, "name": c.name }))
+            }
+            CookieOp::Delete {
+                name,
+                url,
+                domain,
+                path,
+            } => {
+                if let Some(d) = tab.open_dialog() {
+                    return Err(dialog_open_error(&d));
+                }
+                let mut url_final = url;
+                if url_final.is_none() && domain.is_none() {
+                    let current = tab.url().await;
+                    if current.starts_with("http://") || current.starts_with("https://") {
+                        url_final = Some(current);
+                    }
+                }
+                if url_final.is_none() && domain.is_none() {
+                    return Err(anyhow!(
+                        "cookies delete requires url or domain (active tab is not http/https)"
+                    ));
+                }
+                let mut p = json!({ "name": &name });
+                if let Some(u) = url_final {
+                    p["url"] = json!(u);
+                }
+                if let Some(d) = domain {
+                    p["domain"] = json!(d);
+                }
+                if let Some(pt) = path {
+                    p["path"] = json!(pt);
+                }
+                tab.call("Network.deleteCookies", p).await?;
+                Ok(json!({ "ok": true, "deleted": name }))
+            }
+            CookieOp::Clear => {
+                tab.call("Network.clearBrowserCookies", json!({})).await?;
+                Ok(json!({ "ok": true, "cleared": true }))
+            }
+        }
+    }
+
+    pub async fn dialog(
+        &self,
+        op: &str,
+        prompt_text: Option<&str>,
+        wait_ms: Option<u64>,
+    ) -> Result<Value> {
+        let tab = self.active_tab().await?;
+        let state = tab.dialog_state();
+        match op {
+            "info" => {
+                let deadline =
+                    Instant::now() + Duration::from_millis(wait_ms.unwrap_or(0).min(30_000));
+                loop {
+                    let snap = state.snapshot();
+                    if snap.get("open").and_then(|x| x.as_bool()) == Some(true)
+                        || Instant::now() >= deadline
+                    {
+                        return Ok(snap);
+                    }
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                }
+            }
+            "accept" | "dismiss" => {
+                let accept = op == "accept";
+                let mut params = json!({ "accept": accept });
+                if accept {
+                    if let Some(t) = prompt_text {
+                        params["promptText"] = json!(t);
+                    }
+                }
+                tab.call("Page.handleJavaScriptDialog", params)
+                    .await
+                    .with_context(|| format!("browser_dialog {op} failed (no dialog open?)"))?;
+                for _ in 0..10 {
+                    if state.open_dialog().is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let mut snap = state.snapshot();
+                snap["ok"] = json!(true);
+                snap["action"] = json!(op);
+                Ok(snap)
+            }
+            other => Err(anyhow!(
+                "unknown dialog op: {other} (expected info|accept|dismiss)"
+            )),
+        }
+    }
+
+    pub async fn downloads(
+        &self,
+        op: &str,
+        filename: Option<&str>,
+        timeout_ms: Option<u64>,
+        dir: Option<&str>,
+    ) -> Result<Value> {
+        let dir_buf = match dir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => PathBuf::from(d),
+            None => default_download_dir(),
+        };
+        match op {
+            "list" => {
+                let mut items = scan_downloads(&dir_buf);
+                items.sort_by_key(|(_, m)| std::cmp::Reverse(modified_ms(m)));
+                let files: Vec<Value> = items.iter().map(|(p, m)| download_entry(p, m)).collect();
+                Ok(json!({
+                    "dir": dir_buf.display().to_string(),
+                    "count": files.len(),
+                    "files": files,
+                }))
+            }
+            "wait" => {
+                let timeout = Duration::from_millis(timeout_ms.unwrap_or(15_000).min(120_000));
+                let filter = filename
+                    .map(|f| f.trim().to_ascii_lowercase())
+                    .filter(|f| !f.is_empty());
+                let start = Instant::now();
+                let mut baseline: HashMap<PathBuf, u64> = HashMap::new();
+                for (p, m) in scan_downloads(&dir_buf) {
+                    baseline.insert(p, m.len());
+                }
+                // path -> (size, instant this size was first observed)
+                let mut stable: HashMap<PathBuf, (u64, Instant)> = HashMap::new();
+                loop {
+                    let now = Instant::now();
+                    let mut files = Vec::new();
+                    for (path, meta) in scan_downloads(&dir_buf) {
+                        let name = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let entry = download_entry(&path, &meta);
+                        if !entry["partial"].as_bool().unwrap_or(false) {
+                            let size = meta.len();
+                            let mtime = modified_ms(&meta);
+                            let stamp = (size, mtime);
+                            let matches = filter
+                                .as_ref()
+                                .map_or(true, |f| name.to_ascii_lowercase().contains(f));
+                            if matches && size > 0 {
+                                let changed =
+                                    baseline.get(&path).map_or(true, |old| *old != size);
+                                let fresh = mtime + 15_000 >= unix_millis() as u64;
+                                let already_seen = self
+                                    .seen_downloads
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&path)
+                                    .copied()
+                                    == Some(stamp);
+                                let st = stable.entry(path.clone()).or_insert((size, now));
+                                if st.0 != size {
+                                    *st = (size, now);
+                                }
+                                if !already_seen
+                                    && (changed || fresh)
+                                    && now.duration_since(st.1) >= Duration::from_millis(250)
+                                {
+                                    self.seen_downloads
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(path.clone(), stamp);
+                                    let mut found = entry;
+                                    found["waited_ms"] = json!(start.elapsed().as_millis() as u64);
+                                    return Ok(json!({
+                                        "found": true,
+                                        "file": found,
+                                        "dir": dir_buf.display().to_string(),
+                                    }));
+                                }
+                            }
+                        }
+                        files.push(entry);
+                    }
+                    if start.elapsed() >= timeout {
+                        files.sort_by(|a, b| {
+                            b["modified_ms"]
+                                .as_u64()
+                                .cmp(&a["modified_ms"].as_u64())
+                        });
+                        return Ok(json!({
+                            "found": false,
+                            "timed_out": true,
+                            "dir": dir_buf.display().to_string(),
+                            "waited_ms": start.elapsed().as_millis() as u64,
+                            "files": files,
+                        }));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            other => Err(anyhow!(
+                "unknown downloads op: {other} (expected list|wait)"
             )),
         }
     }

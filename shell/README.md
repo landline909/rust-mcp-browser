@@ -1,4 +1,4 @@
-# rmb-shell (P1)
+# rmb-shell (P1–P3)
 
 A minimal native browser window built on **Chromium Embedded Framework (CEF 158)** with a Rust host, written as the self-hosted shell for `rust-mcp-browser`.
 
@@ -15,7 +15,9 @@ What it does today:
 - `target=_blank` / `window.open` popups open as new tabs in the tab bar; DevTools popups still get their own window.
 - New tabs/popups open in the active Space and inherit its isolation; the address bar, back/forward and reload act on the active tab of the active Space.
 - Updates the window title from the page title.
-- Accepts `--url=...`, `RMB_REMOTE_DEBUG_PORT` (default `9222`), `RMB_USER_DATA_DIR` (default `<exe dir>/rmb-shell-data`) and `RMB_DEBUG_KEYS=1` (log address-bar key events).
+- Downloads: a CEF `DownloadHandler` (`can_download` allows every download, `on_before_download` picks the target file) saves files into `RMB_DOWNLOAD_DIR` when set, otherwise `%USERPROFILE%\Downloads` (falls back to `$HOME/Downloads` / `%TEMP%\rmb-downloads`). File names are sanitised (control chars and `<>:"/\|?*` stripped, trailing dots/spaces trimmed) and Windows paths are normalised to `\` because Chromium refuses forward-slash paths. Progress is logged only with `RMB_DEBUG_UI=1` (`[rmb-download] updated …`).
+- External tab close: closing a tab from outside the UI thread (CDP `Target.closeTarget` / `Page.close` / `window.close()` on a popup) is handled by scheduling an `RmbExternalCloseTask` on the UI thread, which removes the tab from its Space and destroys the CEF browser so no blank tab is left behind. `do_close` always returns 1 so the UI itself stays in control of removal.
+- Accepts `--url=...`, `RMB_REMOTE_DEBUG_PORT` (default `9222`), `RMB_USER_DATA_DIR` (default `<exe dir>/rmb-shell-data`), `RMB_DOWNLOAD_DIR` (download folder) and `RMB_DEBUG_KEYS=1` (log address-bar key events).
 - Exposes a standard Chrome DevTools (CDP) endpoint on `http://127.0.0.1:9222` (`/json/version`, `/json/list`, browser/page WebSockets).
 
 ## Usage
