@@ -6,7 +6,9 @@ What it does today:
 
 - Opens a native top-level window (CEF Views, 1280x800) with a browser toolbar: Back / Forward / Reload buttons and an address bar.
 - Address bar: type a URL (or search terms) and press Enter; `https://` is added automatically for hosts (`example.org` → `https://example.org/`), plain words fall back to a Bing search. Esc restores the current page URL. The bar follows navigation automatically (including CDP-driven navigation).
-- Opens `target=_blank` / `window.open` popups in their own top-level windows (no toolbar).
+- Tab bar above the toolbar: `+` opens a new tab, clicking a tab title switches to it, `×` closes it (closing the active tab activates its neighbour; closing the last tab closes the window and exits). Tab titles follow the page title and are truncated to 22 cells.
+- Keyboard shortcuts on the main window: Ctrl+T (new tab), Ctrl+W (close tab), Ctrl+Tab / Ctrl+Shift+Tab (next / previous tab), Ctrl+L (focus address bar), Ctrl+R (reload).
+- `target=_blank` / `window.open` popups open as new tabs in the tab bar; DevTools popups still get their own window.
 - Updates the window title from the page title.
 - Accepts `--url=...`, `RMB_REMOTE_DEBUG_PORT` (default `9222`), `RMB_USER_DATA_DIR` (default `<exe dir>/rmb-shell-data`) and `RMB_DEBUG_KEYS=1` (log address-bar key events).
 - Exposes a standard Chrome DevTools (CDP) endpoint on `http://127.0.0.1:9222` (`/json/version`, `/json/list`, browser/page WebSockets).
