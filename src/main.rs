@@ -210,6 +210,18 @@ fn mcp_err(e: anyhow::Error) -> ErrorData {
     ErrorData::internal_error(format!("{e:#}"), None)
 }
 
+/// Refuse AI browser calls while the user holds manual control (rmb-shell "接手" pill).
+/// No-op when no shell control endpoint answers (launch mode / older shell).
+fn guard_takeover(tool: &str) -> Result<(), ErrorData> {
+    if browser::control_touch(tool) == Some(true) {
+        return Err(ErrorData::invalid_request(
+            browser::USER_TAKEOVER_MSG.to_string(),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 fn pretty(v: Value) -> Result<String, ErrorData> {
     serde_json::to_string_pretty(&v)
         .map_err(|e| ErrorData::internal_error(format!("serialize result: {e}"), None))
@@ -231,6 +243,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<OpenParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_open")?;
         let v = self
             .session
             .open(&p.url, p.new_tab.unwrap_or(false), p.wait_ms)
@@ -246,6 +259,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<SnapshotParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_snapshot")?;
         let v = self
             .session
             .snapshot(p.max_elements.unwrap_or(80) as usize)
@@ -261,6 +275,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<ActParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_act")?;
         let mut actions = Vec::with_capacity(p.steps.len());
         for (i, step) in p.steps.into_iter().enumerate() {
             actions.push(
@@ -279,6 +294,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<EvalParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_eval")?;
         let v = self.session.eval(&p.expression).await.map_err(mcp_err)?;
         pretty(v)
     }
@@ -290,6 +306,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<ShotParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_screenshot")?;
         let v = self
             .session
             .screenshot(p.path.as_deref(), p.full_page.unwrap_or(false))
@@ -305,6 +322,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<TabsParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_tabs")?;
         let v = self
             .session
             .tabs(&p.op, p.index, p.url.as_deref())
@@ -317,6 +335,7 @@ impl BrowserServer {
         description = "Press a key or combo, and/or type text, in the active tab. Use key like \"Enter\", \"Escape\", \"Tab\", \"ArrowDown\", \"F5\", \"Control+A\", \"Ctrl+Shift+R\"; text types literal characters into the focused element. Returns pressed/typed counts and dialog info if a JavaScript dialog opened."
     )]
     async fn browser_key(&self, Parameters(p): Parameters<KeyParams>) -> Result<String, ErrorData> {
+        guard_takeover("browser_key")?;
         let v = self
             .session
             .key(p.key.as_deref(), p.text.as_deref(), p.repeat, p.delay_ms)
@@ -332,6 +351,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<CookiesParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_cookies")?;
         let op = match p.op.as_str() {
             "list" => CookieOp::List { url: p.url },
             "set" => {
@@ -380,6 +400,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<DialogParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_dialog")?;
         let v = self
             .session
             .dialog(&p.op, p.prompt_text.as_deref(), p.wait_ms)
@@ -395,6 +416,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<DownloadsParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_downloads")?;
         let v = self
             .session
             .downloads(&p.op, p.filename.as_deref(), p.timeout_ms, p.dir.as_deref())
@@ -410,6 +432,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<UploadParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_upload")?;
         let v = self
             .session
             .upload(&p.target, &p.files)
@@ -425,6 +448,7 @@ impl BrowserServer {
         &self,
         Parameters(p): Parameters<NetworkParams>,
     ) -> Result<String, ErrorData> {
+        guard_takeover("browser_network")?;
         let cmd = NetCmd {
             op: p.op,
             urls: p.urls,

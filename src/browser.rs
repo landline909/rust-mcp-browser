@@ -31,6 +31,54 @@ pub enum Action {
     Wait { ms: u64 },
 }
 
+// ------------------------------------------------------------ user takeover (rmb-shell)
+
+/// Message returned to the model while the user holds manual control of the browser.
+pub const USER_TAKEOVER_MSG: &str = "user_takeover: 用户已手动接手浏览器（点了窗口右下角的「接手」），AI 操作已暂停。请等用户在浏览器窗口点击「交还 AI」后再继续，不要重试本操作。";
+
+fn control_port() -> Option<u16> {
+    match std::env::var("RMB_CONTROL_PORT") {
+        Ok(v) => match v.trim().parse::<u16>() {
+            Ok(0) => None,
+            Ok(p) => Some(p),
+            Err(_) => Some(9223),
+        },
+        Err(_) => Some(9223),
+    }
+}
+
+/// Tiny blocking HTTP round-trip to rmb-shell's control endpoint (127.0.0.1 only).
+fn control_http(method: &str, path: &str) -> Option<Value> {
+    use std::io::{Read, Write};
+    let port = control_port()?;
+    let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_millis(300))).ok()?;
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).ok()?;
+    let body = buf.split_once("\r\n\r\n")?.1;
+    serde_json::from_str(body).ok()
+}
+
+/// Tell rmb-shell the AI is driving the browser now; returns Some(true) when the user has
+/// taken over. None when no shell endpoint answers (launch mode, or an older shell).
+pub fn control_touch(tool: &str) -> Option<bool> {
+    let v = control_http("POST", &format!("/control/activity?tool={tool}"))?;
+    Some(v.get("takenOver").and_then(|b| b.as_bool()).unwrap_or(false))
+}
+
+/// Whether the user currently holds manual control (without refreshing activity).
+pub fn control_taken_over() -> bool {
+    control_http("GET", "/control/state")
+        .and_then(|v| v.get("takenOver").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
 struct State {
     /// Set when we launched our own Chromium.
     browser: Option<Browser>,
@@ -1256,6 +1304,9 @@ impl BrowserSession {
         }
         let mut done = Vec::new();
         for (i, action) in actions.iter().enumerate() {
+            if control_taken_over() {
+                return Err(anyhow!("{}（已在第 {i} 步前停止）", USER_TAKEOVER_MSG));
+            }
             match action {
                 Action::Wait { ms } => {
                     tokio::time::sleep(Duration::from_millis((*ms).min(60_000))).await;

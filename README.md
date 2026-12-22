@@ -2,7 +2,7 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。**P2** 已落地书签（星标 + 书签栏）与加密密码库（独立管理窗口 + 登录页自动填充）。**P3** 已补齐 MCP 工具：键盘按键、Cookie 读写、JS 对话框（alert/confirm/prompt）处理、文件下载等待与列出，以及 `target=_blank` / `window.open` 弹窗标签的自动发现与关闭。**P4** 已落地文件上传（`browser_upload` + `browser_act` 的 `upload` 步骤）与网络控制（`browser_network`：屏蔽、mock、附加请求头、离线、请求日志）。扩展能力 CEF 暂不支持，留作后续。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 ✓ / 密码库 ✓ → P3 按键 ✓ / Cookie ✓ / 对话框 ✓ / 下载 ✓ → P4 上传 ✓ / 网络控制 ✓ → 扩展（待评估）。
+> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。**P2** 已落地书签（星标 + 书签栏）与加密密码库（独立管理窗口 + 登录页自动填充）。**P3** 已补齐 MCP 工具：键盘按键、Cookie 读写、JS 对话框（alert/confirm/prompt）处理、文件下载等待与列出，以及 `target=_blank` / `window.open` 弹窗标签的自动发现与关闭。**P4** 已落地文件上传（`browser_upload` + `browser_act` 的 `upload` 步骤）与网络控制（`browser_network`：屏蔽、mock、附加请求头、离线、请求日志）。**P5** 已落地「用户接手」：`rmb-shell` 被 MCP 驱动时，窗口右下角出现 `AI 正在控制浏览器 · 接手` 浮层，用户点「接手」后 AI 的工具调用立即被拒绝（`user_takeover`），再点「交还 AI」恢复。扩展能力 CEF 暂不支持，留作后续。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 ✓ / 密码库 ✓ → P3 按键 ✓ / Cookie ✓ / 对话框 ✓ / 下载 ✓ → P4 上传 ✓ / 网络控制 ✓ → P5 用户接手 ✓ → 扩展（待评估）。
 >
 > 仓库：<https://github.com/landline909/rust-mcp-browser>
 
@@ -40,6 +40,13 @@
 - **请求日志**：`browser_network op=log` 返回最近 400 条事件的环形缓冲（`request` / `response` / `failed` / `mock` / `blocked`，含 `seq`、时间戳 `t`、`id`、`url`、`type`、`status`/`error`/`blocked` 等），启动/附着时会自动 `Network.enable` 并持续收集；`filter` 按 URL 或 kind 子串过滤，`limit` 取最近 N 条。
 - **策略作用域**：网络策略保存在当前 MCP 会话（进程）内，对该会话里的所有标签生效，之后新开的标签/弹窗也会自动套用（`open_tab`/弹窗接入时重新下发）；MCP 进程退出后策略随之失效并恢复默认。`reset` 清空屏蔽/请求头/离线/mock（日志保留，`clear_log` 清空）。
 
+### 用户接手（P5）
+
+- **浮层**：`rmb-shell` 主窗口右下角有一枚浮层（CEF `add_overlay_view`，`DOCKING_MODE_BOTTOM_RIGHT`）：AI 正在驱动浏览器时显示 `AI 正在控制浏览器 [接手]`；用户点「接手」后变为 `你已接手 · AI 已暂停 [交还 AI]`，整个浮层保持显示直到用户点「交还 AI」。空闲（10 秒无 AI 活动）后自动隐藏。
+- **控制端点**：`rmb-shell` 在 `127.0.0.1:9223` 起一个本地 HTTP 控制口（`RMB_CONTROL_PORT` 可改，设 `0` 关闭）：`GET /control/state` → `{busy,takenOver,tool}`、`POST /control/activity?tool=<name>`（AI 活跃租约 10s）、`POST /control/takeover`、`POST /control/resume`。
+- **MCP 侧**：每次工具调用先向控制口 `POST /control/activity` 续租并取回 `takenOver`；若为 `true`，工具直接返回 JSON-RPC 错误 `-32600 user_takeover: 用户已手动接手浏览器…`（不执行、不重试）。`browser_act` 在每一步执行前还会再 `GET /control/state` 检查一次，中途被接手会停在下一步之前。
+- **作用域**：仅附着模式（`RMB_CDP_PORT`/`RMB_CDP_WS` 指向 `rmb-shell`）有浮层；launch 模式（MCP 自己拉起 Edge/Chrome）没有控制口，调用直接放行。旧版壳没有控制口时同样放行（连接失败即忽略）。
+
 ## 环境变量
 
 | 变量 | 说明 |
@@ -50,6 +57,7 @@
 | `RMB_CDP_PORT` | 附着到已运行的浏览器/`rmb-shell` 的 CDP 端口（如 `9222`），不再自己启动浏览器 |
 | `RMB_CDP_WS` | 直接给出浏览器级 CDP WebSocket 地址（优先于 `RMB_CDP_PORT`） |
 | `RMB_DOWNLOAD_DIR` | 下载保存目录（MCP 服务与 `rmb-shell` 共用），默认 `%USERPROFILE%\Downloads` |
+| `RMB_CONTROL_PORT` | `rmb-shell` 的本地 AI 控制/接手端口，默认 `9223`；`0` 关闭浮层与控制口（MCP 侧不设时默认连 9223，连不上则跳过） |
 
 ## P1–P3：CEF 自研浏览器外壳（`shell/`）
 
@@ -129,6 +137,7 @@ RMB_CDP_PORT=9222 python tests/smoke.py target/release/rust-mcp-browser.exe
 - 上传仅支持 `<input type=file>`（含 `multiple`）；拖拽上传区域、`contenteditable` 富文本里的文件粘贴暂不支持——用 `browser_eval`/`DataTransfer` 兜底。
 - Chrome 扩展（`--load-extension` / Chrome Web Store）在 CEF 合金运行时下不受支持——扩展能力暂未实现（P2 仅评估）。
 - 单进程单会话模型，工具调用在进程内串行执行；还没做多 Space 隔离的 MCP 侧感知和 MCP 端口鉴权（stdio 本地通信）。
+- 用户接手浮层只在附着到 `rmb-shell` 时存在（launch 模式无壳窗口、无浮层，也不拦截）；控制口仅监听 127.0.0.1 且无鉴权，只适合本机使用。
 - 密码库目前为自动解锁模式（DPAPI 绑定当前 Windows 用户），尚未提供主密码二次校验与导入/导出界面。
 
 ## 参考与致谢

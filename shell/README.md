@@ -1,4 +1,4 @@
-# rmb-shell (P1–P3)
+# rmb-shell (P1–P5)
 
 A minimal native browser window built on **Chromium Embedded Framework (CEF 158)** with a Rust host, written as the self-hosted shell for `rust-mcp-browser`.
 
@@ -17,6 +17,7 @@ What it does today:
 - Updates the window title from the page title.
 - Downloads: a CEF `DownloadHandler` (`can_download` allows every download, `on_before_download` picks the target file) saves files into `RMB_DOWNLOAD_DIR` when set, otherwise `%USERPROFILE%\Downloads` (falls back to `$HOME/Downloads` / `%TEMP%\rmb-downloads`). File names are sanitised (control chars and `<>:"/\|?*` stripped, trailing dots/spaces trimmed) and Windows paths are normalised to `\` because Chromium refuses forward-slash paths. Progress is logged only with `RMB_DEBUG_UI=1` (`[rmb-download] updated …`).
 - External tab close: closing a tab from outside the UI thread (CDP `Target.closeTarget` / `Page.close` / `window.close()` on a popup) is handled by scheduling an `RmbExternalCloseTask` on the UI thread, which removes the tab from its Space and destroys the CEF browser so no blank tab is left behind. `do_close` always returns 1 so the UI itself stays in control of removal.
+- User takeover pill: while the MCP server drives this window, a dark overlay view docked at the bottom-right (`add_overlay_view`, `BOTTOM_RIGHT`) shows `AI 正在控制浏览器  [接手]`. Clicking `接手` flips the shell into manual-control state; the pill then reads `你已接手 · AI 已暂停  [交还 AI]` and stays until the user clicks `交还 AI`. The pill auto-hides 10s after the last AI activity. Under the hood the shell exposes a loopback HTTP control endpoint (`127.0.0.1:9223`, `RMB_CONTROL_PORT` overrides, `0` disables): `GET /control/state` -> `{busy,takenOver,tool}`, `POST /control/activity?tool=<name>` (starts/refreshes the 10s AI lease), `POST /control/takeover`, `POST /control/resume`. The MCP server calls `/control/activity` before every tool call and gets `takenOver` back, refusing its own calls while the user holds control.
 - Accepts `--url=...`, `RMB_REMOTE_DEBUG_PORT` (default `9222`), `RMB_USER_DATA_DIR` (default `<exe dir>/rmb-shell-data`), `RMB_DOWNLOAD_DIR` (download folder) and `RMB_DEBUG_KEYS=1` (log address-bar key events).
 - Exposes a standard Chrome DevTools (CDP) endpoint on `http://127.0.0.1:9222` (`/json/version`, `/json/list`, browser/page WebSockets).
 

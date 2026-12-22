@@ -15,7 +15,11 @@ mod vault;
 
 use cef::*;
 use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 fn debug_ui() -> bool {
     std::env::var_os("RMB_DEBUG_UI").is_some()
@@ -160,6 +164,298 @@ impl UiHandles {
 thread_local! {
     static UI: RefCell<Option<UiHandles>> = const { RefCell::new(None) };
     static LAST_SUBMIT: RefCell<Option<(String, std::time::Instant)>> = const { RefCell::new(None) };
+    static CONTROL_UI: RefCell<Option<ControlUi>> = const { RefCell::new(None) };
+}
+
+// ---------------------------------------------------------------- AI control / user takeover
+//
+// The MCP server talks to the shell over a tiny HTTP endpoint on 127.0.0.1
+// (RMB_CONTROL_PORT, default 9223; set 0 to disable):
+//   POST /control/activity?tool=<name>  the AI is driving the browser right now
+//   GET  /control/state                 { busy, takenOver, tool }
+//   POST /control/takeover              user takes manual control (AI calls are refused)
+//   POST /control/resume                user hands control back to the AI
+//
+// While the AI is active the main window shows a bottom-right pill with a "接手"
+// button; once the user clicks it the pill flips to "你已接手 · AI 已暂停 / 交还 AI"
+// and stays visible until the user hands control back.
+
+const DEFAULT_CONTROL_PORT: u16 = 9223;
+const CONTROL_BUSY_MS: u64 = 10_000;
+const COLOR_CONTROL_PILL: u32 = 0xFF_202124;
+const COLOR_CONTROL_TEXT: u32 = 0xFF_FFFF_FF;
+const COLOR_CONTROL_ACTION: u32 = 0xFF_8AB4F8;
+
+struct ControlState {
+    /// `control_now_ms()` timestamp of the last AI activity (None = never / cleared).
+    last_activity_ms: Option<u64>,
+    taken_over: bool,
+    tool: String,
+}
+
+struct ControlUi {
+    panel: Panel,
+    overlay: OverlayController,
+    status: LabelButton,
+    action: LabelButton,
+    visible: bool,
+    taken_over: bool,
+}
+
+fn control_now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn control_state() -> &'static Mutex<ControlState> {
+    static STATE: OnceLock<Mutex<ControlState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(ControlState {
+            last_activity_ms: None,
+            taken_over: false,
+            tool: String::new(),
+        })
+    })
+}
+
+/// (busy, taken_over): busy means the AI touched the browser within the lease window.
+fn control_snapshot() -> (bool, bool) {
+    let st = control_state().lock().unwrap();
+    let busy = st
+        .last_activity_ms
+        .map(|t| control_now_ms().saturating_sub(t) < CONTROL_BUSY_MS)
+        .unwrap_or(false);
+    (busy, st.taken_over)
+}
+
+fn control_state_json() -> String {
+    let st = control_state().lock().unwrap();
+    let busy = st
+        .last_activity_ms
+        .map(|t| control_now_ms().saturating_sub(t) < CONTROL_BUSY_MS)
+        .unwrap_or(false);
+    serde_json::json!({ "busy": busy, "takenOver": st.taken_over, "tool": st.tool }).to_string()
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
+    let mut buf = [0u8; 2048];
+    let n = stream.read(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let first = text.lines().next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (status, body) = match (method, route) {
+        ("GET", "/control/state") => ("200 OK", control_state_json()),
+        ("POST", "/control/activity") => {
+            {
+                let mut st = control_state().lock().unwrap();
+                st.last_activity_ms = Some(control_now_ms());
+                if let Some(tool) = query_param(query, "tool") {
+                    st.tool = tool;
+                }
+            }
+            ("200 OK", control_state_json())
+        }
+        ("POST", "/control/takeover") => {
+            control_state().lock().unwrap().taken_over = true;
+            ("200 OK", control_state_json())
+        }
+        ("POST", "/control/resume") => {
+            {
+                let mut st = control_state().lock().unwrap();
+                st.taken_over = false;
+                // Returning control resets the lease so the pill disappears right away.
+                st.last_activity_ms = None;
+            }
+            ("200 OK", control_state_json())
+        }
+        _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes())
+}
+
+fn start_control_server(port: u16) {
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("rmb-shell: control endpoint 127.0.0.1:{port} unavailable: {e}");
+            return;
+        }
+    };
+    eprintln!("rmb-shell: control endpoint http://127.0.0.1:{port}");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = handle_control_http(&mut s);
+        }
+    });
+}
+
+wrap_button_delegate! {
+    struct RmbControlStatusLabel {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 150, height: 30 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_button_delegate! {
+    struct RmbControlActionButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 62, height: 30 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            toggle_manual_takeover();
+        }
+    }
+}
+
+/// Click on the pill: flip between "AI is in control" and "user took over".
+fn toggle_manual_takeover() {
+    {
+        let mut st = control_state().lock().unwrap();
+        st.taken_over = !st.taken_over;
+        if !st.taken_over {
+            st.last_activity_ms = None;
+        }
+    }
+    apply_control_ui();
+}
+
+/// Create the pill and dock it bottom-right over the page content. UI thread only.
+fn init_control_ui(window: &mut Window) -> Option<()> {
+    let mut status_delegate = RmbControlStatusLabel::new();
+    let status = label_button_create(
+        Some(&mut status_delegate),
+        Some(&CefString::from("AI 正在控制浏览器")),
+    )?;
+    let mut action_delegate = RmbControlActionButton::new();
+    let action = label_button_create(
+        Some(&mut action_delegate),
+        Some(&CefString::from("接手")),
+    )?;
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        status.set_text_color(state, COLOR_CONTROL_TEXT);
+        action.set_text_color(state, COLOR_CONTROL_ACTION);
+    }
+    action.set_text_color(ButtonState::HOVERED, COLOR_CONTROL_TEXT);
+    action.set_tooltip_text(Some(&CefString::from(
+        "接手后 AI 的浏览器操作会被暂停，再点一次「交还 AI」恢复",
+    )));
+
+    let panel = panel_create(None)?;
+    panel.set_background_color(COLOR_CONTROL_PILL);
+    let _layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 2,
+        inside_border_horizontal_spacing: 12,
+        inside_border_vertical_spacing: 4,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut sv = View::from(&status);
+    panel.add_child_view(Some(&mut sv));
+    let mut av = View::from(&action);
+    panel.add_child_view(Some(&mut av));
+
+    let mut panel_view = View::from(&panel);
+    let overlay = window.add_overlay_view(Some(&mut panel_view), DockingMode::BOTTOM_RIGHT, 1)?;
+    overlay.set_insets(Some(&Insets {
+        top: 0,
+        left: 0,
+        bottom: 16,
+        right: 16,
+    }));
+    overlay.size_to_preferred_size();
+    overlay.set_visible(0);
+    CONTROL_UI.with(|cell| {
+        *cell.borrow_mut() = Some(ControlUi {
+            panel,
+            overlay,
+            status,
+            action,
+            visible: false,
+            taken_over: false,
+        });
+    });
+    Some(())
+}
+
+/// Sync the pill with the control state. UI thread only.
+fn apply_control_ui() {
+    let (busy, taken_over) = control_snapshot();
+    CONTROL_UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else { return };
+        let visible = busy || taken_over;
+        if ui.visible != visible {
+            ui.overlay.set_visible(if visible { 1 } else { 0 });
+            ui.visible = visible;
+            // Background set before the view is attached does not stick; re-apply once shown.
+            ui.panel.set_background_color(COLOR_CONTROL_PILL);
+        }
+        if ui.taken_over != taken_over {
+            ui.taken_over = taken_over;
+            if taken_over {
+                ui.status.set_text(Some(&CefString::from("你已接手 · AI 已暂停")));
+                ui.action.set_text(Some(&CefString::from("交还 AI")));
+            } else {
+                ui.status.set_text(Some(&CefString::from("AI 正在控制浏览器")));
+                ui.action.set_text(Some(&CefString::from("接手")));
+            }
+        }
+    });
+}
+
+wrap_task! {
+    struct RmbControlRefreshTask {}
+    impl Task {
+        fn execute(&self) {
+            apply_control_ui();
+        }
+    }
+}
+
+/// Poll the control state off the UI thread; post a task only when busy/taken changes.
+/// (A lease has to expire on its own after the last AI call, so this cannot be push-only.)
+fn start_control_poller() {
+    std::thread::spawn(move || {
+        let mut last: Option<(bool, bool)> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let cur = control_snapshot();
+            if last != Some(cur) {
+                last = Some(cur);
+                let mut task = RmbControlRefreshTask::new();
+                post_task(ThreadId::UI, Some(&mut task));
+            }
+        }
+    });
 }
 
 fn main_browser() -> Option<Browser> {
@@ -2297,6 +2593,8 @@ wrap_window_delegate! {
                     let mut view = View::from(root);
                     window.add_child_view(Some(&mut view));
                 }
+                drop(root);
+                init_control_ui(window);
                 // Keyboard shortcuts (main window only).
                 window.set_accelerator(CMD_NEW_TAB, 0x54, 0, 1, 0, 1); // Ctrl+T
                 window.set_accelerator(CMD_CLOSE_TAB, 0x57, 0, 1, 0, 1); // Ctrl+W
@@ -3072,6 +3370,15 @@ fn main() {
         1,
         "CEF initialize failed"
     );
+
+    let control_port = std::env::var("RMB_CONTROL_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_CONTROL_PORT);
+    if control_port != 0 {
+        start_control_server(control_port);
+        start_control_poller();
+    }
 
     run_message_loop();
     // Drop UI-thread CEF handles before shutting CEF down.
