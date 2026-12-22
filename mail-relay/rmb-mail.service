@@ -5,12 +5,28 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=rmb-mail
+Group=rmb-mail
 EnvironmentFile=/etc/rmb-mail.env
 ExecStart=/usr/bin/python3 /opt/rmb-mail/server.py
 Restart=always
 RestartSec=3
+StartLimitBurst=5
 StandardOutput=journal
 StandardError=journal
+# Hardening: the relay only needs to read its env and write /var/lib/rmb-mail.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=128M
+ReadWritePaths=/var/lib/rmb-mail
 
 [Install]
 WantedBy=multi-user.target

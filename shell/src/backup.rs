@@ -10,11 +10,11 @@
 //!   header our own `import.rs` recognises (`网址` / `账号` / `密码`), so a backup file dropped
 //!   into the download folder can be re-imported on a new PC with one click.
 //! * `write_unique` — never overwrite an earlier backup (`…-2.csv`, `…-3.csv`, …).
-//! * Membership (`license.json`): placeholder pricing ¥1 / year and ¥9.9 lifetime. Collection is
+//! * Membership (`license.json`): placeholder pricing ¥1 / year and ¥9.9 lifetime (see [`PLANS`]). Collection is
 //!   **not** gated while `placeholder` is true ("付不付费都不影响使用"); the struct already
 //!   carries the fields (plan / price / expires_at / placeholder) a real payment backend needs.
 //! * Verified mailbox (`backup-account.json`): the address + token issued by the RMB Mail relay
-//!   (`tools/rmb-mail/server.py` on OEC, `RMB_MAIL_API` overrides the base URL).
+//!   (`mail-relay/server.py` on OEC, `RMB_MAIL_API` overrides the base URL).
 //! * `post_json` — tiny blocking HTTP/1.1 client used from worker threads for the relay API.
 
 use crate::bookmarks::Bookmark;
@@ -32,7 +32,46 @@ pub const PLAN_YEAR: &str = "year";
 pub const PLAN_LIFETIME: &str = "lifetime";
 pub const PRICE_YEAR: &str = "1";
 pub const PRICE_LIFETIME: &str = "9.9";
+
+/// One membership SKU. Both are one-off purchases (no auto-renewal). `cents` is the integer
+/// minor-unit amount a future payment backend should charge (`price` stays as the display /
+/// legacy string stored in `license.json`). Every label and number derives from [`PLANS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub id: &'static str,
+    pub price: &'static str,
+    pub cents: u32,
+    pub unit: &'static str,
+    pub days: Option<i64>,
+    pub recommended: bool,
+}
+
+pub const PLANS: [Plan; 2] = [
+    Plan { id: PLAN_YEAR, price: PRICE_YEAR, cents: 100, unit: "年", days: Some(365), recommended: false },
+    Plan { id: PLAN_LIFETIME, price: PRICE_LIFETIME, cents: 990, unit: "终身", days: None, recommended: true },
+];
+
+pub fn plan(id: &str) -> Option<&'static Plan> {
+    PLANS.iter().find(|p| p.id == id)
+}
+
+impl Plan {
+    /// Compact label for status lines, e.g. `¥9.9 / 终身`.
+    pub fn short_title(&self) -> String {
+        format!("¥{} / {}", self.price, self.unit)
+    }
+    /// Button label, e.g. `¥9.9 / 终身（推荐）`.
+    pub fn button_title(&self) -> String {
+        format!("¥{} / {}{}", self.price, self.unit, if self.recommended { "（推荐）" } else { "" })
+    }
+}
+
 pub const CSV_HEADER: [&str; 7] = ["收藏夹", "标题", "网址", "账号", "密码", "备注", "站点"];
+/// Lifetime of a verified-mailbox token; keep in sync with `TOKEN_TTL` in `mail-relay/server.py`
+/// (30 days). The window shows "N 天内有效" from this single constant.
+pub const VERIFY_VALID_DAYS: i64 = 30;
+/// Upper bound for one relay response (an outbox reply carries the whole .eml as base64).
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -66,6 +105,15 @@ pub struct Collection {
 /// Join bookmarks with vault credentials: one row per credential that matches at least one
 /// bookmarked http(s) site (exact host wins over a parent/child domain match; first bookmark
 /// wins ties). Rows are ordered by folder, title, username for a stable readable backup.
+fn starts_with_ignore_ascii(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+fn is_web_url(url: &str) -> bool {
+    let u = url.trim();
+    starts_with_ignore_ascii(u, "https://") || starts_with_ignore_ascii(u, "http://")
+}
+
 pub fn collect(bookmarks: &[Bookmark], entries: &[Credential]) -> Collection {
     let mut c = Collection {
         bookmarks_total: bookmarks.len(),
@@ -73,18 +121,17 @@ pub fn collect(bookmarks: &[Bookmark], entries: &[Credential]) -> Collection {
         ..Default::default()
     };
     for b in bookmarks {
-        let u = b.url.trim();
-        if u.starts_with("http://") || u.starts_with("https://") {
+        if is_web_url(&b.url) {
             c.bookmarks_web += 1;
         }
     }
     for e in entries {
         let mut best: Option<(u8, &Bookmark)> = None;
         for b in bookmarks {
-            let url = b.url.trim();
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            if !is_web_url(&b.url) {
                 continue;
             }
+            let url = b.url.trim();
             let score = crate::vault::score_for_url(e, url);
             if score == 0 {
                 continue;
@@ -139,19 +186,34 @@ pub fn csv_escape(field: &str) -> String {
     }
 }
 
-/// UTF-8 BOM + header + CRLF rows. Re-importable by `import.rs` (a `*密码*.csv` in Downloads).
+/// Description columns (folder / title / note) come from web pages and may start with a
+/// spreadsheet formula trigger. Prefixing `'` makes Excel / WPS treat them as plain text.
+/// Credentials (username / password / url / site) are written **byte-exact** — passwords
+/// legitimately start with `-`, `+` or `@` and must survive a round trip unchanged.
+fn csv_display_field(field: &str) -> String {
+    if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{field}")
+    } else {
+        field.to_string()
+    }
+}
+
+/// UTF-8 BOM + header + CRLF rows. `导入` in `import.rs` understands the `网址/账号/密码` columns;
+/// `scan_csv_dir` deliberately skips `RMB账号密码备份-*` files so a backup sitting in Downloads is
+/// never auto-merged back into the vault (rename it, e.g. `restore.csv`, to restore on purpose).
 pub fn build_csv(rows: &[Row]) -> String {
     let mut out = String::from("\u{feff}");
     out.push_str(&CSV_HEADER.join(","));
     out.push_str("\r\n");
     for r in rows {
+        let display = [csv_display_field(&r.folder), csv_display_field(&r.title), csv_display_field(&r.note)];
         let fields = [
-            r.folder.as_str(),
-            r.title.as_str(),
+            display[0].as_str(),
+            display[1].as_str(),
             r.url.as_str(),
             r.username.as_str(),
             r.password.as_str(),
-            r.note.as_str(),
+            display[2].as_str(),
             r.site.as_str(),
         ];
         let line: Vec<String> = fields.iter().map(|f| csv_escape(f)).collect();
@@ -267,8 +329,11 @@ pub fn write_unique(dir: &Path, filename: &str, data: &[u8]) -> Result<PathBuf, 
             .open(&candidate)
         {
             Ok(mut f) => {
-                f.write_all(data)
-                    .map_err(|e| format!("写入 {} 失败：{e}", candidate.display()))?;
+                if let Err(e) = f.write_all(data) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!("写入 {} 失败：{e}", candidate.display()));
+                }
                 return Ok(candidate);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -303,26 +368,39 @@ pub fn load_license(dir: &Path) -> License {
         .unwrap_or_default()
 }
 
+/// Write `<name>.tmp` then rename over the target, so a crash never leaves a truncated JSON.
+fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let target = dir.join(name);
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, data).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
 pub fn save_license(dir: &Path, lic: &License) -> bool {
-    let _ = std::fs::create_dir_all(dir);
     let Ok(json) = serde_json::to_string_pretty(lic) else {
         return false;
     };
-    std::fs::write(dir.join("license.json"), json).is_ok()
+    write_atomic(dir, "license.json", json.as_bytes())
 }
 
 /// Record the plan the user picked. Purely a placeholder: no money moves, nothing is locked.
-pub fn activate_placeholder(dir: &Path, plan: &str, now: i64) -> Option<License> {
-    let (price, expires_at) = match plan {
-        PLAN_YEAR => (PRICE_YEAR, Some(now + 365 * 86400)),
-        PLAN_LIFETIME => (PRICE_LIFETIME, None),
-        _ => return None,
-    };
+pub fn activate_placeholder(dir: &Path, plan_id: &str, now: i64) -> Option<License> {
+    let p = plan(plan_id)?;
     let lic = License {
-        plan: Some(plan.to_string()),
-        price: Some(price.to_string()),
+        plan: Some(p.id.to_string()),
+        price: Some(p.price.to_string()),
         activated_at: Some(now),
-        expires_at,
+        expires_at: p.days.map(|d| now + d * 86400),
         placeholder: true,
     };
     if save_license(dir, &lic) {
@@ -348,12 +426,12 @@ impl License {
         }
     }
 
-    pub fn plan_title(&self) -> &'static str {
-        match self.plan.as_deref() {
-            Some(PLAN_YEAR) => "¥1 / 年",
-            Some(PLAN_LIFETIME) => "¥9.9 / 终身",
-            _ => "未选择方案",
-        }
+    pub fn plan_title(&self) -> String {
+        self.plan
+            .as_deref()
+            .and_then(plan)
+            .map(|p| p.short_title())
+            .unwrap_or_else(|| "未选择方案".to_string())
     }
 
     pub fn status_line(&self) -> String {
@@ -364,11 +442,12 @@ impl License {
                 self.plan_title()
             ),
             (Some(p), false) => {
-                let name = if p == PLAN_YEAR { "¥1 / 年" } else { "¥9.9 / 终身" };
+                let Some(name) = plan(p).map(|pl| pl.short_title()) else {
+                    return "已开通".to_string();
+                };
                 match self.expires_at {
                     Some(t) if t <= now_unix() => format!("已到期：{name} · 续费后可继续使用"),
-                    Some(_) => format!("已开通：{name}"),
-                    None => format!("已开通：{name}"),
+                    _ => format!("已开通：{name}"),
                 }
             }
         }
@@ -397,9 +476,8 @@ pub fn load_verified(dir: &Path) -> Option<Verified> {
 }
 
 pub fn save_verified(dir: &Path, v: &Verified) -> bool {
-    let _ = std::fs::create_dir_all(dir);
     match serde_json::to_string_pretty(v) {
-        Ok(json) => std::fs::write(dir.join("backup-account.json"), json).is_ok(),
+        Ok(json) => write_atomic(dir, "backup-account.json", json.as_bytes()),
         Err(_) => false,
     }
 }
@@ -408,34 +486,58 @@ pub fn clear_verified(dir: &Path) {
     let _ = std::fs::remove_file(dir.join("backup-account.json"));
 }
 
+/// `verified_at` is a local epoch second; older records (or a clock that moved backwards) are
+/// treated as valid — the relay still rejects an expired token, this is only a fast local hint.
+pub fn verified_valid(v: &Verified, now: i64) -> bool {
+    now.saturating_sub(v.verified_at) < VERIFY_VALID_DAYS * 86400
+}
+
+/// Log-safe form of an address: `n***@qq.com` (never write the full mailbox to stderr logs).
+pub fn mask_email(email: &str) -> String {
+    match email.split_once('@') {
+        Some((local, domain)) if !domain.is_empty() => {
+            let first = local.chars().next().map(|c| c.to_string()).unwrap_or_default();
+            format!("{first}***@{domain}")
+        }
+        _ => "***".to_string(),
+    }
+}
+
 pub fn normalize_email(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
+/// Same rule as `EMAIL_RE` in `mail-relay/server.py` (ASCII local part, dot-separated labels,
+/// alphabetic TLD of 2..=63 chars) so the window never accepts an address the relay then rejects.
 pub fn is_valid_email(raw: &str) -> bool {
     let e = raw.trim();
-    if e.is_empty() || e.len() > 254 || e.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if e.is_empty() || e.len() > 254 || !e.is_ascii() {
         return false;
     }
-    let mut parts = e.split('@');
-    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+    let Some((local, domain)) = e.split_once('@') else {
         return false;
     };
-    if local.is_empty() || local.len() > 64 || domain.len() < 3 {
+    if local.is_empty() || local.len() > 64 || domain.is_empty() || domain.contains('@') {
         return false;
     }
-    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") || !domain.contains('.') {
-        return false;
-    }
-    if domain
-        .chars()
-        .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
-    {
+    let local_ok = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+/=?^_`{|}~-.".contains(&b);
+    if !local.bytes().all(local_ok) {
         return false;
     }
     let labels: Vec<&str> = domain.split('.').collect();
-    labels.iter().all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'))
-        && labels.last().map(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())).unwrap_or(false)
+    let Some((tld, rest)) = labels.split_last() else {
+        return false;
+    };
+    if rest.is_empty() || !(2..=63).contains(&tld.len()) || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    rest.iter().all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 // ------------------------------------------------------------------ relay HTTP client
@@ -461,23 +563,6 @@ pub fn api_base() -> String {
         .unwrap_or_else(|| DEFAULT_API.to_string())
 }
 
-fn decode_chunked(body: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut rest = body;
-    loop {
-        let (size_line, after) = rest.split_once("\r\n")?;
-        let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
-        if size == 0 {
-            return Some(out);
-        }
-        if after.len() < size {
-            return None;
-        }
-        out.push_str(&after[..size]);
-        rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
-    }
-}
-
 fn http_post(base: &str, path: &str, body: &str, timeout: Duration) -> Result<(u16, String), String> {
     let rest = base
         .strip_prefix("http://")
@@ -489,15 +574,29 @@ fn http_post(base: &str, path: &str, body: &str, timeout: Duration) -> Result<(u
     if auth.is_empty() {
         return Err("备份服务地址无效".into());
     }
-    let (host, port) = match auth.rfind(':') {
-        Some(i) => {
-            let p: u16 = auth[i + 1..].parse().map_err(|_| "备份服务端口无效".to_string())?;
-            (&auth[..i], p)
+    let (host, port) = if let Some(rest) = auth.strip_prefix('[') {
+        // IPv6 literal: [::1] or [::1]:8096
+        let Some((h, after)) = rest.split_once(']') else {
+            return Err("备份服务地址无效".into());
+        };
+        if after.is_empty() {
+            (h, 80u16)
+        } else if let Some(p) = after.strip_prefix(':') {
+            (h, p.parse::<u16>().map_err(|_| "备份服务端口无效".to_string())?)
+        } else {
+            return Err("备份服务地址无效".into());
         }
-        None => (auth, 80u16),
+    } else {
+        match auth.rfind(':') {
+            Some(i) => {
+                let p: u16 = auth[i + 1..].parse().map_err(|_| "备份服务端口无效".to_string())?;
+                (&auth[..i], p)
+            }
+            None => (auth, 80u16),
+        }
     };
     let full_path = format!("{}{}", prefix.trim_end_matches('/'), path);
-    let addr = format!("{host}:{port}");
+    let addr = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     let sock = addr
         .to_socket_addrs()
         .map_err(|e| format!("无法解析邮件服务地址 {addr}：{e}"))?
@@ -517,9 +616,15 @@ fn http_post(base: &str, path: &str, body: &str, timeout: Duration) -> Result<(u
         .and_then(|_| stream.flush())
         .map_err(|e| format!("发送邮件请求失败：{e}"))?;
     let mut raw = Vec::new();
-    stream
+    // The relay always answers with Content-Length + Connection: close; cap the read so a
+    // misbehaving server cannot exhaust memory.
+    (&stream)
+        .take(MAX_RESPONSE_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("读取邮件服务响应失败：{e}"))?;
+    if raw.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err("邮件服务响应过大".to_string());
+    }
     let text = String::from_utf8_lossy(&raw);
     let (head, resp_body) = text
         .split_once("\r\n\r\n")
@@ -530,12 +635,7 @@ fn http_post(base: &str, path: &str, body: &str, timeout: Duration) -> Result<(u
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| "邮件服务响应状态异常".to_string())?;
-    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        decode_chunked(resp_body).unwrap_or_else(|| resp_body.to_string())
-    } else {
-        resp_body.to_string()
-    };
-    Ok((status, body))
+    Ok((status, resp_body.to_string()))
 }
 
 /// POST a JSON payload to the relay and return the parsed JSON object. HTTP errors carry the
@@ -600,7 +700,7 @@ mod tests {
         let bookmarks = vec![
             bm("汇付", "https://dashboard.huifu.com/login", Some("360收藏夹/易分钱")),
             bm("汇付首页", "https://huifu.com/", Some("360收藏夹")),
-            bm("GitHub", "https://github.com/", Some("360极速浏览器/工作")),
+            bm("GitHub", "HTTPS://github.com/login", Some("360极速浏览器/工作")),
             bm("新标签", "about:blank", None),
             bm("本地文件", "file:///D:/a.html", None),
         ];
@@ -627,6 +727,35 @@ mod tests {
         assert_eq!(c.rows[1].title, "汇付");
         assert_eq!(c.rows[2].folder, "360极速浏览器/工作");
         assert_eq!(c.rows[2].password, "p3");
+        // Scheme match is case-insensitive; URL is kept as bookmarked.
+        assert_eq!(c.rows[2].url, "HTTPS://github.com/login");
+        // IPv6 literals: the host must be the address inside brackets, not "[".
+        assert_eq!(crate::vault::host_of("http://[::1]:8080/login"), Some("::1".into()));
+    }
+
+    #[test]
+    fn csv_display_columns_are_formula_safe_but_secrets_are_exact() {
+        let rows = vec![Row {
+            folder: "@SUM(1,1)".into(),
+            title: "=cmd|' /C calc'!A0".into(),
+            url: "https://a.example/".into(),
+            username: "+8613800000000".into(),
+            password: "-p@ss=1".into(),
+            note: "\t-2+3".into(),
+            site: "a.example".into(),
+        }];
+        let csv = build_csv(&rows);
+        let parsed = crate::import::parse_csv(csv.trim_start_matches('\u{feff}'));
+        let r = &parsed[1];
+        // Display-only columns get a leading apostrophe so spreadsheets keep them as text.
+        assert_eq!(r[0], "'@SUM(1,1)");
+        assert_eq!(r[1], "'=cmd|' /C calc'!A0");
+        assert_eq!(r[5], "'\t-2+3");
+        // Secrets and identifiers are byte-exact: starting with + - @ must not be altered.
+        assert_eq!(r[3], "+8613800000000");
+        assert_eq!(r[4], "-p@ss=1");
+        assert_eq!(r[2], "https://a.example/");
+        assert_eq!(r[6], "a.example");
     }
 
     #[test]
@@ -682,7 +811,10 @@ mod tests {
         for ok in ["a@b.co", "first.last+tag@sub.example.com", "NAME@QQ.COM", " x@y.io "] {
             assert!(is_valid_email(ok), "{ok} should be valid");
         }
-        for bad in ["", "plain", "a@b", "@b.com", "a@.com", "a@b..com", "a b@c.com", "a@b.c", "a@@b.com", "a@b.com."] {
+        for bad in [
+            "", "plain", "a@b", "@b.com", "a@.com", "a@b..com", "a b@c.com", "a@b.c", "a@@b.com",
+            "a@b.com.", "用户@qq.com", "a@b.12", "a@-b.com", "a@b-.com",
+        ] {
             assert!(!is_valid_email(bad), "{bad} should be invalid");
         }
         assert_eq!(normalize_email("  Alice@Example.COM "), "alice@example.com");
@@ -702,6 +834,7 @@ mod tests {
         assert_eq!(y.expires_at, Some(now + 365 * 86400));
         assert!(y.placeholder);
         assert!(y.is_active(now + 10 * 365 * 86400), "placeholder year plan never locks the user out");
+        assert!(y.status_line().contains("¥1 / 年"));
         let l = activate_placeholder(&dir, PLAN_LIFETIME, now).unwrap();
         assert_eq!(l.price.as_deref(), Some("9.9"));
         assert_eq!(l.expires_at, None);
@@ -709,6 +842,11 @@ mod tests {
         assert!(l.status_line().contains("占位"));
         assert_eq!(load_license(&dir).plan.as_deref(), Some("lifetime"));
         assert!(activate_placeholder(&dir, "weird", now).is_none());
+        // All labels / amounts come from the single PLANS table.
+        assert_eq!(plan(PLAN_YEAR).unwrap().button_title(), "¥1 / 年");
+        assert_eq!(plan(PLAN_LIFETIME).unwrap().button_title(), "¥9.9 / 终身（推荐）");
+        assert_eq!(plan(PLAN_YEAR).unwrap().cents, 100);
+        assert_eq!(plan(PLAN_LIFETIME).unwrap().cents, 990);
         // A real (non-placeholder) licence would be enforced by expiry.
         let real_year = License { plan: Some(PLAN_YEAR.into()), price: Some("1".into()), activated_at: Some(now), expires_at: Some(now + 365 * 86400), placeholder: false };
         assert!(real_year.is_active(now + 100));
@@ -725,9 +863,23 @@ mod tests {
         assert!(load_verified(&dir).is_none());
         let v = Verified { email: "alice@example.com".into(), token: "v1.abc.1.def".into(), verified_at: 42 };
         assert!(save_verified(&dir, &v));
-        assert_eq!(load_verified(&dir), Some(v));
+        assert_eq!(load_verified(&dir), Some(v.clone()));
         clear_verified(&dir);
         assert!(load_verified(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_window_and_log_masking() {
+        let v = Verified { email: "alice@example.com".into(), token: "t".into(), verified_at: 1_000 };
+        let day = 86400;
+        assert!(verified_valid(&v, 1_000));
+        assert!(verified_valid(&v, 1_000 + VERIFY_VALID_DAYS * day - 1));
+        assert!(!verified_valid(&v, 1_000 + VERIFY_VALID_DAYS * day));
+        // Local clock slightly behind verified_at must not lock the user out.
+        assert!(verified_valid(&v, 900));
+        assert_eq!(mask_email("alice@example.com"), "a***@example.com");
+        assert_eq!(mask_email("@example.com"), "***@example.com");
+        assert_eq!(mask_email("no-at-sign"), "***");
     }
 }

@@ -15,9 +15,17 @@ Stdlib only (http.server + sqlite3 + smtplib + email).  Endpoints (JSON, POST un
 Modes:
   smtp    — RMB_MAIL_SMTP_HOST / USER / PASS are configured: mail is really sent.
   outbox  — SMTP is not configured yet (placeholder): the full RFC 822 message is written to
-            <data>/outbox/*.eml and returned to the client as `eml_b64`, nothing leaves the box.
+            <data>/outbox/*.eml (mode 0600, pruned after RMB_MAIL_OUTBOX_RETENTION_DAYS, default
+            7) and returned to the client as `eml_b64`; `dev_code` is echoed back for
+            verification. Nothing leaves the box. Tokens minted in outbox mode are `v0.*` and
+            are rejected by the relay once SMTP mode is enabled (`v1.*` only).
+
+Abuse controls: per-email cooldown/daily cap, per-client-IP hourly cap
+(RMB_MAIL_IP_HOURLY, default 30) and a global hourly cap (RMB_MAIL_GLOBAL_HOURLY, default 120).
+Keep the port on a trusted network (the client speaks plain HTTP — see README security notes).
 """
 import base64
+from collections import deque
 import hashlib
 import hmac
 import json
@@ -35,7 +43,7 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 SERVICE = "rmb-mail"
 
 
@@ -79,8 +87,18 @@ TOKEN_TTL = 30 * 86400  # verified email stays valid for 30 days
 MAX_BACKUPS_PER_DAY = 20
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_ATTACH_BYTES = 2 * 1024 * 1024
+OUTBOX_RETENTION_DAYS = max(0, int(os.environ.get("RMB_MAIL_OUTBOX_RETENTION_DAYS", "7") or "7"))
+# Anti-abuse (mainly for when SMTP is switched on): per-client-IP and global hourly caps.
+IP_HOURLY_LIMIT = max(0, int(os.environ.get("RMB_MAIL_IP_HOURLY", "30") or "0"))
+GLOBAL_HOURLY_LIMIT = max(0, int(os.environ.get("RMB_MAIL_GLOBAL_HOURLY", "120") or "0"))
 
-os.makedirs(OUTBOX, exist_ok=True)
+os.makedirs(DATA, mode=0o700, exist_ok=True)
+os.makedirs(OUTBOX, mode=0o700, exist_ok=True)
+for _d in (DATA, OUTBOX):
+    try:
+        os.chmod(_d, 0o700)
+    except OSError:
+        pass
 
 
 def _read_secret():
@@ -96,11 +114,14 @@ def _read_secret():
     except OSError:
         pass
     data = secrets.token_hex(32).encode("ascii")
-    with open(path, "wb") as f:
-        f.write(data)
     try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.chmod(path, 0o600)
     except OSError:
+        # Read-only data dir: keep running with an in-memory secret (tokens expire on restart)
+        # instead of crash-looping under systemd.
         pass
     return data
 
@@ -119,6 +140,10 @@ def init_db():
     with _db_lock:
         conn = db()
         try:
+            try:
+                os.chmod(DB_PATH, 0o600)
+            except OSError:
+                pass
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS codes (
@@ -151,9 +176,64 @@ def init_db():
             conn.close()
 
 
+def prune_outbox(now=None):
+    """Outbox messages carry the backup CSV (plaintext credentials): keep them only briefly."""
+    if OUTBOX_RETENTION_DAYS <= 0:
+        return
+    cutoff = (now or time.time()) - OUTBOX_RETENTION_DAYS * 86400
+    try:
+        for name in os.listdir(OUTBOX):
+            if not name.endswith(".eml"):
+                continue
+            path = os.path.join(OUTBOX, name)
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def log(msg):
     sys.stdout.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     sys.stdout.flush()
+
+
+def mask_email(email):
+    """Logs keep only a hint of the address (a***@domain), never the full mailbox."""
+    local, _, domain = (email or "").partition("@")
+    if not domain:
+        return "***"
+    return ("%s***@%s" % (local[:1], domain)) if local else ("***@%s" % domain)
+
+
+_ip_log = {}
+_ip_lock = threading.Lock()
+
+
+def check_ip_quota(ip, now=None):
+    """Raise ApiError(429) when this client IP or the whole relay exceeded the hourly send cap."""
+    if IP_HOURLY_LIMIT <= 0 and GLOBAL_HOURLY_LIMIT <= 0:
+        return
+    now = now or time.time()
+    since = now - 3600
+    with _ip_lock:
+        for k in list(_ip_log):
+            q = _ip_log[k]
+            while q and q[0] < since:
+                q.popleft()
+            if not q:
+                del _ip_log[k]
+        if IP_HOURLY_LIMIT > 0:
+            q = _ip_log.setdefault(ip, deque())
+            if len(q) >= IP_HOURLY_LIMIT:
+                raise ApiError(429, "too_many_requests", "操作太频繁，请稍后再试")
+        if GLOBAL_HOURLY_LIMIT > 0:
+            total = sum(len(q) for q in _ip_log.values())
+            if total >= GLOBAL_HOURLY_LIMIT:
+                raise ApiError(429, "too_many_requests", "服务繁忙，请稍后再试")
+        _ip_log.setdefault(ip, deque()).append(now)
 
 
 def add_event(conn, kind, email, detail=""):
@@ -179,11 +259,17 @@ def last_event_time(conn, kind, email):
 
 
 # ------------------------------------------------------------------ helpers
-EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
+EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$")
+
+
+def sget(body, key):
+    """String field or '' — malformed JSON types must never reach .strip()/.replace() and 500."""
+    val = body.get(key)
+    return val if isinstance(val, str) else ""
 
 
 def norm_email(raw):
-    return (raw or "").strip().lower()
+    return sget({"email": raw}, "email").strip().lower()
 
 
 def valid_email(email):
@@ -195,17 +281,22 @@ def code_hash(email, code):
 
 
 def issue_token(email, now=None):
+    """Outbox (placeholder) tokens are marked v0 and are rejected once SMTP is enabled: an
+    unverified 'dev' token minted while dev_code was echoed must never work on the real relay."""
     exp = int((now or time.time()) + TOKEN_TTL)
     b64 = base64.urlsafe_b64encode(email.encode("utf-8")).decode("ascii").rstrip("=")
     sig = hmac.new(SECRET, ("verify|%s|%d" % (email, exp)).encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    return "v1.%s.%d.%s" % (b64, exp, sig)
+    ver = "v1" if SMTP_MODE else "v0"
+    return "%s.%s.%d.%s" % (ver, b64, exp, sig)
 
 
 def check_token(email, token, now=None):
-    """Returns (ok, code)."""
+    """Returns (ok, code). Each mode only accepts its own token version: outbox mints v0
+    (dev flow), SMTP mints v1 — so tokens minted in placeholder mode die when SMTP is enabled."""
     now = int(now or time.time())
     parts = (token or "").split(".")
-    if len(parts) != 4 or parts[0] != "v1":
+    expected = "v1" if SMTP_MODE else "v0"
+    if len(parts) != 4 or parts[0] != expected:
         return False, "token_invalid"
     try:
         b64 = parts[1] + "=" * (-len(parts[1]) % 4)
@@ -280,19 +371,22 @@ def send_mail(to, subject, text, attachment=None):
         return "smtp", None
     # outbox placeholder: persist the exact message that would be sent
     raw = msg.as_bytes()
+    prune_outbox()
     name = "%d-%s.eml" % (int(time.time() * 1000), secrets.token_hex(3))
-    with open(os.path.join(OUTBOX, name), "wb") as f:
+    path = os.path.join(OUTBOX, name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
         f.write(raw)
     return "outbox", raw
 
 
-def verify_mail_text(email, code):
+def verify_mail_text(code):
     return (
         "你好，\n\n"
         "你正在 RMB 浏览器中验证邮箱，验证码是：\n\n"
         "    %s\n\n"
         "验证码 10 分钟内有效。如果不是你本人操作，请忽略这封邮件。\n\n"
-        "—— RMB 浏览器 · 账号备份（纯本地）\n" % code
+        "—— RMB 浏览器 · 账号备份\n" % code
     )
 
 
@@ -303,7 +397,7 @@ def backup_mail_text(count, filename):
         "附件：%s\n"
         "（CSV，UTF-8 带 BOM，可用 Excel / WPS 直接打开）\n\n"
         "安全提示：附件包含明文账号与密码，请妥善保管本邮件；导入完成后建议删除这封邮件。\n\n"
-        "—— RMB 浏览器 · 账号备份（纯本地）\n" % (count, filename)
+        "—— RMB 浏览器 · 账号备份\n" % (count, filename)
     )
 
 
@@ -333,17 +427,43 @@ def api_verify_send(body):
                 raise ApiError(429, "too_many_today", "今天发送验证码的次数太多，请明天再试")
             code = "%06d" % secrets.randbelow(1000000)
             conn.execute("UPDATE codes SET used=1 WHERE email=? AND used=0", (email,))
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO codes(email, code_hash, created_at, expires_at, attempts, used) VALUES(?,?,?,?,0,0)",
                 (email, code_hash(email, code), now, now + CODE_TTL),
             )
-            add_event(conn, "code_sent", email, "mode=%s" % ("smtp" if SMTP_MODE else "outbox"))
+            code_id = cur.lastrowid
+            # Reserve the rate-limit slot before the network call so concurrent requests cannot
+            # both pass the checks; rolled back below when the mail could not be handed off.
+            ev = conn.execute(
+                "INSERT INTO events(kind, email, created_at, detail) VALUES(?,?,?,?)",
+                ("code_sent", email, now, "pending mode=%s" % ("smtp" if SMTP_MODE else "outbox")),
+            )
+            event_id = ev.lastrowid
             conn.commit()
         finally:
             conn.close()
-    subject = "【RMB 浏览器】邮箱验证码 %s" % code
-    mode, _ = send_mail(email, subject, verify_mail_text(email, code))
-    log("verify/send email=%s mode=%s" % (email, mode))
+    subject = "【RMB 浏览器】邮箱验证码"
+    try:
+        mode, _ = send_mail(email, subject, verify_mail_text(code))
+    except Exception as e:  # noqa: BLE001
+        log("verify/send email=%s FAILED %s: %s" % (mask_email(email), type(e).__name__, e))
+        with _db_lock:
+            conn = db()
+            try:
+                conn.execute("DELETE FROM codes WHERE id=?", (code_id,))
+                conn.execute("DELETE FROM events WHERE id=?", (event_id,))
+                conn.commit()
+            finally:
+                conn.close()
+        raise ApiError(502, "smtp_failed", "验证码邮件发送失败，请稍后再试")
+    with _db_lock:
+        conn = db()
+        try:
+            conn.execute("UPDATE events SET detail=? WHERE id=?", ("mode=%s" % mode, event_id))
+            conn.commit()
+        finally:
+            conn.close()
+    log("verify/send email=%s mode=%s" % (mask_email(email), mode))
     out = {"ok": True, "mode": mode, "ttl_min": CODE_TTL // 60, "interval_sec": CODE_INTERVAL}
     if mode == "outbox":
         # Placeholder transport: no real mailbox is configured, hand the code back so the
@@ -354,10 +474,10 @@ def api_verify_send(body):
 
 def api_verify_check(body):
     email = norm_email(body.get("email"))
-    code = (body.get("code") or "").strip()
+    code = sget(body, "code").strip()
     if not valid_email(email):
         raise ApiError(400, "bad_email", "邮箱格式不正确，请检查后重试")
-    if not re.match(r"^\d{4,8}$", code):
+    if not re.match(r"^\d{6}$", code):
         raise ApiError(400, "bad_code", "请输入邮件里的 6 位数字验证码")
     now = time.time()
     with _db_lock:
@@ -385,13 +505,13 @@ def api_verify_check(body):
         finally:
             conn.close()
     token = issue_token(email, now)
-    log("verify/check email=%s ok" % email)
+    log("verify/check email=%s ok" % mask_email(email))
     return {"ok": True, "token": token, "email": email, "expires_in_days": TOKEN_TTL // 86400}
 
 
 def api_backup_send(body):
     email = norm_email(body.get("email"))
-    token = (body.get("token") or "").strip()
+    token = sget(body, "token").strip()
     if not valid_email(email):
         raise ApiError(400, "bad_email", "邮箱格式不正确，请检查后重试")
     ok, why = check_token(email, token)
@@ -399,9 +519,9 @@ def api_backup_send(body):
         if why == "token_expired":
             raise ApiError(401, "token_expired", "邮箱验证已过期，请重新验证邮箱")
         raise ApiError(401, "token_invalid", "邮箱尚未验证或验证信息无效，请先验证邮箱")
-    filename = sanitize_filename(body.get("filename"))
+    filename = sanitize_filename(sget(body, "filename"))
     try:
-        data = base64.b64decode((body.get("content_b64") or "").encode("ascii"), validate=True)
+        data = base64.b64decode(sget(body, "content_b64").encode("ascii"), validate=True)
     except Exception:
         raise ApiError(400, "bad_content", "备份文件内容无效")
     if not data or len(data) > MAX_ATTACH_BYTES:
@@ -410,28 +530,46 @@ def api_backup_send(body):
         count = int(body.get("count") or 0)
     except Exception:
         count = 0
+    count = max(0, min(count, 100000))
     now = time.time()
     with _db_lock:
         conn = db()
         try:
             if count_events(conn, "backup_sent", email, now - 86400) >= MAX_BACKUPS_PER_DAY:
                 raise ApiError(429, "too_many_today", "今天发送备份的次数太多，请明天再试")
+            # Reserve the daily slot before the network call (concurrent requests cannot all pass).
+            cur = conn.execute(
+                "INSERT INTO events(kind, email, created_at, detail) VALUES(?,?,?,?)",
+                ("backup_sent", email, now, "pending"),
+            )
+            event_id = cur.lastrowid
+            conn.commit()
         finally:
             conn.close()
     subject = "【RMB 浏览器】账号密码备份 · %s" % time.strftime("%Y-%m-%d %H:%M")
     try:
         mode, eml = send_mail(email, subject, backup_mail_text(count, filename), attachment=(filename, data))
-    except RuntimeError as e:
-        log("backup/send email=%s mode=smtp FAILED %s" % (email, e))
-        raise ApiError(502, "smtp_failed", "发件失败：%s" % str(e)[:160])
+    except Exception as e:  # noqa: BLE001
+        log("backup/send email=%s mode=smtp FAILED %s: %s" % (mask_email(email), type(e).__name__, e))
+        with _db_lock:
+            conn = db()
+            try:
+                conn.execute("DELETE FROM events WHERE id=?", (event_id,))
+                conn.commit()
+            finally:
+                conn.close()
+        raise ApiError(502, "smtp_failed", "邮件发送失败，请稍后再试")
     with _db_lock:
         conn = db()
         try:
-            add_event(conn, "backup_sent", email, "mode=%s bytes=%d rows=%d file=%s" % (mode, len(data), count, filename))
+            conn.execute(
+                "UPDATE events SET detail=? WHERE id=?",
+                ("mode=%s bytes=%d rows=%d file=%s" % (mode, len(data), count, filename), event_id),
+            )
             conn.commit()
         finally:
             conn.close()
-    log("backup/send email=%s mode=%s bytes=%d rows=%d" % (email, mode, len(data), count))
+    log("backup/send email=%s mode=%s bytes=%d rows=%d" % (mask_email(email), mode, len(data), count))
     out = {"ok": True, "id": secrets.token_hex(6), "mode": mode, "delivered": mode == "smtp", "count": count}
     if eml is not None:
         out["eml_b64"] = base64.b64encode(eml).decode("ascii")
@@ -455,6 +593,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -502,6 +641,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "code": "bad_json", "error": "请求格式错误"})
             return
         try:
+            if path in ("/api/verify/send", "/api/backup/send"):
+                check_ip_quota(self.client_address[0])
             result = fn(body)
             self._json(200, result)
         except ApiError as e:
@@ -515,9 +656,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
+    prune_outbox()
     srv = ThreadingHTTPServer((BIND, PORT), Handler)
     srv.daemon_threads = True
     log("rmb-mail %s listening on %s:%d mode=%s data=%s" % (VERSION, BIND, PORT, "smtp" if SMTP_MODE else "outbox", DATA))
+    if not SMTP_MODE:
+        log("NOTE outbox placeholder mode: no mail leaves this host; keep port %d on a trusted network" % PORT)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -14,7 +14,7 @@
 use super::*;
 use crate::{dbg_ui, rmb_log};
 use cef::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 struct BackupUi {
     window: Option<Window>,
@@ -35,6 +35,23 @@ struct BackupUi {
 
 thread_local! {
     static BACKUP_UI: RefCell<Option<BackupUi>> = const { RefCell::new(None) };
+    /// One relay request at a time: double-clicking must not send two codes / two mails.
+    static BACKUP_BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn backup_try_begin() -> bool {
+    BACKUP_BUSY.with(|b| {
+        if b.get() {
+            false
+        } else {
+            b.set(true);
+            true
+        }
+    })
+}
+
+fn backup_finish() {
+    BACKUP_BUSY.with(|b| b.set(false));
 }
 
 // ------------------------------------------------------------------ helpers
@@ -156,7 +173,7 @@ fn backup_refresh_preview() {
                 truncate_label(&r.title, 24),
                 user
             );
-            if let Some(btn) = backup_label(&label, 720, 24, 0xFF_3C40_43, true) {
+            if let Some(btn) = backup_label(&label, 720, 24, COLOR_TEXT_ACTIVE, true) {
                 let mut v = View::from(&btn);
                 ui.list.add_child_view(Some(&mut v));
             }
@@ -177,16 +194,29 @@ fn backup_restore_state() {
     };
     let lic = backup::load_license(&dir);
     set_backup_plan_status(&lic.status_line());
-    let saved = backup::load_verified(&dir);
-    if let Some(v) = &saved {
-        BACKUP_UI.with(|cell| {
-            if let Some(ui) = cell.borrow().as_ref() {
-                ui.email.set_text(Some(&CefString::from(v.email.as_str())));
-            }
-        });
-        set_backup_email_status(&format!("✓ 已验证：{}（30 天内有效，换邮箱需重新验证）", v.email));
-    } else {
-        set_backup_email_status("未验证：填邮箱 → 点「发送验证码」→ 填 6 位验证码 → 点「验证邮箱」");
+    let now = backup::now_unix();
+    match backup::load_verified(&dir) {
+        Some(v) if backup::verified_valid(&v, now) => {
+            BACKUP_UI.with(|cell| {
+                if let Some(ui) = cell.borrow().as_ref() {
+                    ui.email.set_text(Some(&CefString::from(v.email.as_str())));
+                }
+            });
+            set_backup_email_status(&format!(
+                "✓ 已验证：{}（{} 天内有效，换邮箱需重新验证）",
+                v.email,
+                backup::VERIFY_VALID_DAYS
+            ));
+        }
+        Some(_) => {
+            // Local hint expired (30 days). Drop the stale record and ask for a fresh code;
+            // the relay is still the final authority on token validity.
+            backup::clear_verified(&dir);
+            set_backup_email_status("验证已过期：请重新点「发送验证码」并验证邮箱");
+        }
+        None => {
+            set_backup_email_status("未验证：填邮箱 → 点「发送验证码」→ 填 6 位验证码 → 点「验证邮箱」");
+        }
     }
 }
 
@@ -223,6 +253,9 @@ fn backup_send_code() {
         set_backup_email_status("请先填写正确的邮箱地址，例如 name@qq.com");
         return;
     }
+    if !backup_try_begin() {
+        return;
+    }
     set_backup_email_status("正在发送验证码…");
     let email_t = email.clone();
     std::thread::spawn(move || {
@@ -231,7 +264,7 @@ fn backup_send_code() {
         let res = backup::post_json(&base, "/api/verify/send", &payload);
         let result = backup_api_json(res);
         let ok = backup_parse_result(&result)["ok"].as_bool().unwrap_or(false);
-        rmb_log!("[rmb-backup] send-code email={email_t} ok={ok}");
+        rmb_log!("[rmb-backup] send-code email={} ok={ok}", backup::mask_email(&email_t));
         let mut task = RmbBackupCodeDoneTask::new(email_t, result);
         post_task(ThreadId::UI, Some(&mut task));
     });
@@ -244,6 +277,7 @@ wrap_task! {
     }
     impl Task {
         fn execute(&self) {
+            backup_finish();
             let v = backup_parse_result(&self.result);
             if v["ok"].as_bool() == Some(true) {
                 let mode = v["mode"].as_str().unwrap_or("outbox");
@@ -288,6 +322,9 @@ fn backup_verify_code() {
         set_backup_email_status("请填写邮件里的 6 位验证码（占位模式见上一行提示）");
         return;
     }
+    if !backup_try_begin() {
+        return;
+    }
     set_backup_email_status("正在验证…");
     let email_t = email.clone();
     std::thread::spawn(move || {
@@ -296,7 +333,7 @@ fn backup_verify_code() {
         let res = backup::post_json(&base, "/api/verify/check", &payload);
         let result = backup_api_json(res);
         let ok = backup_parse_result(&result)["ok"].as_bool().unwrap_or(false);
-        rmb_log!("[rmb-backup] verify email={email_t} ok={ok}");
+        rmb_log!("[rmb-backup] verify email={} ok={ok}", backup::mask_email(&email_t));
         let mut task = RmbBackupVerifyDoneTask::new(email_t, result);
         post_task(ThreadId::UI, Some(&mut task));
     });
@@ -309,10 +346,11 @@ wrap_task! {
     }
     impl Task {
         fn execute(&self) {
+            backup_finish();
             let v = backup_parse_result(&self.result);
             if v["ok"].as_bool() == Some(true) {
                 let token = v["token"].as_str().unwrap_or("").to_string();
-                let days = v["expires_in_days"].as_i64().unwrap_or(30);
+                let days = v["expires_in_days"].as_i64().unwrap_or(backup::VERIFY_VALID_DAYS);
                 let saved = (|| {
                     let dir = backup_profile_dir()?;
                     let rec = backup::Verified {
@@ -369,11 +407,20 @@ fn backup_send_to_email() {
         set_backup_action_status("该邮箱尚未验证：请先点「发送验证码」并完成验证");
         return;
     }
+    if !backup::verified_valid(&v, backup::now_unix()) {
+        backup::clear_verified(&dir);
+        set_backup_email_status("验证已过期：请重新点「发送验证码」并验证邮箱");
+        set_backup_action_status("验证已过期：请重新发送验证码并验证邮箱");
+        return;
+    }
     let Some((_, col)) = backup_snapshot() else {
         return;
     };
     if col.rows.is_empty() {
         set_backup_action_status("没有可备份的账号：收藏夹里还没有匹配到已保存的账号密码");
+        return;
+    }
+    if !backup_try_begin() {
         return;
     }
     let rows_n = col.rows.len();
@@ -396,7 +443,7 @@ fn backup_send_to_email() {
         let res = backup::post_json(&base, "/api/backup/send", &payload);
         let result = backup_api_json(res);
         let ok = backup_parse_result(&result)["ok"].as_bool().unwrap_or(false);
-        rmb_log!("[rmb-backup] send-email email={email_t} rows={rows_n} ok={ok}");
+        rmb_log!("[rmb-backup] send-email email={} rows={rows_n} ok={ok}", backup::mask_email(&email_t));
         let mut task = RmbBackupEmailDoneTask::new(email_t, filename_t, csv, result);
         post_task(ThreadId::UI, Some(&mut task));
     });
@@ -411,8 +458,14 @@ wrap_task! {
     }
     impl Task {
         fn execute(&self) {
+            backup_finish();
             let v = backup_parse_result(&self.result);
             let dir = downloads_dir();
+            let written_name = |path: &std::path::Path, fallback: &str| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| fallback.to_string())
+            };
             if v["ok"].as_bool() == Some(true) {
                 let count = v["count"].as_i64().unwrap_or(0);
                 if v["delivered"].as_bool() == Some(true) {
@@ -428,12 +481,13 @@ wrap_task! {
                     .as_str()
                     .and_then(backup::b64_decode)
                     .ok_or_else(|| "邮件内容缺失".to_string())
-                    .and_then(|bytes| backup::write_unique(&dir, &eml_name, &bytes).map_err(|e| e))
+                    .and_then(|bytes| backup::write_unique(&dir, &eml_name, &bytes))
                 {
                     Ok(path) => {
+                        let actual = written_name(&path, &eml_name);
                         dbg_ui!("[rmb-backup-ui] outbox eml saved {}", path.display());
                         set_backup_action_status(&format!(
-                            "占位模式未真实投递：整封邮件已存到下载文件夹（{eml_name}）"
+                            "占位模式未真实投递：整封邮件已存到下载文件夹（{actual}）"
                         ));
                     }
                     Err(e) => {
@@ -453,10 +507,10 @@ wrap_task! {
             // Never lose the export: keep a local copy even when the mail hop failed.
             match backup::write_unique(&dir, &self.filename, self.csv.as_bytes()) {
                 Ok(path) => {
+                    let actual = written_name(&path, &self.filename);
                     dbg_ui!("[rmb-backup-ui] fallback csv saved {}", path.display());
                     set_backup_action_status(&format!(
-                        "发送失败：{msg}；CSV 已另存到下载文件夹（{}）",
-                        self.filename
+                        "发送失败：{msg}；CSV 已另存到下载文件夹（{actual}）"
                     ));
                 }
                 Err(_) => set_backup_action_status(&format!("发送失败：{msg}")),
@@ -917,7 +971,7 @@ pub(crate) fn open_backup_window() {
     // ---- card ③ placeholder pricing
     let (card3, card3_layout) = backup_card();
     let cap3 = backup_label(
-        "③ 会员方案（收款占位：实际付不付费都不影响使用，所有功能照常可用）",
+        "③ 会员方案（一次性付费、不自动续费；当前收款占位：实际付不付费都不影响使用）",
         710,
         22,
         COLOR_TEXT_ACTIVE,
@@ -925,21 +979,23 @@ pub(crate) fn open_backup_window() {
     )
     .expect("cap3");
     backup_add(&card3, &card3_layout, &cap3, 0);
+    let year_label = backup::plan(backup::PLAN_YEAR).expect("year plan").button_title();
+    let life_label = backup::plan(backup::PLAN_LIFETIME).expect("life plan").button_title();
     let plan_year_button = label_button_create(
         Some(&mut RmbBackupPlanYearButton::new()),
-        Some(&CefString::from("¥1 / 年")),
+        Some(&CefString::from(year_label.as_str())),
     )
     .expect("plan year");
     plan_year_button.set_tooltip_text(Some(&CefString::from(
-        "年付方案 ¥1 / 年（收款占位，仅记录选择，不扣款、不影响使用）",
+        "年付方案 ¥1 / 年（一次性 365 天，不自动续费；收款占位：仅记录选择，不扣款、不影响使用）",
     )));
     let plan_life_button = label_button_create(
         Some(&mut RmbBackupPlanLifeButton::new()),
-        Some(&CefString::from("¥9.9 / 终身（推荐）")),
+        Some(&CefString::from(life_label.as_str())),
     )
     .expect("plan life");
     plan_life_button.set_tooltip_text(Some(&CefString::from(
-        "终身方案 ¥9.9（收款占位，仅记录选择，不扣款、不影响使用）",
+        "终身方案 ¥9.9（一次性买断，不自动续费；收款占位：仅记录选择，不扣款、不影响使用）",
     )));
     let (row4, row4_layout) = backup_hbox(10);
     let l4 = backup_label("方案", 56, 32, COLOR_TEXT_ACTIVE, true).expect("l4");
@@ -997,9 +1053,7 @@ pub(crate) fn open_backup_window() {
                 ui.window = Some(w);
             }
         });
-        backup_restore_state();
-        backup_refresh_preview();
-        schedule_backup_hit_log();
+        // restore state / preview / hit-log are run by on_window_created above.
         dbg_ui!("[rmb-backup-ui] window opened");
     }
 }

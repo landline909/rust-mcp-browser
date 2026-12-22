@@ -137,8 +137,14 @@ pub fn host_of(url: &str) -> Option<String> {
     let u = url.trim();
     let rest = u.split_once("://").map(|(_, r)| r)?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host.split(':').next().unwrap_or(host).trim().to_ascii_lowercase();
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    // Bracketed IPv6 literal (`[::1]:8080`) keeps the address inside the brackets.
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        hostport.split(':').next().unwrap_or(hostport)
+    };
+    let host = host.trim().to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
     if host.is_empty() {
         None
