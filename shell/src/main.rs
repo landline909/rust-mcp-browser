@@ -2249,6 +2249,18 @@ wrap_window_delegate! {
             dbg_ui!("[rmb-vault] window destroyed");
         }
 
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+
+        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {
             1
         }
@@ -2327,6 +2339,20 @@ wrap_window_delegate! {
             if self.initial_show_state != ShowState::HIDDEN {
                 window.show();
             }
+        }
+
+        // CEF's Rust wrapper defaults these to 0 (false), which leaves the native
+        // minimize/maximize buttons disabled and the window unresizable — opt in explicitly.
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+
+        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 {
+            1
         }
 
         fn on_window_closing(&self, _window: Option<&mut Window>) {
