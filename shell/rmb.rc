@@ -1,0 +1,33 @@
+// Win32 resources for rmb-shell.exe: application icon + version info.
+// Compiled by build.rs (GNU windres) and linked into the exe.
+#include <winver.h>
+
+1 ICON "icon/rmb.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,1,0,0
+ PRODUCTVERSION 0,1,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "RMB"
+            VALUE "FileDescription", "RMB Browser"
+            VALUE "FileVersion", "0.1.0"
+            VALUE "InternalName", "rmb-shell"
+            VALUE "OriginalFilename", "rmb-shell.exe"
+            VALUE "ProductName", "RMB Browser"
+            VALUE "ProductVersion", "0.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

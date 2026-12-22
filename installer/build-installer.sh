@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Build the RMB Browser NSIS installer from a release build.
+#
+# Prerequisites:
+#   - `cargo xwin build --release --target x86_64-pc-windows-msvc` output in $REL_DIR
+#     (rmb-shell.exe + CEF runtime: libcef.dll, *.pak, locales, ...)
+#   - NSIS 3.x (makensis) on PATH (MSYS2: pacman -S mingw-w64-x86_64-nsis)
+#
+# Usage: bash installer/build-installer.sh
+#   REL_DIR  (default D:/AI/workbuddy/tools/cef-probe/target/x86_64-pc-windows-msvc/release)
+#   OUT_DIR  (default D:/AI/workbuddy/tools/rmb-setup)
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REL_DIR="${REL_DIR:-D:/AI/workbuddy/tools/cef-probe/target/x86_64-pc-windows-msvc/release}"
+OUT_DIR="${OUT_DIR:-D:/AI/workbuddy/tools/rmb-setup}"
+PAYLOAD="${PAYLOAD_DIR:-D:/AI/workbuddy/tools/rmb-payload}"
+VER="0.1.0"
+
+rm -rf "$PAYLOAD"; mkdir -p "$PAYLOAD/locales" "$OUT_DIR"
+for f in rmb-shell.exe libcef.dll chrome_elf.dll d3dcompiler_47.dll dxcompiler.dll \
+         vk_swiftshader.dll vulkan-1.dll vk_swiftshader_icd.json \
+         chrome_100_percent.pak chrome_200_percent.pak resources.pak icudtl.dat v8_context_snapshot.bin; do
+  cp "$REL_DIR/$f" "$PAYLOAD/$f"
+done
+# Only the locales the UI can use (en-US / zh-CN / zh-TW) — saves ~45 MB.
+for f in en-US.pak zh-CN.pak zh-TW.pak; do cp "$REL_DIR/locales/$f" "$PAYLOAD/locales/$f"; done
+
+export PATH="/d/AI/workbuddy/tools/msys64/mingw64/bin:$PATH"
+cd "$HERE"
+MSYS_NO_PATHCONV=1 makensis.exe -INPUTCHARSET UTF8 \
+  "/DPAYLOAD_DIR=$(cygpath -w "$PAYLOAD")" \
+  "/DOUT_FILE=$(cygpath -w "$OUT_DIR/RMB-Browser-Setup-$VER.exe")" \
+  rmb-browser.nsi
+ls -la "$OUT_DIR/RMB-Browser-Setup-$VER.exe"

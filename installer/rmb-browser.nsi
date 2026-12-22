@@ -1,0 +1,133 @@
+; ---------------------------------------------------------------------------
+; RMB Browser installer (NSIS 3.x, Unicode, per-user, no admin required)
+;
+; Build:
+;   makensis.exe /DPAYLOAD_DIR=<staged payload dir> /DOUT_FILE=<setup.exe> rmb-browser.nsi
+;
+; Installs to %LOCALAPPDATA%\Programs\RMB Browser (writable, so the browser
+; profile lives in <install dir>\rmb-shell-data without elevation).
+; Creates Desktop + Start Menu shortcuts and a per-user uninstall entry.
+; ---------------------------------------------------------------------------
+
+Unicode true
+ManifestDPIAware true
+RequestExecutionLevel user
+
+!include "MUI2.nsh"
+!include "FileFunc.nsh"
+
+!define APP_NAME      "RMB Browser"
+!define APP_ID        "RMBBrowser"
+!define APP_EXE       "rmb-shell.exe"
+!define APP_VER       "0.1.0"
+!define APP_PUBLISHER "RMB"
+!define APP_URL       "https://www.bing.com/"
+!define APP_ARGS      "--url=${APP_URL} --disable-gpu"
+
+!ifndef PAYLOAD_DIR
+  !define PAYLOAD_DIR "payload"
+!endif
+!ifndef OUT_FILE
+  !define OUT_FILE "RMB-Browser-Setup-${APP_VER}.exe"
+!endif
+
+!define ICON_FILE "..\shell\icon\rmb.ico"
+
+Name "${APP_NAME} ${APP_VER}"
+Caption "${APP_NAME} 安装程序"
+OutFile "${OUT_FILE}"
+InstallDir "$LOCALAPPDATA\Programs\RMB Browser"
+InstallDirRegKey HKCU "Software\${APP_ID}" "InstallDir"
+BrandingText "${APP_NAME} ${APP_VER}"
+
+; Solid LZMA: libcef.dll (~300 MB) shrinks to roughly a third.
+SetCompressor /SOLID lzma
+SetCompressorDictSize 64
+
+VIProductVersion "0.1.0.0"
+VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
+VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 安装程序"
+VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VER}"
+VIAddVersionKey /LANG=2052 "ProductVersion" "${APP_VER}"
+VIAddVersionKey /LANG=2052 "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey /LANG=2052 "LegalCopyright" "${APP_PUBLISHER}"
+
+!define MUI_ICON "${ICON_FILE}"
+!define MUI_UNICON "${ICON_FILE}"
+!define MUI_ABORTWARNING
+!define MUI_WELCOMEPAGE_TITLE "安装 ${APP_NAME} ${APP_VER}"
+!define MUI_WELCOMEPAGE_TEXT "这是一个自带 Chromium 内核的桌面浏览器：$\r$\n$\r$\n· 左上角按钮一键切换 正常 / 无痕浏览$\r$\n· 历史记录 + 搜索面板（Ctrl+Shift+A）$\r$\n· 多空间（Space）+ 360 风格收藏夹$\r$\n$\r$\n装到当前用户目录，不需要管理员权限。$\r$\n点击「下一步」继续。"
+!define MUI_FINISHPAGE_TITLE "${APP_NAME} 已安装完成"
+!define MUI_FINISHPAGE_TEXT "${APP_NAME} 已装好，桌面和开始菜单都有快捷方式。$\r$\n双击图标即可使用。"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN_TEXT "立即运行 ${APP_NAME}"
+!define MUI_FINISHPAGE_RUN_PARAMETERS "${APP_ARGS}"
+!define MUI_FINISHPAGE_LINK "访问 Bing"
+!define MUI_FINISHPAGE_LINK_LOCATION "${APP_URL}"
+
+!define MUI_WELCOMEFINISHPAGE_BITMAP "wizard-banner.bmp"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_BITMAP "wizard-header.bmp"
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_UNPAGE_FINISH
+
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+  ; Default UI language follows the system; SimpChinese is first in the table.
+FunctionEnd
+
+Section "RMB Browser（必需）" SEC_MAIN
+  SectionIn RO
+  SetOutPath "$INSTDIR"
+  SetOverwrite on
+  File /r "${PAYLOAD_DIR}\*.*"
+
+  ; Start Menu
+  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "${APP_ARGS}" "$INSTDIR\${APP_EXE}" 0
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  ; Per-user uninstall entry (Settings > Apps)
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "DisplayVersion" "${APP_VER}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "Publisher" "${APP_PUBLISHER}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "DisplayIcon" "$INSTDIR\${APP_EXE}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "QuietUninstallString" "$\"$INSTDIR\Uninstall.exe$\" /S"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "NoRepair" 1
+
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "EstimatedSize" $0
+
+  WriteRegStr HKCU "Software\${APP_ID}" "InstallDir" "$INSTDIR"
+SectionEnd
+
+Section "桌面快捷方式" SEC_DESKTOP
+  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "${APP_ARGS}" "$INSTDIR\${APP_EXE}" 0
+SectionEnd
+
+Section "Uninstall"
+  Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
+
+  ; Remove program files but keep nothing in the user profile.
+  RMDir /r "$INSTDIR"
+
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
+  DeleteRegKey HKCU "Software\${APP_ID}"
+SectionEnd

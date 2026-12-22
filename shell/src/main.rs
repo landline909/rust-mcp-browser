@@ -10,7 +10,13 @@
 //!   RMB_REMOTE_DEBUG_PORT  CDP port (default 9222)
 //!   RMB_USER_DATA_DIR      cache/profile directory (default: <exe dir>/rmb-shell-data)
 
+// Build as a GUI-subsystem program: no console window is ever created for the browser
+// process or any of its CEF helper processes (the "black box" of Chromium log lines).
+// `not(test)` keeps the unit-test harness attached to the console so `cargo test` can print.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod bookmarks;
+mod history;
 mod pill;
 mod vault;
 
@@ -35,11 +41,23 @@ fn debug_ui() -> bool {
     std::env::var_os("RMB_DEBUG_UI").is_some()
 }
 
+/// Write one line to stderr without ever panicking: in a GUI-subsystem process stderr may be
+/// closed (double-click launch), in which case the write error is simply dropped.
+fn log_write(text: &str) {
+    let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
 macro_rules! dbg_ui {
     ($($arg:tt)*) => {
         if debug_ui() {
-            eprintln!($($arg)*);
+            log_write(&format!("{}\n", format_args!($($arg)*)));
         }
+    };
+}
+
+macro_rules! rmb_log {
+    ($($arg:tt)*) => {
+        log_write(&format!("{}\n", format_args!($($arg)*)));
     };
 }
 
@@ -48,7 +66,6 @@ const DEFAULT_DEBUG_PORT: i32 = 9222;
 
 const COLOR_TOOLBAR: u32 = 0xFF_F1F3_F4;
 const COLOR_TAB_BAR: u32 = 0xFF_DADCE0;
-const COLOR_SPACE_BAR: u32 = 0xFF_FFFFFF;
 const COLOR_TAB_ACTIVE: u32 = 0xFFFF_FFFF;
 const COLOR_TAB_INACTIVE: u32 = 0xFF_E8EAED;
 const COLOR_TEXT_ACTIVE: u32 = 0xFF_202124;
@@ -61,6 +78,15 @@ const COLOR_HOVER_NEUTRAL: u32 = 0xFF_DDE1E6;
 const COLOR_PRESSED_NEUTRAL: u32 = 0xFF_CBD0D6;
 const COLOR_HOVER_BLUE: u32 = 0xFF_D7E3FB;
 const COLOR_PRESSED_BLUE: u32 = 0xFF_C2D5F7;
+// Left mode button (history/search arrow vs incognito X), drawn on the grey tab bar.
+const COLOR_MODE_HOVER: u32 = 0xFF_E8EBEF;
+const COLOR_MODE_PRESSED: u32 = 0xFF_CFD4DA;
+const COLOR_MODE_OPEN: u32 = 0xFF_D2E3FC;
+const COLOR_MODE_OPEN_HOVER: u32 = 0xFF_C3D9FA;
+const COLOR_MODE_OPEN_PRESSED: u32 = 0xFF_B1CBF7;
+const COLOR_INCOGNITO: u32 = 0xFF_7B3FE4;
+const COLOR_INCOGNITO_HOVER: u32 = 0xFF_8E58EC;
+const COLOR_INCOGNITO_PRESSED: u32 = 0xFF_6A32C9;
 
 // Window accelerator command ids (main window only).
 const CMD_NEW_TAB: i32 = 1001;
@@ -71,6 +97,7 @@ const CMD_FOCUS_ADDRESS: i32 = 1005;
 const CMD_RELOAD: i32 = 1006;
 const CMD_NEW_SPACE: i32 = 1007;
 const CMD_BOOKMARK: i32 = 1008;
+const CMD_HISTORY: i32 = 1009;
 const CMD_SPACE_BASE: i32 = 1100; // Ctrl+1..9 -> CMD_SPACE_BASE + digit
 
 /// Accent colours (ARGB, label, menu text) for Spaces — ego-style coloured dot + name.
@@ -97,6 +124,8 @@ struct TabEntry {
     close_button: LabelButton,
     title: String,
     url: String,
+    /// Opened while its Space was in incognito mode: never recorded in history / closed tabs.
+    incognito: bool,
 }
 
 /// Handles used by the toolbar/tab callbacks (all UI-thread only).
@@ -111,6 +140,10 @@ struct SpaceState {
     tabs: Vec<TabEntry>,
     active_id: Option<u64>,
     context: Option<RequestContext>,
+    /// Incognito mode: tabs opened now use an in-memory request context (no cookies / cache
+    /// survive) and nothing is written to history or recently-closed.
+    incognito: bool,
+    incognito_ctx: Option<RequestContext>,
 }
 
 /// Space preferences persisted to `<profile>/spaces.json` so names / colours survive restarts.
@@ -152,9 +185,14 @@ fn save_spaces(ui: &UiHandles) {
 }
 
 struct UiHandles {
-    space_bar: Panel,
-    /// Active Space button at the top-left (`● Space 1 ▾`); click opens the Space menu.
+    /// Compact Space icon at the left of the tab bar (`● ▾`, tinted with the Space colour).
     space_button: MenuButton,
+    space_chip: Panel,
+    /// Left mode button (`▾` normal / `▴` history panel open / `✕` incognito).
+    mode_button: LabelButton,
+    mode_chip: Panel,
+    /// True while the ego-style history & search panel is open.
+    panel_open: bool,
     tab_bar: Panel,
     content: Panel,
     content_layout: BoxLayout,
@@ -165,7 +203,6 @@ struct UiHandles {
     bookmarks: Vec<bookmarks::Bookmark>,
     bookmarks_meta: bookmarks::Meta,
     plus_button: LabelButton,
-    space_plus_button: LabelButton,
     spaces: Vec<SpaceState>,
     active_space: usize,
     /// Tab whose BrowserView is currently attached to `content` (may belong to a hidden space
@@ -252,6 +289,16 @@ thread_local! {
     static BM_ROWS: RefCell<Vec<BmRow>> = const { RefCell::new(Vec::new()) };
     /// Space rename / create dialog state.
     static SPACE_DIALOG: RefCell<Option<SpaceDialogUi>> = const { RefCell::new(None) };
+    /// Last cursor position seen by the hover poller (DIP screen coords, button pressed).
+    static LAST_CURSOR: std::cell::Cell<(i32, i32, bool)> = const { std::cell::Cell::new((-100_000, -100_000, false)) };
+    /// Visual state of the left mode button: 0 normal, 1 history panel open, 2 incognito.
+    static MODE_VISUAL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// History & search panel state.
+    static HIST_UI: RefCell<Option<HistoryUi>> = const { RefCell::new(None) };
+    /// Monotonic id so a closing panel cannot clear a newly opened one.
+    static HIST_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Browsing history + recently closed tabs (persisted to <profile>/history.json).
+    static HIST_STORE: RefCell<history::Store> = RefCell::new(history::Store::default());
 }
 
 static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -269,6 +316,8 @@ struct HoverTarget {
     hover: u32,
     pressed: u32,
     state: u8,
+    /// 0 = fixed colours; 1 = left mode button (colours follow the current mode).
+    dynamic: u8,
 }
 
 fn register_hover(fixed: bool, view: &View, panel: &Panel, normal: u32, hover: u32, pressed: u32) {
@@ -279,11 +328,47 @@ fn register_hover(fixed: bool, view: &View, panel: &Panel, normal: u32, hover: u
         hover,
         pressed,
         state: 0,
+        dynamic: 0,
     };
     if fixed {
         HOVER_FIXED.with(|cell| cell.borrow_mut().push(target));
     } else {
         HOVER_BOOKMARKS.with(|cell| cell.borrow_mut().push(target));
+    }
+}
+
+fn register_mode_hover(view: &View, panel: &Panel) {
+    HOVER_FIXED.with(|cell| {
+        cell.borrow_mut().push(HoverTarget {
+            view: view.clone(),
+            panel: panel.clone(),
+            normal: 0,
+            hover: 0,
+            pressed: 0,
+            state: 0,
+            dynamic: 1,
+        })
+    });
+}
+
+/// Background colour of the left mode chip for a hover state (0 normal, 1 hovered, 2 pressed).
+fn mode_chip_color(state: u8) -> u32 {
+    match MODE_VISUAL.with(|c| c.get()) {
+        2 => match state {
+            0 => COLOR_INCOGNITO,
+            1 => COLOR_INCOGNITO_HOVER,
+            _ => COLOR_INCOGNITO_PRESSED,
+        },
+        1 => match state {
+            0 => COLOR_MODE_OPEN,
+            1 => COLOR_MODE_OPEN_HOVER,
+            _ => COLOR_MODE_OPEN_PRESSED,
+        },
+        _ => match state {
+            0 => COLOR_TAB_BAR,
+            1 => COLOR_MODE_HOVER,
+            _ => COLOR_MODE_PRESSED,
+        },
     }
 }
 
@@ -326,11 +411,16 @@ fn apply_hover_list(list: &mut [HoverTarget], x: i32, y: i32, pressed: bool, for
         let next = if inside { if pressed { 2 } else { 1 } } else { 0 };
         if next != t.state || force {
             t.state = next;
-            paint_chip(&t.view, &t.panel, match next {
-                0 => t.normal,
-                1 => t.hover,
-                _ => t.pressed,
-            });
+            let color = if t.dynamic == 1 {
+                mode_chip_color(next)
+            } else {
+                match next {
+                    0 => t.normal,
+                    1 => t.hover,
+                    _ => t.pressed,
+                }
+            };
+            paint_chip(&t.view, &t.panel, color);
         }
     }
 }
@@ -338,6 +428,28 @@ fn apply_hover_list(list: &mut [HoverTarget], x: i32, y: i32, pressed: bool, for
 fn apply_hover(x: i32, y: i32, pressed: bool, force: bool) {
     HOVER_FIXED.with(|cell| apply_hover_list(&mut cell.borrow_mut(), x, y, pressed, force));
     HOVER_BOOKMARKS.with(|cell| apply_hover_list(&mut cell.borrow_mut(), x, y, pressed, force));
+}
+
+/// Repaint every chip with the last known cursor position (used when the mode changes while
+/// the cursor itself did not move, e.g. right after clicking the mode button).
+fn refresh_hover_now() {
+    let (x, y, pressed) = LAST_CURSOR.with(|c| c.get());
+    apply_hover(x, y, pressed, true);
+}
+
+/// Cursor position in DIP screen coordinates (matches CEF View::bounds_in_screen()).
+fn cursor_dip() -> (i32, i32) {
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt) != 0 {
+            let scale = pill::dpi_scale();
+            return (
+                (pt.x as f32 / scale).round() as i32,
+                (pt.y as f32 / scale).round() as i32,
+            );
+        }
+    }
+    (-100_000, -100_000)
 }
 
 wrap_task! {
@@ -355,7 +467,9 @@ wrap_task! {
             } else {
                 (-100_000, -100_000)
             };
-            apply_hover(x, y, self.pressed != 0, self.force != 0);
+            let pressed = self.pressed != 0;
+            LAST_CURSOR.with(|c| c.set((x, y, pressed)));
+            apply_hover(x, y, pressed, self.force != 0);
         }
     }
 }
@@ -530,11 +644,11 @@ fn start_control_server(port: u16) {
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("rmb-shell: control endpoint 127.0.0.1:{port} unavailable: {e}");
+            rmb_log!("rmb-shell: control endpoint 127.0.0.1:{port} unavailable: {e}");
             return;
         }
     };
-    eprintln!("rmb-shell: control endpoint http://127.0.0.1:{port}");
+    rmb_log!("rmb-shell: control endpoint http://127.0.0.1:{port}");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
@@ -581,10 +695,59 @@ fn toggle_manual_takeover() {
     apply_control_ui();
 }
 
+/// Stamp our own application icon (resource id 1 in rmb-shell.exe) onto the main window's
+/// title bar / Alt+Tab. The taskbar already picks the exe icon automatically, but CEF's
+/// top-level window keeps its built-in Chrome icon in the caption unless we set it here.
+#[cfg(windows)]
+fn apply_exe_icon(hwnd: isize) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+        LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        if hinst.is_null() {
+            return;
+        }
+        let name = 1usize as *const u16; // MAKEINTRESOURCEW(1): IDI icon in rmb.rc
+        let small = LoadImageW(
+            hinst,
+            name,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR | LR_SHARED,
+        );
+        let big = LoadImageW(
+            hinst,
+            name,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR | LR_SHARED,
+        );
+        let w = hwnd as windows_sys::Win32::Foundation::HWND;
+        if !small.is_null() {
+            SendMessageW(w, WM_SETICON, ICON_SMALL as usize, small as isize);
+        }
+        if !big.is_null() {
+            SendMessageW(w, WM_SETICON, ICON_BIG as usize, big as isize);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_exe_icon(_hwnd: isize) {}
+
 /// Create the pill as a native child window over the page content. UI thread only.
 fn init_control_ui(window: &mut Window) -> Option<()> {
     let hwnd = window.window_handle().0 as isize;
     MAIN_WINDOW_HWND.store(hwnd, Ordering::Relaxed);
+    apply_exe_icon(hwnd);
     pill::init(hwnd, toggle_manual_takeover);
     Some(())
 }
@@ -740,22 +903,73 @@ fn arg_value(cmd_line: &CommandLine, name: &str) -> String {
     CefString::from(&cmd_line.switch_value(Some(&key))).to_string()
 }
 
-/// Refresh the top-left Space button to reflect the active Space's name and colour.
+/// Refresh the compact Space icon (`● ▾`, tinted with the active Space's colour).
 fn update_space_button(ui: &UiHandles) {
     let Some(space) = ui.active_space_ref() else {
         return;
     };
-    let label = format!("● {}  ▾", space.name);
-    ui.space_button.set_text(Some(&CefString::from(label.as_str())));
+    ui.space_button.set_text(Some(&CefString::from("● ▾")));
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
         ui.space_button.set_text_color(state, space.color);
     }
-    let tip = format!("空间：{}（点击切换 / 管理）", space.name);
+    let tip = format!(
+        "空间：{}（点击切换 / 新建 / 重命名 / 换色 / 删除）",
+        space.name
+    );
     ui.space_button.set_tooltip_text(Some(&CefString::from(tip.as_str())));
+}
+
+/// Refresh the left mode button + address bar placeholder for the current mode:
+///   `▾` normal  →  `▴` history & search panel open  →  `✕` incognito (purple).
+fn update_mode_button(ui: &UiHandles) {
+    let incognito = ui
+        .active_space_ref()
+        .map(|s| s.incognito)
+        .unwrap_or(false);
+    let visual = if incognito {
+        2
+    } else if ui.panel_open {
+        1
+    } else {
+        0
+    };
+    MODE_VISUAL.with(|c| c.set(visual));
+    let (glyph, tip, text_color) = match visual {
+        2 => (
+            "✕",
+            "无痕浏览中：不记录历史、不留 Cookie；点一下回到正常模式",
+            0xFFFF_FFFFu32,
+        ),
+        1 => (
+            "▴",
+            "历史记录与搜索已打开；再点一下切到无痕浏览（X）",
+            0xFF_1A73E8u32,
+        ),
+        _ => (
+            "▾",
+            "历史记录与搜索（Ctrl+Shift+A）；再点一下切到无痕浏览",
+            COLOR_TEXT_ACTIVE,
+        ),
+    };
+    ui.mode_button.set_text(Some(&CefString::from(glyph)));
+    ui.mode_button
+        .set_tooltip_text(Some(&CefString::from(tip)));
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        ui.mode_button.set_text_color(state, text_color);
+    }
+    let placeholder = if incognito {
+        "无痕浏览：不记录历史，退出后清除登录与缓存"
+    } else {
+        "Search or enter address"
+    };
+    ui.address
+        .set_placeholder_text(Some(&CefString::from(placeholder)));
+    refresh_hover_now();
 }
 
 fn update_tab_styles(ui: &UiHandles) {
     update_space_button(ui);
+    update_mode_button(ui);
     for (si, space) in ui.spaces.iter().enumerate() {
         if si != ui.active_space {
             continue;
@@ -792,9 +1006,16 @@ fn clear_children(panel: &Panel) {
     }
 }
 
-/// Rebuild the tab bar so it shows the active space's tabs followed by the "+" button.
+/// Number of fixed chips in front of the tabs in the tab bar: Space icon, then mode button.
+const TAB_BAR_LEADING: i32 = 2;
+
+/// Rebuild the tab bar: [Space icon][mode button][tabs…][+].
 fn rebuild_tab_bar(ui: &mut UiHandles) {
     clear_children(&ui.tab_bar);
+    let mut space_v = View::from(&ui.space_chip);
+    ui.tab_bar.add_child_view(Some(&mut space_v));
+    let mut mode_v = View::from(&ui.mode_chip);
+    ui.tab_bar.add_child_view(Some(&mut mode_v));
     if let Some(space) = ui.spaces.get(ui.active_space) {
         for t in &space.tabs {
             let mut v = View::from(&t.tab_panel);
@@ -803,16 +1024,6 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
     }
     let mut plus = View::from(&ui.plus_button);
     ui.tab_bar.add_child_view(Some(&mut plus));
-}
-
-/// Rebuild the space bar: ego-style single button for the active Space + quick "＋" button.
-fn rebuild_space_bar(ui: &mut UiHandles) {
-    clear_children(&ui.space_bar);
-    let mut v = View::from(&ui.space_button);
-    ui.space_bar.add_child_view(Some(&mut v));
-    let mut plus = View::from(&ui.space_plus_button);
-    ui.space_bar.add_child_view(Some(&mut plus));
-    update_space_button(ui);
 }
 
 // ---------------------------------------------------------------- bookmarks
@@ -2065,6 +2276,818 @@ wrap_button_delegate! {
 // Space 1 pill). Clicking opens a menu: every Space (current one ticked), 新建 / 重命名 / 颜色 /
 // 删除. Names and colours persist in <profile>/spaces.json.
 
+// ---------------------------------------------------------------- left mode button & history panel
+//
+// One compact button at the left of the tab bar cycles like ego's tab-search arrow:
+//   ▾  normal       click -> open the history & search panel
+//   ▴  panel open   click -> close the panel and turn on incognito (X)
+//   ✕  incognito    click -> back to normal
+// The panel also closes (back to ▾) on Esc, clicking outside it, or picking an entry; those
+// paths never switch to incognito.
+
+#[derive(Clone, Debug)]
+enum HistAction {
+    OpenTab { space_id: u64, tab_id: u64 },
+    Reopen { url: String },
+    Visit { url: String },
+}
+
+struct HistRowView {
+    title: String,
+    subtitle: String,
+    action: HistAction,
+    closable: bool,
+}
+
+struct HistoryUi {
+    window: Option<Window>,
+    search: Textfield,
+    list: Panel,
+    gen: u64,
+}
+
+fn focus_main_window() {
+    UI.with(|cell| {
+        if let Some(win) = cell.borrow().as_ref().and_then(|ui| ui.any_window()) {
+            win.activate();
+        }
+    });
+}
+
+/// Turn incognito mode on/off for the active Space. Turning it on creates an in-memory
+/// request context for tabs opened while it stays on; turning it off drops that context, so
+/// everything stored by incognito tabs disappears (cookies, storage, cache).
+fn set_active_space_incognito(on: bool) {
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        let idx = ui.active_space.min(ui.spaces.len().saturating_sub(1));
+        let Some(space) = ui.spaces.get_mut(idx) else {
+            return;
+        };
+        space.incognito = on;
+        if on {
+            if space.incognito_ctx.is_none() {
+                space.incognito_ctx = create_incognito_context();
+            }
+        } else {
+            space.incognito_ctx = None;
+        }
+        let name = space.name.clone();
+        update_mode_button(ui);
+        dbg_ui!("[rmb-mode] incognito={on} space={name}");
+    });
+}
+
+/// Three-state cycle of the left button: ▾ normal -> ▴ panel -> ✕ incognito -> ▾ normal.
+fn mode_button_clicked() {
+    let (incognito, panel_open) = UI.with(|cell| {
+        let borrow = cell.borrow();
+        match borrow.as_ref() {
+            Some(ui) => (
+                ui.active_space_ref().map(|s| s.incognito).unwrap_or(false),
+                ui.panel_open,
+            ),
+            None => (false, false),
+        }
+    });
+    dbg_ui!(
+        "[rmb-mode] click incognito={incognito} panel_open={panel_open}"
+    );
+    if incognito {
+        // ✕ -> ▾ normal.
+        set_active_space_incognito(false);
+    } else if panel_open {
+        // ▴ -> ✕ incognito: close the panel and switch to a private tab.
+        close_history_panel();
+        set_active_space_incognito(true);
+        open_new_tab("about:blank");
+    } else {
+        // ▾ -> ▴ open the panel.
+        open_history_panel();
+    }
+}
+
+/// Ctrl+Shift+A: open the panel (or refocus its search box when already open).
+fn hist_open_from_shortcut() {
+    let open = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ui| ui.panel_open)
+            .unwrap_or(false)
+    });
+    if open {
+        hist_focus_search();
+    } else {
+        open_history_panel();
+    }
+}
+
+fn hist_focus_search() {
+    HIST_UI.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            ui.search.request_focus();
+            ui.search.select_all(1);
+        }
+    });
+}
+
+fn open_history_panel() {
+    let existing = HIST_UI.with(|cell| cell.borrow().as_ref().and_then(|u| u.window.clone()));
+    if let Some(win) = existing {
+        if win.is_closed() == 0 {
+            UI.with(|cell| {
+                if let Some(ui) = cell.borrow_mut().as_mut() {
+                    ui.panel_open = true;
+                    update_mode_button(ui);
+                }
+            });
+            hist_rebuild_rows();
+            hist_focus_search();
+            return;
+        }
+    }
+
+    let mut search_delegate = RmbHistSearchDelegate::new();
+    let search = textfield_create(Some(&mut search_delegate)).expect("hist search");
+    search.set_placeholder_text(Some(&CefString::from(
+        "搜索标签页、历史记录，或输入网址 / 关键词后回车",
+    )));
+
+    let list = panel_create(None).expect("hist list");
+    list.set_background_color(0xFF_FFFFFF);
+    list.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        between_child_spacing: 2,
+        inside_border_horizontal_spacing: 6,
+        inside_border_vertical_spacing: 6,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 0,
+        ..Default::default()
+    }))
+    .expect("hist list layout");
+
+    let mut scroll_delegate = RmbScrollHostDelegate::new();
+    let scroll = scroll_view_create(Some(&mut scroll_delegate)).expect("hist scroll");
+    {
+        let mut list_view = View::from(&list);
+        scroll.set_content_view(Some(&mut list_view));
+    }
+
+    let root = panel_create(None).expect("hist root");
+    root.set_background_color(0xFF_FFFFFF);
+    let root_layout = root
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 0,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            between_child_spacing: 8,
+            inside_border_horizontal_spacing: 14,
+            inside_border_vertical_spacing: 12,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("hist root layout");
+    let mut search_view = View::from(&search);
+    root.add_child_view(Some(&mut search_view));
+    let mut scroll_view_v = View::from(&scroll);
+    root.add_child_view(Some(&mut scroll_view_v));
+    root_layout.set_flex_for_view(Some(&mut scroll_view_v), 1);
+
+    let gen = HIST_GEN.with(|c| {
+        let g = c.get() + 1;
+        c.set(g);
+        g
+    });
+    HIST_UI.with(|cell| {
+        *cell.borrow_mut() = Some(HistoryUi {
+            window: None,
+            search: search.clone(),
+            list: list.clone(),
+            gen,
+        });
+    });
+
+    let mut delegate = RmbHistWindowDelegate::new(RefCell::new(Some(root)), gen);
+    let win = window_create_top_level(Some(&mut delegate));
+    if let Some(w) = win {
+        HIST_UI.with(|cell| {
+            if let Some(ui) = cell.borrow_mut().as_mut() {
+                ui.window = Some(w.clone());
+            }
+        });
+        let (bx, by, bh) = UI.with(|cell| {
+            borrow_ui_mode_bounds(cell).unwrap_or((8, 38, 28))
+        });
+        let width = 440;
+        let height = 580;
+        let x = (bx - 4).max(8);
+        let y = by + bh + 4;
+        w.set_bounds(Some(&Rect { x, y, width, height }));
+        w.set_always_on_top(1);
+        w.show();
+        w.activate();
+    }
+    UI.with(|cell| {
+        if let Some(ui) = cell.borrow_mut().as_mut() {
+            ui.panel_open = true;
+            update_mode_button(ui);
+        }
+    });
+    hist_rebuild_rows();
+    hist_focus_search();
+    dbg_ui!("[rmb-hist] panel opened gen={gen}");
+}
+
+fn borrow_ui_mode_bounds(cell: &RefCell<Option<UiHandles>>) -> Option<(i32, i32, i32)> {
+    let borrow = cell.borrow();
+    let ui = borrow.as_ref()?;
+    let b = View::from(&ui.mode_chip).bounds_in_screen();
+    Some((b.x, b.y, b.height))
+}
+
+fn close_history_panel() {
+    let win = HIST_UI.with(|cell| cell.borrow().as_ref().and_then(|u| u.window.clone()));
+    if let Some(w) = win {
+        if w.is_closed() == 0 {
+            w.close();
+        }
+    }
+    let closing_gen = HIST_UI.with(|cell| {
+        cell.borrow_mut().take().map(|u| u.gen)
+    });
+    let _ = closing_gen;
+    UI.with(|cell| {
+        if let Some(ui) = cell.borrow_mut().as_mut() {
+            if ui.panel_open {
+                ui.panel_open = false;
+                update_mode_button(ui);
+            }
+        }
+    });
+    dbg_ui!("[rmb-hist] panel closed");
+}
+
+/// The panel lost activation: close it — unless the click landed on the mode button, whose own
+/// handler runs the three-state cycle (panel open -> incognito).
+fn hist_handle_deactivate(gen: u64) {
+    let is_current = HIST_UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|u| u.gen == gen && u.window.is_some())
+            .unwrap_or(false)
+    });
+    if !is_current {
+        return;
+    }
+    let over_mode = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return false;
+        };
+        let b = View::from(&ui.mode_chip).bounds_in_screen();
+        let (cx, cy) = cursor_dip();
+        cx >= b.x - 3 && cx < b.x + b.width + 3 && cy >= b.y - 3 && cy < b.y + b.height + 3
+    });
+    if over_mode {
+        // Let the mode button's click handler close the panel and switch to incognito.
+        return;
+    }
+    close_history_panel();
+}
+
+fn hist_collect(query: &str) -> (Vec<HistRowView>, Vec<HistRowView>, Vec<HistRowView>) {
+    let now = history::now_secs();
+    let q = query.trim().to_lowercase();
+    let hit = |title: &str, url: &str| -> bool {
+        q.is_empty() || format!("{title} {url}").to_lowercase().contains(&q)
+    };
+    let open: Vec<HistRowView> = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return Vec::new();
+        };
+        let n = ui.spaces.len();
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        if ui.active_space < n {
+            order.push(ui.active_space);
+        }
+        for i in 0..n {
+            if i != ui.active_space {
+                order.push(i);
+            }
+        }
+        let mut rows = Vec::new();
+        for si in order {
+            let Some(space) = ui.spaces.get(si) else { continue };
+            for t in &space.tabs {
+                let title = if t.title.trim().is_empty() || t.title == t.url {
+                    title_from_url(&t.url)
+                } else {
+                    t.title.clone()
+                };
+                if !hit(&title, &t.url) {
+                    continue;
+                }
+                let sub = format!("{} · {}", history::domain_of(&t.url), space.name);
+                rows.push(HistRowView {
+                    title,
+                    subtitle: sub,
+                    action: HistAction::OpenTab {
+                        space_id: space.id,
+                        tab_id: t.id,
+                    },
+                    closable: si == ui.active_space,
+                });
+            }
+        }
+        rows
+    });
+    let (closed, hist) = HIST_STORE.with(|cell| {
+        let store = cell.borrow();
+        let closed: Vec<HistRowView> = store
+            .closed
+            .iter()
+            .filter(|v| hit(if v.title.is_empty() { &v.url } else { &v.title }, &v.url))
+            .take(12)
+            .map(|v| {
+                let title = if v.title.trim().is_empty() {
+                    title_from_url(&v.url)
+                } else {
+                    v.title.clone()
+                };
+                HistRowView {
+                    title,
+                    subtitle: format!(
+                        "{} · {}",
+                        history::domain_of(&v.url),
+                        history::time_ago(v.time, now)
+                    ),
+                    action: HistAction::Reopen {
+                        url: v.url.clone(),
+                    },
+                    closable: false,
+                }
+            })
+            .collect();
+        let hist: Vec<HistRowView> = store
+            .history
+            .iter()
+            .filter(|v| hit(if v.title.is_empty() { &v.url } else { &v.title }, &v.url))
+            .take(60)
+            .map(|v| {
+                let title = if v.title.trim().is_empty() {
+                    title_from_url(&v.url)
+                } else {
+                    v.title.clone()
+                };
+                HistRowView {
+                    title,
+                    subtitle: format!(
+                        "{} · {}",
+                        history::domain_of(&v.url),
+                        history::time_ago(v.time, now)
+                    ),
+                    action: HistAction::Visit {
+                        url: v.url.clone(),
+                    },
+                    closable: false,
+                }
+            })
+            .collect();
+        (closed, hist)
+    });
+    (open, closed, hist)
+}
+
+fn hist_add_header(list: &Panel, text: &str) {
+    let mut delegate = RmbHistHeaderLabel::new();
+    if let Some(lbl) = label_button_create(Some(&mut delegate), Some(&CefString::from(text))) {
+        lbl.set_horizontal_alignment(HorizontalAlignment::LEFT);
+        for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+            lbl.set_text_color(state, 0xFF_5F6368);
+        }
+        let mut v = View::from(&lbl);
+        list.add_child_view(Some(&mut v));
+    }
+}
+
+fn hist_add_row(list: &Panel, row: &HistRowView) {
+    let Some(texts) = panel_create(None) else {
+        return;
+    };
+    texts.set_background_color(0xFF_FFFFFF);
+    if texts.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        between_child_spacing: 0,
+        inside_border_horizontal_spacing: 2,
+        inside_border_vertical_spacing: 0,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 0,
+        ..Default::default()
+    })).is_none() {
+        return;
+    }
+    let mut title_delegate = RmbHistRowButton::new(row.action.clone());
+    if let Some(title_btn) = label_button_create(
+        Some(&mut title_delegate),
+        Some(&CefString::from(truncate_label(&row.title, 52).as_str())),
+    ) {
+        title_btn.set_horizontal_alignment(HorizontalAlignment::LEFT);
+        title_btn.set_tooltip_text(Some(&CefString::from(row.title.as_str())));
+        for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+            title_btn.set_text_color(state, 0xFF_202124);
+        }
+        let mut v = View::from(&title_btn);
+        texts.add_child_view(Some(&mut v));
+    }
+    let mut sub_delegate = RmbHistRowButton::new(row.action.clone());
+    if let Some(sub_btn) = label_button_create(
+        Some(&mut sub_delegate),
+        Some(&CefString::from(truncate_label(&row.subtitle, 56).as_str())),
+    ) {
+        sub_btn.set_horizontal_alignment(HorizontalAlignment::LEFT);
+        for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+            sub_btn.set_text_color(state, 0xFF_80868B);
+        }
+        let mut v = View::from(&sub_btn);
+        texts.add_child_view(Some(&mut v));
+    }
+
+    let Some(row_panel) = panel_create(None) else {
+        return;
+    };
+    row_panel.set_background_color(0xFF_FFFFFF);
+    let Some(row_layout) = row_panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 4,
+        inside_border_horizontal_spacing: 4,
+        inside_border_vertical_spacing: 4,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    })) else {
+        return;
+    };
+    let mut texts_view = View::from(&texts);
+    row_panel.add_child_view(Some(&mut texts_view));
+    row_layout.set_flex_for_view(Some(&mut texts_view), 1);
+    if row.closable {
+        if let HistAction::OpenTab { tab_id, .. } = row.action {
+            let mut close_delegate = RmbHistCloseButton::new(tab_id);
+            if let Some(close_btn) =
+                label_button_create(Some(&mut close_delegate), Some(&CefString::from("×")))
+            {
+                close_btn.set_tooltip_text(Some(&CefString::from("关闭这个标签页")));
+                for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                    close_btn.set_text_color(state, 0xFF_5F6368);
+                }
+                let mut v = View::from(&close_btn);
+                row_panel.add_child_view(Some(&mut v));
+            }
+        }
+    }
+    let mut rv = View::from(&row_panel);
+    list.add_child_view(Some(&mut rv));
+}
+
+fn hist_rebuild_rows() {
+    let Some((query, list)) = HIST_UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        Some((CefString::from(&ui.search.text()).to_string(), ui.list.clone()))
+    }) else {
+        return;
+    };
+    let (open, closed, hist) = hist_collect(&query);
+    clear_children(&list);
+    let mut any = false;
+    if !open.is_empty() {
+        hist_add_header(&list, "打开的标签页");
+        for r in &open {
+            hist_add_row(&list, r);
+        }
+        any = true;
+    }
+    if !closed.is_empty() {
+        hist_add_header(&list, "最近关闭的标签页");
+        for r in &closed {
+            hist_add_row(&list, r);
+        }
+        any = true;
+    }
+    if !hist.is_empty() {
+        hist_add_header(&list, "历史记录");
+        for r in &hist {
+            hist_add_row(&list, r);
+        }
+        any = true;
+    }
+    if !any {
+        if query.trim().is_empty() {
+            hist_add_header(&list, "还没有历史记录");
+            hist_add_header(&list, "打开网页后会出现在这里；也可以在上面的搜索框输入网址或关键词，回车打开。");
+        } else {
+            hist_add_header(&list, "没有匹配的标签页或历史记录");
+            hist_add_header(&list, "按回车：把输入当作网址打开，或直接用 Bing 搜索。");
+        }
+    }
+}
+
+fn hist_submit() {
+    let Some(query) = HIST_UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ui| CefString::from(&ui.search.text()).to_string().trim().to_string())
+    }) else {
+        return;
+    };
+    if query.is_empty() {
+        return;
+    }
+    let (open, closed, hist) = hist_collect(&query);
+    if let Some(r) = open.first() {
+        hist_run_action(r.action.clone());
+        return;
+    }
+    if let Some(r) = closed.first() {
+        hist_run_action(r.action.clone());
+        return;
+    }
+    if let Some(r) = hist.first() {
+        hist_run_action(r.action.clone());
+        return;
+    }
+    close_history_panel();
+    focus_main_window();
+    let target = normalize_address(&query);
+    dbg_ui!("[rmb-hist] submit query={query} -> {target}");
+    navigate_active_tab(&target);
+}
+
+fn hist_run_action(action: HistAction) {
+    match action {
+        HistAction::OpenTab { space_id, tab_id } => {
+            dbg_ui!("[rmb-hist] open tab space={space_id} tab={tab_id}");
+            close_history_panel();
+            switch_space_now(space_id);
+            activate_tab(tab_id);
+            focus_main_window();
+        }
+        HistAction::Reopen { url } => {
+            dbg_ui!("[rmb-hist] reopen {url}");
+            close_history_panel();
+            let dir = UI.with(|c| c.borrow().as_ref().map(|ui| ui.profile_dir.clone()));
+            if let Some(dir) = dir {
+                HIST_STORE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    history::take_closed(&mut st, &url);
+                    history::save(&dir, &st);
+                });
+            }
+            open_new_tab(&url);
+            focus_main_window();
+        }
+        HistAction::Visit { url } => {
+            dbg_ui!("[rmb-hist] visit {url}");
+            close_history_panel();
+            navigate_active_tab(&url);
+            focus_main_window();
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbModeClickTask {}
+    impl Task {
+        fn execute(&self) {
+            mode_button_clicked();
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbHistOpenTask {}
+    impl Task {
+        fn execute(&self) {
+            hist_open_from_shortcut();
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbHistDeactivateTask {
+        gen: u64,
+    }
+    impl Task {
+        fn execute(&self) {
+            hist_handle_deactivate(self.gen);
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbHistActionTask {
+        action: HistAction,
+    }
+    impl Task {
+        fn execute(&self) {
+            hist_run_action(self.action.clone());
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbHistCloseTabTask {
+        tab_id: u64,
+    }
+    impl Task {
+        fn execute(&self) {
+            close_tab(self.tab_id);
+            let mut task = RmbHistRefreshTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbHistRefreshTask {}
+    impl Task {
+        fn execute(&self) {
+            hist_rebuild_rows();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbModeButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 28, height: 24 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            let mut task = RmbModeClickTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbHistRowButton {
+        action: HistAction,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 360, height: 20 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            let mut task = RmbHistActionTask::new(self.action.clone());
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbHistCloseButton {
+        tab_id: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 26, height: 24 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            let mut task = RmbHistCloseTabTask::new(self.tab_id);
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbHistHeaderLabel {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 390, height: 22 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_textfield_delegate! {
+    struct RmbHistSearchDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 400, height: 32 }
+        }
+    }
+    impl TextfieldDelegate {
+        fn on_key_event(
+            &self,
+            _textfield: Option<&mut Textfield>,
+            event: Option<&KeyEvent>,
+        ) -> i32 {
+            if let Some(ev) = event {
+                let down = ev.type_ == KeyEventType::KEYDOWN || ev.type_ == KeyEventType::RAWKEYDOWN;
+                if down && ev.windows_key_code == 13 {
+                    hist_submit();
+                    return 1;
+                }
+                if down && ev.windows_key_code == 27 {
+                    close_history_panel();
+                    focus_main_window();
+                    return 1;
+                }
+                if ev.type_ == KeyEventType::KEYDOWN || ev.type_ == KeyEventType::KEYUP {
+                    hist_rebuild_rows();
+                }
+            }
+            0
+        }
+    }
+}
+
+wrap_window_delegate! {
+    struct RmbHistWindowDelegate {
+        root: RefCell<Option<Panel>>,
+        gen: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 440, height: 580 }
+        }
+    }
+    impl PanelDelegate {}
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(window) = window else {
+                return;
+            };
+            let root = self.root.borrow();
+            if let Some(root) = root.as_ref() {
+                let mut view = View::from(root);
+                window.add_child_view(Some(&mut view));
+            }
+        }
+        fn is_frameless(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+        fn with_standard_window_buttons(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+        fn on_window_activation_changed(
+            &self,
+            _window: Option<&mut Window>,
+            active: i32,
+        ) {
+            if active == 0 {
+                let mut task = RmbHistDeactivateTask::new(self.gen);
+                post_task(ThreadId::UI, Some(&mut task));
+            }
+        }
+        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            let matched = HIST_UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if borrow.as_ref().map(|u| u.gen) == Some(self.gen) {
+                    borrow.take();
+                    true
+                } else {
+                    false
+                }
+            });
+            self.root.borrow_mut().take();
+            if matched {
+                UI.with(|cell| {
+                    if let Some(ui) = cell.borrow_mut().as_mut() {
+                        if ui.panel_open {
+                            ui.panel_open = false;
+                            update_mode_button(ui);
+                        }
+                    }
+                });
+                dbg_ui!("[rmb-hist] panel destroyed gen={}", self.gen);
+            }
+        }
+    }
+}
+
 const SPACE_MENU_BASE: i32 = 200; // ids 201..= are "switch to Space at index id-201"
 const SPACE_MENU_NEW: i32 = 250;
 const SPACE_MENU_RENAME: i32 = 251;
@@ -2195,7 +3218,7 @@ wrap_menu_button_delegate! {
     struct RmbSpaceMenuButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 132, height: 24 }
+            Size { width: 44, height: 24 }
         }
     }
     impl ButtonDelegate {}
@@ -3001,6 +4024,19 @@ fn create_space_context(profile_dir: &std::path::Path, space_id: u64) -> Option<
     ctx
 }
 
+/// In-memory request context for incognito tabs: empty cache path => cookies, localStorage and
+/// cache live only in memory and vanish when the context is dropped.
+fn create_incognito_context() -> Option<RequestContext> {
+    let settings = RequestContextSettings {
+        cache_path: CefString::from(""),
+        persist_session_cookies: 0,
+        ..Default::default()
+    };
+    let ctx = request_context_create_context(Some(&settings), None);
+    dbg_ui!("[rmb-mode] in-memory incognito context ok={}", ctx.is_some());
+    ctx
+}
+
 fn create_browser_view(url: &str, context: Option<&RequestContext>) -> Option<BrowserView> {
     let url = CefString::from(url);
     let settings = BrowserSettings::default();
@@ -3051,12 +4087,12 @@ fn make_tab_widgets(id: u64, title: &str) -> Option<(Panel, LabelButton, LabelBu
 
 /// Register an already-created BrowserView as a new tab in the active space, and activate it.
 fn register_new_tab(browser_view: BrowserView, url: &str) -> Option<u64> {
-    let (id, insert_index) = UI.with(|cell| {
+    let (id, insert_index, incognito) = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let ui = borrow.as_mut()?;
         ui.next_tab_id += 1;
-        let len = ui.active_space_ref().map(|s| s.tabs.len()).unwrap_or(0);
-        Some((ui.next_tab_id, len))
+        let space = ui.active_space_ref()?;
+        Some((ui.next_tab_id, space.tabs.len(), space.incognito))
     })?;
 
     let browser_id = browser_view.browser().map(|b| b.identifier());
@@ -3072,6 +4108,7 @@ fn register_new_tab(browser_view: BrowserView, url: &str) -> Option<u64> {
         close_button,
         title: title_from_url(url),
         url: url.to_string(),
+        incognito,
     };
 
     let inserted = UI.with(|cell| {
@@ -3079,9 +4116,11 @@ fn register_new_tab(browser_view: BrowserView, url: &str) -> Option<u64> {
         let Some(ui) = borrow.as_mut() else {
             return false;
         };
-        // Tabs go before the "+" button, which always stays at the end of the tab bar.
-        ui.tab_bar
-            .add_child_view_at(Some(&mut panel_view), insert_index as i32);
+        // Tabs go after the two leading chips and before the "+" button at the end.
+        ui.tab_bar.add_child_view_at(
+            Some(&mut panel_view),
+            insert_index as i32 + TAB_BAR_LEADING,
+        );
         let Some(space) = ui.active_space_mut() else {
             return false;
         };
@@ -3115,9 +4154,18 @@ fn open_new_tab(url: &str) -> Option<u64> {
 
 fn open_new_tab_attempt(url: &str, attempts: u32) -> Option<u64> {
     let context = UI.with(|cell| {
-        cell.borrow().as_ref().and_then(|ui| {
-            ui.active_space_ref().and_then(|s| s.context.clone())
-        })
+        let mut borrow = cell.borrow_mut();
+        let ui = borrow.as_mut()?;
+        let idx = ui.active_space.min(ui.spaces.len().saturating_sub(1));
+        let space = ui.spaces.get_mut(idx)?;
+        if space.incognito {
+            if space.incognito_ctx.is_none() {
+                space.incognito_ctx = create_incognito_context();
+            }
+            space.incognito_ctx.clone()
+        } else {
+            space.context.clone()
+        }
     });
     match create_browser_view(url, context.as_ref()) {
         Some(browser_view) => register_new_tab(browser_view, url),
@@ -3278,6 +4326,8 @@ fn add_space_now_named(name: String, color: u32) {
             tabs: Vec::new(),
             active_id: None,
             context,
+            incognito: false,
+            incognito_ctx: None,
         });
         ui.active_space = ui.spaces.len() - 1;
         save_spaces(ui);
@@ -3364,6 +4414,7 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
     UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let ui = borrow.as_mut()?;
+        let profile_dir = ui.profile_dir.clone();
         let si = ui.active_space;
         let ti = ui.tab_index_of(id)?;
         let was_active = ui
@@ -3374,6 +4425,13 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
             let space = ui.active_space_mut()?;
             space.tabs.remove(ti)
         };
+        if !tab.incognito && history::is_recordable(&tab.url) {
+            HIST_STORE.with(|cell| {
+                let mut store = cell.borrow_mut();
+                history::push_closed(&mut store, &tab.url, &tab.title);
+                history::save(&profile_dir, &store);
+            });
+        }
         let browser = tab.browser_view.browser();
         let window = tab.browser_view.window();
 
@@ -3576,6 +4634,7 @@ fn handle_title_change(browser: &mut Browser, title: &str) -> bool {
         let mut borrow = cell.borrow_mut();
         let ui = borrow.as_mut()?;
         let (si, ti) = ui.locate(browser_id, browser_view.as_ref())?;
+        let profile_dir = ui.profile_dir.clone();
         let active_space = ui.active_space;
         let active_id = ui.spaces[si].active_id;
         let tab = &mut ui.spaces[si].tabs[ti];
@@ -3592,6 +4651,14 @@ fn handle_title_change(browser: &mut Browser, title: &str) -> bool {
         let short = truncate_label(&full, 22);
         tab.title_button.set_text(Some(&CefString::from(short.as_str())));
         tab.title_button.set_tooltip_text(Some(&CefString::from(full.as_str())));
+        if !tab.incognito && history::is_recordable(&tab.url) {
+            let url = tab.url.clone();
+            HIST_STORE.with(|cell| {
+                let mut store = cell.borrow_mut();
+                history::update_title(&mut store, &url, &full);
+                history::save(&profile_dir, &store);
+            });
+        }
         let is_active = si == active_space && active_id == Some(tab.id);
         let window = if is_active { tab.browser_view.window() } else { None };
         window.map(|w| (full, w))
@@ -3616,11 +4683,19 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
         let Some((si, ti)) = ui.locate(browser_id, browser_view.as_ref()) else {
             return;
         };
+        let profile_dir = ui.profile_dir.clone();
         let active_space = ui.active_space;
         let active_id = ui.spaces[si].active_id;
         let tab = &mut ui.spaces[si].tabs[ti];
         tab.browser_id = Some(browser_id);
         tab.url = url.to_string();
+        if !tab.incognito && history::is_recordable(url) {
+            HIST_STORE.with(|cell| {
+                let mut store = cell.borrow_mut();
+                history::record_visit(&mut store, url, "");
+                history::save(&profile_dir, &store);
+            });
+        }
         let is_active = si == active_space && active_id == Some(tab.id);
         if is_active {
             ui.address
@@ -3630,8 +4705,9 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
         if debug_ui() {
             let fmt = |r: Rect| format!("({},{},{}x{})", r.x, r.y, r.width, r.height);
             dbg_ui!(
-                "[rmb-geom] space_bar={} tab_bar={} content={} children={}",
-                fmt(ui.space_bar.bounds()),
+                "[rmb-geom] space_btn={} mode_btn={} tab_bar={} content={} children={}",
+                fmt(View::from(&ui.space_chip).bounds()),
+                fmt(View::from(&ui.mode_chip).bounds()),
                 fmt(ui.tab_bar.bounds()),
                 fmt(ui.content.bounds()),
                 ui.tab_bar.child_view_count()
@@ -3722,20 +4798,6 @@ wrap_button_delegate! {
 }
 
 wrap_button_delegate! {
-    struct RmbNewSpaceButton {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 28, height: 24 }
-        }
-    }
-    impl ButtonDelegate {
-        fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            add_space();
-        }
-    }
-}
-
-wrap_button_delegate! {
     struct RmbTabTitleButton {
         tab_id: u64,
     }
@@ -3785,7 +4847,7 @@ wrap_textfield_delegate! {
                 return 0;
             };
             if std::env::var_os("RMB_DEBUG_KEYS").is_some() {
-                eprintln!(
+                rmb_log!(
                     "[rmb-shell] address key type={:?} vk={}",
                     ev.type_, ev.windows_key_code
                 );
@@ -4721,6 +5783,7 @@ wrap_window_delegate! {
                 window.set_accelerator(CMD_FOCUS_ADDRESS, 0x4C, 0, 1, 0, 1); // Ctrl+L
                 window.set_accelerator(CMD_RELOAD, 0x52, 0, 1, 0, 1); // Ctrl+R
                 window.set_accelerator(CMD_BOOKMARK, 0x44, 0, 1, 0, 1); // Ctrl+D
+                window.set_accelerator(CMD_HISTORY, 0x41, 1, 1, 0, 1); // Ctrl+Shift+A
                 window.set_accelerator(CMD_NEW_SPACE, 0x4E, 1, 1, 0, 1); // Ctrl+Shift+N
                 for digit in 1..=9i32 {
                     window.set_accelerator(CMD_SPACE_BASE + digit, 0x31 + (digit - 1), 0, 1, 0, 1);
@@ -4778,6 +5841,7 @@ wrap_window_delegate! {
                 close_vault_window();
                 close_bookmark_manager();
                 close_space_dialog();
+                close_history_panel();
                 UI.with(|ui| {
                     ui.borrow_mut().take();
                 });
@@ -4855,6 +5919,11 @@ wrap_window_delegate! {
                 }
                 CMD_BOOKMARK => {
                     toggle_bookmark_active();
+                    1
+                }
+                CMD_HISTORY => {
+                    let mut task = RmbHistOpenTask::new();
+                    post_task(ThreadId::UI, Some(&mut task));
                     1
                 }
                 id if id > CMD_SPACE_BASE && id <= CMD_SPACE_BASE + 9 => {
@@ -5271,36 +6340,71 @@ wrap_browser_process_handler! {
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| exe_dir.join("rmb-shell-data"))
             };
+            HIST_STORE.with(|cell| {
+                *cell.borrow_mut() = history::load(&profile_dir);
+            });
 
-            // --- space bar: ego-style active Space button ("● Space 1 ▾") + quick "+" ---
-            let space_bar = panel_create(None).expect("create space bar panel");
-            space_bar.set_background_color(COLOR_SPACE_BAR);
-            space_bar
+            // --- leading chips of the tab bar: compact Space icon + left mode button ---
+            // (no separate Space row any more: `● ▾` opens the Space menu, ▾/▴/✕ is the
+            //  history & search / incognito button)
+            let mut space_button_delegate = RmbSpaceMenuButton::new();
+            let space_button = menu_button_create(
+                Some(&mut space_button_delegate),
+                Some(&CefString::from("● ▾")),
+            )
+            .expect("create space menu button");
+            let space_chip = panel_create(None).expect("create space chip");
+            space_chip.set_background_color(COLOR_TAB_BAR);
+            space_chip
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
-                    between_child_spacing: 6,
-                    inside_border_horizontal_spacing: 8,
-                    inside_border_vertical_spacing: 3,
+                    between_child_spacing: 0,
+                    inside_border_horizontal_spacing: 2,
+                    inside_border_vertical_spacing: 2,
                     cross_axis_alignment: AxisAlignment::CENTER,
                     default_flex: 0,
                     ..Default::default()
                 }))
-                .expect("space bar box layout");
-            let mut new_space_delegate = RmbNewSpaceButton::new();
-            let space_plus_button = label_button_create(
-                Some(&mut new_space_delegate),
-                Some(&CefString::from("+")),
-            )
-            .expect("create new space button");
-            space_plus_button
-                .set_tooltip_text(Some(&CefString::from("新建空间 (Ctrl+Shift+N)")));
+                .expect("space chip layout");
+            {
+                let mut v = View::from(&space_button);
+                space_chip.add_child_view(Some(&mut v));
+            }
 
-            let mut space_button_delegate = RmbSpaceMenuButton::new();
-            let space_button = menu_button_create(
-                Some(&mut space_button_delegate),
-                Some(&CefString::from("● Space 1  ▾")),
-            )
-            .expect("create space menu button");
+            let mut mode_delegate = RmbModeButton::new();
+            let mode_button =
+                label_button_create(Some(&mut mode_delegate), Some(&CefString::from("▾")))
+                    .expect("create mode button");
+            let mode_chip = panel_create(None).expect("create mode chip");
+            mode_chip.set_background_color(COLOR_TAB_BAR);
+            mode_chip
+                .set_to_box_layout(Some(&BoxLayoutSettings {
+                    horizontal: 1,
+                    between_child_spacing: 0,
+                    inside_border_horizontal_spacing: 2,
+                    inside_border_vertical_spacing: 2,
+                    cross_axis_alignment: AxisAlignment::CENTER,
+                    default_flex: 0,
+                    ..Default::default()
+                }))
+                .expect("mode chip layout");
+            {
+                let mut v = View::from(&mode_button);
+                mode_chip.add_child_view(Some(&mut v));
+            }
+            {
+                let space_chip_view = View::from(&space_chip);
+                register_hover(
+                    true,
+                    &space_chip_view,
+                    &space_chip,
+                    COLOR_TAB_BAR,
+                    COLOR_MODE_HOVER,
+                    COLOR_MODE_PRESSED,
+                );
+                let mode_chip_view = View::from(&mode_chip);
+                register_mode_hover(&mode_chip_view, &mode_chip);
+            }
 
             // --- tab bar ---
             let tab_bar = panel_create(None).expect("create tab bar panel");
@@ -5381,14 +6485,19 @@ wrap_browser_process_handler! {
                     tabs: Vec::new(),
                     active_id: None,
                     context,
+                    incognito: false,
+                    incognito_ctx: None,
                 });
             }
 
             // Publish handles before the first tab is created.
             UI.with(|cell| {
                 *cell.borrow_mut() = Some(UiHandles {
-                    space_bar: space_bar.clone(),
                     space_button: space_button.clone(),
+                    space_chip: space_chip.clone(),
+                    mode_button: mode_button.clone(),
+                    mode_chip: mode_chip.clone(),
+                    panel_open: false,
                     tab_bar: tab_bar.clone(),
                     content: content.clone(),
                     content_layout,
@@ -5399,7 +6508,6 @@ wrap_browser_process_handler! {
                     bookmarks: initial_bookmarks,
                     bookmarks_meta: initial_meta,
                     plus_button: new_tab_button.clone(),
-                    space_plus_button: space_plus_button.clone(),
                     spaces,
                     active_space: 0,
                     shown_tab: None,
@@ -5411,7 +6519,6 @@ wrap_browser_process_handler! {
             UI.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 if let Some(ui) = borrow.as_mut() {
-                    rebuild_space_bar(ui);
                     rebuild_tab_bar(ui);
                     update_tab_styles(ui);
                 }
@@ -5421,7 +6528,7 @@ wrap_browser_process_handler! {
             // First tab.
             open_new_tab(&start_url);
 
-            // --- root layout: space bar, tab bar, toolbar, content (fills the rest) ---
+            // --- root layout: tab bar (with Space icon + mode button), toolbar, bookmarks, content ---
             let root = panel_create(None).expect("create root panel");
             let root_layout = root
                 .set_to_box_layout(Some(&BoxLayoutSettings {
@@ -5431,8 +6538,6 @@ wrap_browser_process_handler! {
                     ..Default::default()
                 }))
                 .expect("root box layout");
-            let mut space_bar_view = View::from(&space_bar);
-            root.add_child_view(Some(&mut space_bar_view));
             let mut tab_bar_view = View::from(&tab_bar);
             root.add_child_view(Some(&mut tab_bar_view));
             let mut toolbar_view = View::from(&toolbar);
@@ -5469,7 +6574,7 @@ fn main() {
 
     let args = args::Args::new();
     let Some(cmd_line) = args.as_cmd_line() else {
-        eprintln!("rmb-shell: failed to parse command line");
+        rmb_log!("rmb-shell: failed to parse command line");
         std::process::exit(1);
     };
 
@@ -5498,15 +6603,18 @@ fn main() {
     // The global request context uses `data_dir`; per-Space contexts use direct children of it.
     let cache = CefString::from(normalized_dir(&data_dir).as_str());
 
+    let cef_log = CefString::from(normalized_dir(&data_dir.join("cef.log")).as_str());
     let mut app = RmbApp::new();
     let settings = Settings {
         no_sandbox: 1,
         remote_debugging_port: debug_port,
         cache_path: cache,
+        log_file: cef_log,
+        log_severity: LogSeverity::ERROR,
         ..Default::default()
     };
 
-    println!(
+    rmb_log!(
         "rmb-shell: starting (CDP: http://127.0.0.1:{debug_port}, data: {})",
         data_dir.display()
     );
