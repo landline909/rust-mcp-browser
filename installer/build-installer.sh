@@ -14,7 +14,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REL_DIR="${REL_DIR:-D:/AI/workbuddy/tools/cef-probe/target/x86_64-pc-windows-msvc/release}"
 OUT_DIR="${OUT_DIR:-D:/AI/workbuddy/tools/rmb-setup}"
 PAYLOAD="${PAYLOAD_DIR:-D:/AI/workbuddy/tools/rmb-payload}"
-VER="0.1.0"
+VER="0.2.0"
 
 rm -rf "$PAYLOAD"; mkdir -p "$PAYLOAD/locales" "$OUT_DIR"
 for f in rmb-shell.exe libcef.dll chrome_elf.dll d3dcompiler_47.dll dxcompiler.dll \

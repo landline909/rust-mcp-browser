@@ -58,10 +58,11 @@
 | `RMB_CDP_WS` | 直接给出浏览器级 CDP WebSocket 地址（优先于 `RMB_CDP_PORT`） |
 | `RMB_DOWNLOAD_DIR` | 下载保存目录（MCP 服务与 `rmb-shell` 共用），默认 `%USERPROFILE%\Downloads` |
 | `RMB_CONTROL_PORT` | `rmb-shell` 的本地 AI 控制/接手端口，默认 `9223`；`0` 关闭浮层与控制口（MCP 侧不设时默认连 9223，连不上则跳过） |
+| `RMB_UPDATE_URL` | 覆盖 `rmb-shell` 启动时检查更新的 `update.json` 地址（分号分隔多个；空串 = 关闭检查），用于自建镜像或测试 |
 
 ## P1–P3：CEF 自研浏览器外壳（`shell/`）
 
-`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800），带后退 / 前进 / 刷新按钮和地址栏（回车导航，裸域名自动补 `https://`，无协议内容走搜索，Esc 恢复当前网址，地址栏跟随页面导航自动更新）；顶部单行标签栏最左侧是 Space 图标（ego 风格：当前空间显示为彩色 `● ▾` 按钮，右侧紧挨 `▾/▴/✕` 模式按钮，再往右是标签与 `+`；点 Space 图标弹出菜单：全部空间列表（当前项带 ✓）、`＋ 新建空间…`（可填名称并选 6 种颜色）、`✎ 重命名当前空间…`、`🎨 空间颜色`、`🗑 删除当前空间`；空间名称与颜色存 `<数据目录>/spaces.json`，重启恢复）和标签栏，支持 `+` 新建标签、点击标题切换、点 `×` 关闭（关闭当前标签自动切到相邻标签，关掉某个 Space 的最后一个标签会跳到其他还有页面的 Space，全部关完才退出），快捷键 Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+L / Ctrl+R / Ctrl+Shift+N（新 Space）/ Ctrl+1..9（切 Space），页面里 `target=_blank` / `window.open` 直接在标签栏新开标签（DevTools 才用独立窗口）；每个 Space 用独立的 CEF RequestContext，Cookie / localStorage / 缓存互不可见（落在 `<数据目录>/space-<id>` 独立 profile 里，重启后保留）。同时同步页面标题，并在 `127.0.0.1:9222` 暴露标准 CDP 接口。
+`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800），带后退 / 前进 / 刷新按钮和地址栏（回车导航，裸域名自动补 `https://`，内网/本机地址如 `192.168.x.x`、`localhost`、`*.local`、单标签主机名自动用 `http://`，无协议内容走搜索，Esc 恢复当前网址，地址栏跟随页面导航自动更新）；顶部单行标签栏最左侧是 Space 图标（ego 风格：当前空间显示为彩色 `● ▾` 按钮，右侧紧挨 `▾/▴/✕` 模式按钮，再往右是标签与 `+`；点 Space 图标弹出菜单：全部空间列表（当前项带 ✓）、`＋ 新建空间…`（可填名称并选 6 种颜色）、`✎ 重命名当前空间…`、`🎨 空间颜色`、`🗑 删除当前空间`；空间名称与颜色存 `<数据目录>/spaces.json`，重启恢复）和标签栏，支持 `+` 新建标签、点击标题切换、点 `×` 关闭（关闭当前标签自动切到相邻标签，关掉某个 Space 的最后一个标签会跳到其他还有页面的 Space，全部关完才退出），快捷键 Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+L / Ctrl+R / Ctrl+Shift+N（新 Space）/ Ctrl+1..9（切 Space），页面里 `target=_blank` / `window.open` 直接在标签栏新开标签（DevTools 才用独立窗口）；每个 Space 用独立的 CEF RequestContext，Cookie / localStorage / 缓存互不可见（落在 `<数据目录>/space-<id>` 独立 profile 里，重启后保留）。同时同步页面标题，并在 `127.0.0.1:9222` 暴露标准 CDP 接口。
 
 P2 能力：
 
@@ -72,6 +73,9 @@ P2 能力：
 P3 能力（外壳侧）：
 
 - **下载**：注册 CEF `DownloadHandler`，`on_before_download` 把文件保存到下载目录（`RMB_DOWNLOAD_DIR` 或 `%USERPROFILE%\Downloads`，文件名清理非法字符，Windows 路径统一反斜杠），`RMB_DEBUG_UI=1` 时可看到 `[rmb-download] updated …` 进度日志。
+- **配色统一（0.2.0）**：不管 Windows 的应用是浅色还是深色主题，启动时（`on_before_command_line_processing`）都给 Chromium 追加 `force-light-mode`，原生控件（菜单、输入框、滚动条、错误页、书签栏/工具栏底色）与手绘部分保持同一套浅色调色板，不会出现「一半深一半浅 / 白底方块按钮」。
+- **内网地址与自签名证书（0.2.0）**：`normalize_address` 对 IPv4 / IPv6 / `localhost` / 单标签主机名 / `.local`、`.lan`、`.internal` 等内网后缀默认补 `http://`（公网域名仍 `https://`）；很多路由器、NAS 会把 http 再 307 到 https 且用自签名证书，`RmbRequestHandler::on_certificate_error` 对本地主机的证书错误直接放行并加载页面（日志 `[rmb-cert] allow local self-signed cert`），公网域名的证书错误仍按默认拦截，不再卡在「Your connection is not private」。
+- **启动自动检查更新（0.2.0）**：窗口出现约 2.5 秒后后台线程用 WinINet 依次拉取 `update.json`（OEC `http://10.126.126.2/update.json` → GitHub raw → jsDelivr；`RMB_UPDATE_URL` 可覆盖为分号分隔的地址列表，设为空关闭检查），`version` 比当前 `APP_VERSION` 新时在 UI 线程弹原生对话框：显示新版本号、更新说明，问「是否现在下载安装包？」。点「是」：① 清单 `file` 指向的本地安装包（如共享盘/映射盘路径）存在 → 复制到 `%TEMP%` 并运行；② 否则 `url` 是 `.exe` 直链 → 后台流式下载到 `%TEMP%`，完成后自动启动安装程序（NSIS 会先结束正在运行的 `rmb-shell.exe` 再覆盖安装，书签 / 空间 / 历史保留）；③ `url` 是网页 → 新标签打开；④ 都没有则弹框提示手动运行安装包。同一版本 24 小时内只提示一次（`<数据目录>/update-state.json`）。清单格式：`{"version":"0.2.0","url":"http://…/RMB-Browser-Setup-0.2.0.exe","file":"可选本地安装包路径","notes":"更新说明"}`；发布新版本时同步仓库根目录的 `update.json` 与 OEC 的 `/opt/portal/update.json`。
 - **弹窗/外部关闭**：`target=_blank` / `window.open` 已在标签栏开新标签；`do_close` 被外部（CDP `Target.closeTarget` / `Page.close`）触发时调度 `RmbExternalCloseTask` 在 UI 线程移除标签并销毁 target，避免残留空白标签。
 - **对话框**：`Page.javascriptDialogOpening/Closed` 事件被 CEF CDP 透传，配合 `browser_dialog` 工具可 accept/dismiss/prompt。
 

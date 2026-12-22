@@ -19,7 +19,7 @@ RequestExecutionLevel user
 !define APP_NAME      "RMB Browser"
 !define APP_ID        "RMBBrowser"
 !define APP_EXE       "rmb-shell.exe"
-!define APP_VER       "0.1.0"
+!define APP_VER       "0.2.0"
 !define APP_PUBLISHER "RMB"
 !define APP_URL       "https://www.bing.com/"
 !define APP_ARGS      "--url=${APP_URL} --disable-gpu"
@@ -44,7 +44,7 @@ BrandingText "${APP_NAME} ${APP_VER}"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
-VIProductVersion "0.1.0.0"
+VIProductVersion "0.2.0.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VER}"
@@ -87,6 +87,10 @@ FunctionEnd
 
 Section "RMB Browser（必需）" SEC_MAIN
   SectionIn RO
+  ; Upgrade in place: stop a running copy first, otherwise rmb-shell.exe / libcef.dll are locked.
+  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE} /T`
+  Pop $0
+  Sleep 800
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File /r "${PAYLOAD_DIR}\*.*"

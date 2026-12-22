@@ -18,6 +18,7 @@
 mod bookmarks;
 mod history;
 mod pill;
+mod update;
 mod vault;
 
 use cef::*;
@@ -35,7 +36,12 @@ use windows_sys::Win32::Foundation::POINT;
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 #[cfg(windows)]
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, MessageBoxW, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND,
+    MB_TOPMOST, MB_YESNO,
+};
 
 fn debug_ui() -> bool {
     std::env::var_os("RMB_DEBUG_UI").is_some()
@@ -63,6 +69,16 @@ macro_rules! rmb_log {
 
 const DEFAULT_URL: &str = "https://example.com/";
 const DEFAULT_DEBUG_PORT: i32 = 9222;
+
+/// Bumped together with shell/Cargo.toml, shell/rmb.rc and the NSIS installer.
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Where the startup update check looks for the newest manifest (first reachable wins).
+/// OEC home hub first (instant on the home network), then the public GitHub mirrors.
+const UPDATE_MANIFEST_URLS: [&str; 3] = [
+    "http://10.126.126.2/update.json",
+    "https://raw.githubusercontent.com/landline909/rust-mcp-browser/main/update.json",
+    "https://cdn.jsdelivr.net/gh/landline909/rust-mcp-browser@main/update.json",
+];
 
 const COLOR_TOOLBAR: u32 = 0xFF_F1F3_F4;
 const COLOR_TAB_BAR: u32 = 0xFF_DADCE0;
@@ -830,14 +846,68 @@ fn normalize_address(raw: &str) -> String {
     let looks_like_host = !has_space
         && (s.contains('.') || lower.starts_with("localhost") || (s.contains(':') && !s.starts_with(':')));
     if looks_like_host {
-        format!("https://{s}")
+        // LAN / local addresses stay on plain http (many routers, NASes and intranet
+        // services - e.g. 192.168.1.2 - do not serve HTTPS at all); public names get https.
+        let scheme = if is_local_host(s) { "http" } else { "https" };
+        format!("{scheme}://{s}")
     } else {
         format!("https://www.bing.com/search?q={}", percent_encode(s))
     }
 }
 
+/// True when the typed address points at a local / intranet host that should be opened with
+/// http:// instead of being upgraded to https://: bare IPv4, IPv6 literals, localhost, or a
+/// single-label / .local-style host name (optionally followed by `:port` and a path).
+fn is_local_host(host_port: &str) -> bool {
+    let host_port = host_port.rsplit_once('@').map(|(_, h)| h).unwrap_or(host_port);
+    let authority = host_port.split(['/', '?', '#']).next().unwrap_or(host_port);
+    if authority.starts_with('[') {
+        return true;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !h.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let is_ipv4 = labels.len() == 4
+        && labels.iter().all(|o| {
+            !o.is_empty()
+                && o.len() <= 3
+                && o.chars().all(|c| c.is_ascii_digit())
+                && o.parse::<u16>().map(|n| n <= 255).unwrap_or(false)
+        });
+    if is_ipv4 {
+        return true;
+    }
+    if labels.len() == 1 {
+        // single-label host name like "oec" / "nas" / "router"
+        return true;
+    }
+    let lower = host.to_ascii_lowercase();
+    [".local", ".lan", ".internal", ".intranet", ".corp", ".home", ".localhost", ".localdomain"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Whether `url` (https / wss) points at a local device such as a router or NAS.
+fn is_local_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "wss" {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    is_local_host(authority)
+}
+
 fn navigate_to(input: &str) {
     let target = normalize_address(input);
+    rmb_log!("[rmb-nav] input={input:?} target={target:?}");
     // A single Enter press can surface as RAWKEYDOWN followed by KEYDOWN; don't navigate twice.
     let now = std::time::Instant::now();
     let duplicate = LAST_SUBMIT.with(|ls| {
@@ -6222,6 +6292,37 @@ wrap_download_handler! {
     }
 }
 
+wrap_request_handler! {
+    struct RmbRequestHandler;
+
+    impl RequestHandler {
+        /// Local devices (routers, NAS boxes, printers, intranet panels) almost always serve
+        /// a self-signed certificate and many of them redirect their plain http page to
+        /// https. Chromium's default is to stop on "Your connection is not private" with no
+        /// way forward in an embedded browser, so accept the certificate for local hosts and
+        /// let the page load. Public sites keep the normal error.
+        fn on_certificate_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            cert_error: Errorcode,
+            request_url: Option<&CefString>,
+            _ssl_info: Option<&mut Sslinfo>,
+            callback: Option<&mut Callback>,
+        ) -> i32 {
+            let url = request_url.map(|u| u.to_string()).unwrap_or_default();
+            if is_local_url(&url) {
+                rmb_log!("[rmb-cert] allow local self-signed cert (err={cert_error:?}) url={url}");
+                if let Some(cb) = callback {
+                    cb.cont();
+                }
+                return 1;
+            }
+            rmb_log!("[rmb-cert] reject cert (err={cert_error:?}) url={url}");
+            0
+        }
+    }
+}
+
 wrap_client! {
     struct RmbClient;
 
@@ -6240,6 +6341,10 @@ wrap_client! {
 
         fn download_handler(&self) -> Option<DownloadHandler> {
             Some(RmbDownloadHandler::new())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(RmbRequestHandler::new())
         }
     }
 }
@@ -6554,6 +6659,7 @@ wrap_browser_process_handler! {
                 ShowState::NORMAL,
             );
             window_create_top_level(Some(&mut window_delegate));
+            start_update_check();
         }
     }
 }
@@ -6565,7 +6671,311 @@ wrap_app! {
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(RmbBrowserProcessHandler::new())
         }
+
+        /// Keep Chromium's native theme (views, menus, text fields, scrollbars, error
+        /// pages) in the light palette no matter what Windows' app colour mode is. Without
+        /// this, a machine in dark app mode renders half of this chrome light (the colours
+        /// painted by hand below) and half dark (everything CEF themes), which looks broken.
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            if let Some(cmd) = command_line {
+                let switch = CefString::from("force-light-mode");
+                if cmd.has_switch(Some(&switch)) == 0 {
+                    cmd.append_switch(Some(&switch));
+                }
+            }
+        }
     }
+}
+
+// ---------------------------------------------------------------- startup update check
+//
+// A few seconds after the first window appears, fetch `update.json` on a background thread.
+// If it advertises a newer version than APP_VERSION, ask (native prompt) whether to download
+// the installer. `RMB_UPDATE_URL` overrides the manifest list (semicolon-separated; empty
+// disables the check) for testing or a self-hosted mirror.
+
+fn update_manifest_urls() -> Vec<String> {
+    match std::env::var("RMB_UPDATE_URL") {
+        Ok(v) => v
+            .split(';')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Err(_) => UPDATE_MANIFEST_URLS.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+/// Prompt at most once per new version per 24h (so "稍后" does not nag on every launch).
+fn update_should_prompt(profile_dir: &std::path::Path, version: &str) -> bool {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct State {
+        version: String,
+        at: u64,
+    }
+    if let Ok(s) = std::fs::read_to_string(profile_dir.join("update-state.json")) {
+        if let Ok(st) = serde_json::from_str::<State>(&s) {
+            if st.version == version && history::now_secs().saturating_sub(st.at) < 24 * 3600 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn update_mark_prompted(profile_dir: &std::path::Path, version: &str) {
+    #[derive(serde::Serialize)]
+    struct State<'a> {
+        version: &'a str,
+        at: u64,
+    }
+    if let Ok(s) = serde_json::to_string(&State {
+        version,
+        at: history::now_secs(),
+    }) {
+        let _ = std::fs::write(profile_dir.join("update-state.json"), s);
+    }
+}
+
+wrap_task! {
+    struct RmbUpdatePromptTask {
+        version: String,
+        notes: String,
+        url: String,
+        file: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            show_update_prompt(&self.version, &self.notes, &self.url, &self.file);
+        }
+    }
+}
+
+/// Run a local exe (the installer) with the shell; returns whether the shell call succeeded.
+#[cfg(windows)]
+fn shell_open(path: &str) -> bool {
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let verb = wide("open");
+    let target = wide(path);
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    r as isize > 32
+}
+
+/// True when an update url points straight at an installer .exe (as opposed to a web page).
+fn is_installer_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.to_ascii_lowercase().ends_with(".exe")
+}
+
+#[cfg(windows)]
+fn update_message(title: &str, text: &str) {
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let (wt, wc) = (wide(text), wide(title));
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wt.as_ptr(),
+            wc.as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                | MB_ICONINFORMATION
+                | MB_TOPMOST,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn update_installer_name(version: &str, url: &str) -> String {
+    let from_url = url.split(['?', '#']).next().unwrap_or(url).rsplit(['/', '\\']).next().unwrap_or("");
+    if from_url.to_ascii_lowercase().ends_with(".exe") && from_url.len() < 80 {
+        from_url.to_string()
+    } else {
+        format!("RMB-Browser-Setup-{version}.exe")
+    }
+}
+
+/// "是" on the update prompt:
+/// 1. If the manifest points at a reachable installer file (e.g. a mapped OEC share), copy it
+///    to %TEMP% and run it — the NSIS installer stops the running browser, upgrades in place
+///    and keeps the profile (bookmarks / spaces / history).
+/// 2. If `url` is a direct installer link, download it to %TEMP% in the background and run it.
+/// 3. If `url` is a page, open it in a new tab.
+/// 4. Otherwise explain where to find the installer by hand.
+#[cfg(windows)]
+fn update_apply(version: &str, file: &str, url: &str) {
+    let file = file.trim();
+    if !file.is_empty() {
+        let src = PathBuf::from(file);
+        if src.exists() {
+            let version = version.to_string();
+            let file_owned = file.to_string();
+            std::thread::spawn(move || {
+                let tmp_dir = std::env::var_os("TEMP")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir);
+                let name = src
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| std::ffi::OsString::from(format!("RMB-Browser-Setup-{version}.exe")));
+                let dest = tmp_dir.join(name);
+                let ok = match std::fs::copy(&src, &dest) {
+                    Ok(_) => shell_open(&dest.to_string_lossy()),
+                    Err(_) => shell_open(&file_owned),
+                };
+                rmb_log!("[rmb-update] launch installer ok={ok} src={file_owned}");
+            });
+            return;
+        }
+        rmb_log!("[rmb-update] installer not reachable: {file}");
+    }
+    let url = url.trim();
+    if !url.is_empty() && is_installer_url(url) {
+        let version_for_thread = version.to_string();
+        let url_owned = url.to_string();
+        std::thread::spawn(move || {
+            let tmp_dir = std::env::var_os("TEMP")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let dest = tmp_dir.join(update_installer_name(&version_for_thread, &url_owned));
+            rmb_log!("[rmb-update] downloading installer {url_owned} -> {}", dest.display());
+            match update::download(&url_owned, &dest) {
+                Ok(bytes) => {
+                    let ok = shell_open(&dest.to_string_lossy());
+                    rmb_log!(
+                        "[rmb-update] downloaded {bytes} bytes, launch installer ok={ok} path={}",
+                        dest.display()
+                    );
+                    if !ok {
+                        update_message(
+                            "RMB Browser 升级",
+                            &format!(
+                                "安装包已下载完成，但无法自动启动：\n{}\n\n请手动双击运行它完成升级。",
+                                dest.display()
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    rmb_log!("[rmb-update] download failed: {e} url={url_owned}");
+                    update_message(
+                        "RMB Browser 升级",
+                        &format!(
+                            "下载安装包失败：{e}\n\n请稍后重试（重新打开浏览器会再次提示），或手动下载：\n{url_owned}"
+                        ),
+                    );
+                }
+            }
+        });
+        update_message(
+            "RMB Browser 升级",
+            &format!(
+                "正在后台下载新版本 v{version} 的安装包…\n\n下载完成后会自动启动安装程序：会覆盖安装到原目录，书签 / 空间 / 历史都保留。\n下载期间可以继续使用浏览器（点「确定」关闭本提示）。"
+            ),
+        );
+        return;
+    }
+    if !url.is_empty() {
+        if open_new_tab(url).is_none() {
+            navigate_active_tab(url);
+        }
+        return;
+    }
+    update_message(
+        "RMB Browser 升级",
+        &format!(
+            "暂时访问不到安装包：\n{file}\n\n请打开 OEC 共享的「AI工具推荐」目录，手动运行 RMB-Browser-Setup-{version}.exe 完成升级。"
+        ),
+    );
+}
+
+#[cfg(windows)]
+fn show_update_prompt(version: &str, notes: &str, url: &str, file: &str) {
+    let profile_dir = UI.with(|ui| ui.borrow().as_ref().map(|u| u.profile_dir.clone()));
+    if let Some(dir) = &profile_dir {
+        if !update_should_prompt(dir, version) {
+            return;
+        }
+    }
+    let mut text = format!("发现新版本 v{version}（当前 v{APP_VERSION}）。\n");
+    if !notes.is_empty() {
+        text.push_str(&format!("\n{notes}\n"));
+    }
+    text.push_str(
+        "\n是否现在下载安装包？下载完成后运行安装程序即可升级：会覆盖安装到原目录，书签 / 空间 / 历史都保留。",
+    );
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let wtext = wide(&text);
+    let wcap = wide("RMB Browser 有新版本");
+    let hwnd: windows_sys::Win32::Foundation::HWND = MAIN_WINDOW_HWND.load(Ordering::Relaxed) as _;
+    let answer = unsafe {
+        MessageBoxW(
+            hwnd,
+            wtext.as_ptr(),
+            wcap.as_ptr(),
+            MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    rmb_log!("[rmb-update] prompt version={version} answer={answer}");
+    if let Some(dir) = &profile_dir {
+        update_mark_prompted(dir, version);
+    }
+    if answer == IDYES {
+        update_apply(version, file, url);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_update_prompt(_version: &str, _notes: &str, _url: &str, _file: &str) {}
+
+fn start_update_check() {
+    let urls = update_manifest_urls();
+    if urls.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        // Let the window finish painting first; a slow network never blocks the UI.
+        std::thread::sleep(Duration::from_millis(2500));
+        for url in urls {
+            let Ok(body) = update::fetch(&url) else { continue };
+            let Some(manifest) = update::parse_manifest(&body) else { continue };
+            if !update::version_gt(&manifest.version, APP_VERSION) {
+                rmb_log!("[rmb-update] up to date (latest={})", manifest.version);
+                return;
+            }
+            rmb_log!(
+                "[rmb-update] found {} (current {}), url={}",
+                manifest.version,
+                APP_VERSION,
+                manifest.url
+            );
+            let mut task = RmbUpdatePromptTask::new(
+                manifest.version,
+                manifest.notes,
+                manifest.url,
+                manifest.file,
+            );
+            post_task(ThreadId::UI, Some(&mut task));
+            return;
+        }
+        rmb_log!("[rmb-update] check failed (no reachable manifest)");
+    });
 }
 
 fn main() {
@@ -6645,4 +7055,61 @@ fn main() {
         ui.borrow_mut().take();
     });
     shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_addresses_stay_on_http() {
+        assert_eq!(normalize_address("192.168.1.2"), "http://192.168.1.2");
+        assert_eq!(
+            normalize_address("192.168.1.2:8080/admin"),
+            "http://192.168.1.2:8080/admin"
+        );
+        assert_eq!(normalize_address("10.0.0.5"), "http://10.0.0.5");
+        assert_eq!(normalize_address("localhost:3000"), "http://localhost:3000");
+        assert_eq!(normalize_address("oec:8080"), "http://oec:8080");
+        assert!(normalize_address("oec").starts_with("https://www.bing.com/search?q="));
+        assert_eq!(normalize_address("nas.local/files"), "http://nas.local/files");
+        assert_eq!(normalize_address("http://192.168.1.2"), "http://192.168.1.2");
+        assert_eq!(normalize_address("127.0.0.1"), "http://127.0.0.1");
+    }
+
+    #[test]
+    fn public_domains_default_to_https() {
+        assert_eq!(normalize_address("bing.com"), "https://bing.com");
+        assert_eq!(
+            normalize_address("example.org/path?q=1"),
+            "https://example.org/path?q=1"
+        );
+        assert_eq!(normalize_address("https://example.com"), "https://example.com");
+        assert!(normalize_address("weather today").starts_with("https://www.bing.com/search?q="));
+    }
+
+    #[test]
+    fn local_https_certs_are_accepted() {
+        assert!(is_local_url("https://192.168.1.2/"));
+        assert!(is_local_url("https://192.168.1.2:8443/admin"));
+        assert!(is_local_url("https://localhost:9443/"));
+        assert!(is_local_url("https://nas.local/"));
+        assert!(is_local_url("wss://192.168.1.2:8080/ws"));
+        assert!(!is_local_url("https://example.com/"));
+        assert!(!is_local_url("https://www.bing.com/search?q=192.168.1.2"));
+        assert!(!is_local_url("http://192.168.1.2/"));
+    }
+
+    #[test]
+    fn installer_urls_are_recognized() {
+        assert!(is_installer_url("http://10.126.126.2/RMB-Browser-Setup-0.2.0.exe"));
+        assert!(is_installer_url("https://example.com/a/setup.EXE?x=1"));
+        assert!(!is_installer_url("https://github.com/landline909/rust-mcp-browser/releases"));
+        assert!(!is_installer_url("https://example.com/download?file=setup.exe"));
+        assert_eq!(
+            update_installer_name("0.3.0", "http://10.126.126.2/RMB-Browser-Setup-0.3.0.exe"),
+            "RMB-Browser-Setup-0.3.0.exe"
+        );
+        assert_eq!(update_installer_name("0.3.0", ""), "RMB-Browser-Setup-0.3.0.exe");
+    }
 }
