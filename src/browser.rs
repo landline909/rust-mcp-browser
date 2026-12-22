@@ -1,12 +1,17 @@
-use crate::cdp::{Attached, CdpClient, DialogState, RawTab};
+use crate::cdp::{Attached, CdpClient, DialogState, MockRule, NetShared, RawTab};
 use anyhow::{anyhow, Context, Result};
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused;
+use chromiumoxide::cdp::browser_protocol::network::{
+    EventLoadingFailed, EventRequestWillBeSent, EventResponseReceived,
+};
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, EventJavascriptDialogClosed, EventJavascriptDialogOpening,
 };
 use chromiumoxide::keys;
 use chromiumoxide::page::{Page, ScreenshotParams};
 use chromiumoxide::{Command, Method};
+use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -21,6 +26,7 @@ use tokio::task::JoinHandle;
 pub enum Action {
     Click { target: String },
     Fill { target: String, text: String },
+    Upload { target: String, files: Vec<String> },
     Scroll { dx: f64, dy: f64 },
     Wait { ms: u64 },
 }
@@ -33,6 +39,7 @@ struct State {
     handler_task: Option<JoinHandle<()>>,
     tabs: Vec<Tab>,
     active: usize,
+    net: NetShared,
 }
 
 #[derive(Clone)]
@@ -78,13 +85,20 @@ impl Command for RawCmd {
     type Response = Value;
 }
 
-/// Wrap a chromiumoxide page with dialog tracking so JS dialogs behave like in attach mode.
-async fn ox_tab(page: Page) -> Tab {
+/// Wrap a chromiumoxide page with dialog + network tracking so JS dialogs, request logging and
+/// Fetch mocks behave like in attach mode.
+async fn ox_tab(page: Page, net: NetShared) -> Tab {
     let dialogs = DialogState::default();
-    // Page events (notably javascriptDialogOpening/Closed) only fire once the domain is enabled.
+    // Page/Network events only fire once the domains are enabled.
     let _ = page
         .execute(RawCmd {
             method: "Page.enable",
+            params: json!({}),
+        })
+        .await;
+    let _ = page
+        .execute(RawCmd {
+            method: "Network.enable",
             params: json!({}),
         })
         .await;
@@ -104,6 +118,52 @@ async fn ox_tab(page: Page) -> Tab {
             while let Some(ev) = closed.next().await {
                 if let Ok(v) = serde_json::to_value(ev.as_ref()) {
                     d.on_closed(&v);
+                }
+            }
+        });
+    }
+    // Network log events -> shared NetShared.
+    if let Ok(mut evs) = page.event_listener::<EventRequestWillBeSent>().await {
+        let n = net.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = evs.next().await {
+                if let Ok(v) = serde_json::to_value(ev.as_ref()) {
+                    n.handle_event("Network.requestWillBeSent", &v);
+                }
+            }
+        });
+    }
+    if let Ok(mut evs) = page.event_listener::<EventResponseReceived>().await {
+        let n = net.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = evs.next().await {
+                if let Ok(v) = serde_json::to_value(ev.as_ref()) {
+                    n.handle_event("Network.responseReceived", &v);
+                }
+            }
+        });
+    }
+    if let Ok(mut evs) = page.event_listener::<EventLoadingFailed>().await {
+        let n = net.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = evs.next().await {
+                if let Ok(v) = serde_json::to_value(ev.as_ref()) {
+                    n.handle_event("Network.loadingFailed", &v);
+                }
+            }
+        });
+    }
+    // Fetch.requestPaused -> answer from the shared policy (mock / fail / continue).
+    if let Ok(mut paused) = page.event_listener::<EventRequestPaused>().await {
+        let n = net.clone();
+        let p = page.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = paused.next().await {
+                let Ok(v) = serde_json::to_value(ev.as_ref()) else {
+                    continue;
+                };
+                if let Some((method, params)) = n.handle_event("Fetch.requestPaused", &v) {
+                    let _ = p.execute(RawCmd { method, params }).await;
                 }
             }
         });
@@ -246,18 +306,49 @@ impl Tab {
 }
 
 async fn open_tab(st: &State, url: &str) -> Result<Tab> {
-    if let Some(b) = &st.browser {
+    let tab = if let Some(b) = &st.browser {
         let page = b.new_page(url).await.context("open new tab")?;
-        Ok(ox_tab(page).await)
+        ox_tab(page, st.net.clone()).await
     } else if let Some(c) = &st.raw {
-        Ok(Tab::Raw(
+        Tab::Raw(
             Attached::new(c.clone())
                 .create_tab(url)
                 .await
                 .context("open new tab")?,
-        ))
+        )
     } else {
-        Err(anyhow!("browser state missing"))
+        return Err(anyhow!("browser state missing"));
+    };
+    // A new tab gets the current network policy (blocking / headers / mocks / offline).
+    apply_net_to_tab(&tab, &st.net).await;
+    Ok(tab)
+}
+
+/// Push the shared network policy to one tab session: request logging, blocked URL patterns,
+/// extra request headers and Fetch interception (when mocks or offline mode need it).
+async fn apply_net_to_tab(tab: &Tab, net: &NetShared) {
+    let _ = tab.call("Network.enable", json!({})).await;
+    let _ = tab
+        .call("Network.setBlockedURLs", json!({ "urls": net.blocked() }))
+        .await;
+    let headers: serde_json::Map<String, Value> = net
+        .headers()
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    let _ = tab
+        .call("Network.setExtraHTTPHeaders", json!({ "headers": headers }))
+        .await;
+    if net.needs_fetch() {
+        let _ = tab
+            .call(
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
+            )
+            .await
+            .map_err(|e| eprintln!("[rust-mcp-browser] Fetch.enable failed: {e:#}"));
+    } else {
+        let _ = tab.call("Fetch.disable", json!({})).await;
     }
 }
 
@@ -267,6 +358,8 @@ pub struct BrowserSession {
     profile_dir: PathBuf,
     /// Files already returned by `browser_downloads op=wait`, keyed by path -> (bytes, mtime ms).
     seen_downloads: Arc<std::sync::Mutex<HashMap<PathBuf, (u64, u64)>>>,
+    /// Network policy + request log shared by launch and attach modes.
+    net: NetShared,
 }
 
 const SNAPSHOT_JS: &str = r#"(() => {
@@ -342,6 +435,22 @@ const FILL_JS: &str = r#"(() => {
     return { ok: true };
   }
   return { ok: false, error: 'element is not fillable: ' + tag };
+})()"#;
+
+const UPLOAD_CHECK_JS: &str = r#"(() => {
+  const t = __TARGET__;
+  const el = /^e\d+$/.test(t) && globalThis.__rmbEls ? globalThis.__rmbEls.get(t) : document.querySelector(t);
+  if (!el) return { ok: false, error: 'element not found: ' + t };
+  const tag = el.tagName.toLowerCase();
+  if (tag !== 'input' || el.type !== 'file') return { ok: false, error: 'target is not a file input (found ' + tag + (el.type ? ' type=' + el.type : '') + ')' };
+  if (el.disabled) return { ok: false, error: 'file input is disabled: ' + t };
+  return { ok: true, multiple: !!el.multiple, accept: el.accept || '', id: el.id || '', name: el.name || '' };
+})()"#;
+
+const UPLOAD_HANDLE_JS: &str = r#"(() => {
+  const t = __TARGET__;
+  const el = /^e\d+$/.test(t) && globalThis.__rmbEls ? globalThis.__rmbEls.get(t) : document.querySelector(t);
+  return el || null;
 })()"#;
 
 fn unix_millis() -> u128 {
@@ -831,12 +940,116 @@ async fn page_title(page: &Page) -> String {
         .unwrap_or_default()
 }
 
+/// Attach local files to a `<input type=file>` via CDP `DOM.setFileInputFiles` (fires the native
+/// `input` / `change` events just like a user picking files). `target` is a snapshot ref or CSS
+/// selector.
+async fn upload_files(tab: &Tab, target: &str, files: &[String]) -> Result<Value> {
+    if files.is_empty() {
+        return Err(anyhow!("upload requires at least one file path"));
+    }
+    let mut abs: Vec<String> = Vec::new();
+    for f in files {
+        let raw = f.trim();
+        if raw.is_empty() {
+            return Err(anyhow!("upload: empty file path"));
+        }
+        let p = PathBuf::from(raw);
+        let p = if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir()
+                .map_err(|e| anyhow!("upload: cannot resolve relative path {raw}: {e}"))?
+                .join(p)
+        };
+        if !p.is_file() {
+            return Err(anyhow!("upload: file not found: {raw} ({})", p.display()));
+        }
+        abs.push(cdp_path(&p));
+    }
+    let target_json = serde_json::to_string(target)?;
+    let check = UPLOAD_CHECK_JS.replace("__TARGET__", &target_json);
+    let v = tab.eval(&check).await?;
+    if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
+        return Err(anyhow!(
+            "upload: {}",
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("target check failed")
+        ));
+    }
+    let multiple = v.get("multiple").and_then(|b| b.as_bool()).unwrap_or(false);
+    if !multiple && abs.len() > 1 {
+        return Err(anyhow!(
+            "upload: target file input does not accept multiple files ({target}); pass a single path"
+        ));
+    }
+    let handle_js = UPLOAD_HANDLE_JS.replace("__TARGET__", &target_json);
+    let ev = tab
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": handle_js, "returnByValue": false, "awaitPromise": false }),
+        )
+        .await
+        .with_context(|| format!("upload: resolve element {target}"))?;
+    if let Some(exc) = ev.get("exceptionDetails") {
+        return Err(anyhow!("upload: JS error while resolving {target}: {exc}"));
+    }
+    let object_id = ev
+        .get("result")
+        .and_then(|r| r.get("objectId"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow!("upload: element not found: {target}"))?;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(800),
+        tab.call("DOM.enable", json!({})),
+    )
+    .await;
+    tab.call(
+        "DOM.setFileInputFiles",
+        json!({ "files": abs, "objectId": object_id }),
+    )
+    .await
+    .with_context(|| format!("DOM.setFileInputFiles for {target}"))?;
+    Ok(json!({
+        "ok": true,
+        "target": target,
+        "count": abs.len(),
+        "files": abs,
+        "multiple": multiple,
+    }))
+}
+
+/// Parameters for `browser_network` (kept as a plain struct so `main.rs` stays thin).
+pub struct NetCmd {
+    pub op: String,
+    pub urls: Option<Vec<String>>,
+    pub headers: Option<Vec<(String, String)>>,
+    pub pattern: Option<String>,
+    pub status: Option<u16>,
+    pub body: Option<String>,
+    pub content_type: Option<String>,
+    pub response_headers: Option<Vec<(String, String)>>,
+    pub filter: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Insert or replace a header (case-insensitive on the name) preserving order.
+fn push_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if let Some(pos) = headers.iter().position(|(k, _)| k.eq_ignore_ascii_case(name)) {
+        headers[pos] = (name.to_string(), value.to_string());
+    } else {
+        headers.push((name.to_string(), value.to_string()));
+    }
+}
+
 impl BrowserSession {
     pub fn new(profile_dir: PathBuf) -> Self {
         Self {
             state: Arc::new(Mutex::new(None)),
             profile_dir,
             seen_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            net: NetShared::new(),
         }
     }
 
@@ -850,7 +1063,7 @@ impl BrowserSession {
             .with_context(|| format!("create profile dir {}", profile.display()))?;
 
         if let Some(ws) = attach_target().await? {
-            let client = CdpClient::connect(&ws)
+            let client = CdpClient::connect_with_net(&ws, self.net.clone())
                 .await
                 .with_context(|| format!("attach to browser CDP at {ws}"))?;
             eprintln!("[rust-mcp-browser] connected via CDP: {ws}");
@@ -878,6 +1091,7 @@ impl BrowserSession {
                 handler_task: None,
                 tabs,
                 active: 0,
+                net: self.net.clone(),
             });
             return Ok(());
         }
@@ -940,11 +1154,11 @@ impl BrowserSession {
         }
         let mut tabs: Vec<Tab> = Vec::new();
         for page in browser.pages().await.unwrap_or_default() {
-            tabs.push(ox_tab(page).await);
+            tabs.push(ox_tab(page, self.net.clone()).await);
         }
         if tabs.is_empty() {
             let page = browser.new_page("about:blank").await.context("open first tab")?;
-            tabs.push(ox_tab(page).await);
+            tabs.push(ox_tab(page, self.net.clone()).await);
         }
         eprintln!(
             "[rust-mcp-browser] launched {} with {} tab(s), profile {}",
@@ -958,6 +1172,7 @@ impl BrowserSession {
             handler_task: Some(handler_task),
             tabs,
             active: 0,
+            net: self.net.clone(),
         });
         Ok(())
     }
@@ -1092,6 +1307,18 @@ impl BrowserSession {
                     }
                     done.push(json!({ "step": i, "op": "fill", "ok": true, "target": target }));
                 }
+                Action::Upload { target, files } => {
+                    let v = upload_files(&tab, target, files)
+                        .await
+                        .with_context(|| format!("step {i} upload"))?;
+                    done.push(json!({
+                        "step": i,
+                        "op": "upload",
+                        "ok": true,
+                        "target": target,
+                        "count": v.get("count").cloned().unwrap_or(json!(0)),
+                    }));
+                }
             }
         }
         if let Some(d) = tab.open_dialog() {
@@ -1129,7 +1356,9 @@ impl BrowserSession {
                             if !known.contains(tid) {
                                 let att = Attached::new(client.clone());
                                 if let Ok(rt) = att.attach(tid).await {
-                                    st.tabs.push(Tab::Raw(rt));
+                                    let tab = Tab::Raw(rt);
+                                    apply_net_to_tab(&tab, &st.net).await;
+                                    st.tabs.push(tab);
                                 }
                             }
                         }
@@ -1590,6 +1819,163 @@ impl BrowserSession {
             }
             other => Err(anyhow!(
                 "unknown downloads op: {other} (expected list|wait)"
+            )),
+        }
+    }
+
+    pub async fn upload(&self, target: &str, files: &[String]) -> Result<Value> {
+        let tab = self.active_tab().await?;
+        if let Some(d) = tab.open_dialog() {
+            return Err(dialog_open_error(&d));
+        }
+        upload_files(&tab, target, files).await
+    }
+
+    /// Push the current network policy to every known tab.
+    async fn reapply_net(&self) -> usize {
+        let _ = self.ensure_started().await;
+        let tabs: Vec<Tab> = {
+            let guard = self.state.lock().await;
+            guard
+                .as_ref()
+                .map(|st| st.tabs.clone())
+                .unwrap_or_default()
+        };
+        for tab in &tabs {
+            apply_net_to_tab(tab, &self.net).await;
+        }
+        tabs.len()
+    }
+
+    pub async fn network(&self, cmd: NetCmd) -> Result<Value> {
+        self.ensure_started().await?;
+        match cmd.op.as_str() {
+            "block" => {
+                let urls: Vec<String> = cmd
+                    .urls
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if urls.is_empty() {
+                    return Err(anyhow!(
+                        "network block requires urls: a non-empty list of URL patterns (* and ? wildcards allowed)"
+                    ));
+                }
+                let blocked = self.net.add_blocked(&urls);
+                self.reapply_net().await;
+                Ok(json!({ "ok": true, "op": "block", "blocked": blocked }))
+            }
+            "unblock" => {
+                let removed = self.net.remove_blocked(cmd.urls.as_deref().unwrap_or(&[]));
+                let blocked = self.net.blocked();
+                self.reapply_net().await;
+                Ok(json!({ "ok": true, "op": "unblock", "removed": removed, "blocked": blocked }))
+            }
+            "headers" => {
+                let headers = cmd.headers.unwrap_or_default();
+                if headers.is_empty() {
+                    return Err(anyhow!("network headers requires a non-empty headers object"));
+                }
+                self.net.set_headers(headers.clone());
+                self.reapply_net().await;
+                let map: serde_json::Map<String, Value> = headers
+                    .into_iter()
+                    .map(|(k, v)| (k, json!(v)))
+                    .collect();
+                Ok(json!({ "ok": true, "op": "headers", "headers": map }))
+            }
+            "clear_headers" => {
+                self.net.clear_headers();
+                self.reapply_net().await;
+                Ok(json!({ "ok": true, "op": "clear_headers" }))
+            }
+            "offline" | "online" => {
+                let off = cmd.op == "offline";
+                self.net.set_offline(off);
+                self.reapply_net().await;
+                Ok(json!({ "ok": true, "op": cmd.op, "offline": off }))
+            }
+            "mock" => {
+                let pattern = cmd
+                    .pattern
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("network mock requires pattern"))?;
+                let status = cmd.status.unwrap_or(200);
+                if !(100..=599).contains(&status) {
+                    return Err(anyhow!("network mock status must be in 100..599"));
+                }
+                let body = cmd.body.unwrap_or_default();
+                let content_type = cmd
+                    .content_type
+                    .unwrap_or_else(|| "application/json".to_string());
+                let mut headers: Vec<(String, String)> = Vec::new();
+                push_header(&mut headers, "Access-Control-Allow-Origin", "*");
+                push_header(
+                    &mut headers,
+                    "Access-Control-Allow-Methods",
+                    "GET,POST,PUT,PATCH,DELETE,OPTIONS,HEAD",
+                );
+                push_header(&mut headers, "Access-Control-Allow-Headers", "*");
+                push_header(&mut headers, "Content-Type", &content_type);
+                if let Some(extra) = cmd.response_headers {
+                    for (k, v) in extra {
+                        push_header(&mut headers, &k, &v);
+                    }
+                }
+                let body_bytes = body.len();
+                let rule = MockRule {
+                    pattern: pattern.clone(),
+                    status,
+                    headers,
+                    body_b64: base64::engine::general_purpose::STANDARD.encode(body.as_bytes()),
+                    body_bytes,
+                };
+                self.net.put_mock(rule);
+                self.reapply_net().await;
+                Ok(json!({
+                    "ok": true,
+                    "op": "mock",
+                    "pattern": pattern,
+                    "status": status,
+                    "body_bytes": body_bytes,
+                    "content_type": content_type,
+                    "mocks": self.net.mocks().len(),
+                }))
+            }
+            "unmock" => {
+                let removed = self.net.remove_mock(cmd.pattern.as_deref());
+                self.reapply_net().await;
+                Ok(json!({
+                    "ok": true,
+                    "op": "unmock",
+                    "removed": removed,
+                    "mocks": self.net.mocks().len(),
+                }))
+            }
+            "log" => {
+                self.reapply_net().await;
+                let entries = self.net.log(cmd.filter.as_deref(), cmd.limit.unwrap_or(50));
+                Ok(json!({
+                    "count": entries.len(),
+                    "filter": cmd.filter,
+                    "entries": entries,
+                }))
+            }
+            "clear_log" => {
+                self.net.clear_log();
+                Ok(json!({ "ok": true, "op": "clear_log" }))
+            }
+            "reset" => {
+                self.net.reset();
+                self.reapply_net().await;
+                Ok(json!({ "ok": true, "op": "reset", "state": self.net.state_snapshot() }))
+            }
+            "info" => Ok(self.net.state_snapshot()),
+            other => Err(anyhow!(
+                "unknown network op: {other} (expected block|unblock|headers|clear_headers|offline|online|mock|unmock|log|clear_log|reset|info)"
             )),
         }
     }

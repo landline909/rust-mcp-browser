@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context as _, Result};
 use base64::Engine;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,6 +77,412 @@ impl DialogState {
     }
 }
 
+/// Maximum number of entries kept in the network log ring buffer.
+const NET_LOG_CAP: usize = 400;
+
+#[derive(Clone, Debug)]
+pub struct MockRule {
+    pub pattern: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body_b64: String,
+    pub body_bytes: usize,
+}
+
+#[derive(Default)]
+struct NetInner {
+    blocked: Vec<String>,
+    headers: Vec<(String, String)>,
+    offline: bool,
+    mocks: Vec<MockRule>,
+    log: VecDeque<Value>,
+    last_urls: HashMap<String, String>,
+    seq: u64,
+}
+
+impl NetInner {
+    fn push_log(&mut self, mut entry: Value) {
+        self.seq += 1;
+        entry["seq"] = json!(self.seq);
+        entry["t"] = json!(unix_ms());
+        self.log.push_back(entry);
+        while self.log.len() > NET_LOG_CAP {
+            self.log.pop_front();
+        }
+    }
+}
+
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// Case-insensitive URL pattern match: `*` matches any run of chars, `?` matches one char.
+/// Patterns without wildcards match as a substring (`"ads"` matches every URL containing `ads`).
+pub fn url_pattern_match(pattern: &str, url: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let s: Vec<char> = url.to_ascii_lowercase().chars().collect();
+    if !p.iter().any(|c| *c == '*' || *c == '?') {
+        let pat: String = p.into_iter().collect();
+        return s.into_iter().collect::<String>().contains(&pat);
+    }
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            mark = si;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Shared network policy + request log for one MCP session.
+///
+/// The same state is fed by both drivers: in launch mode chromiumoxide event listeners forward
+/// `Network.*` / `Fetch.requestPaused` events into [`NetShared::handle_event`], in attach mode the
+/// raw CDP reader task does the same. `Fetch.requestPaused` is answered from here: offline -> fail
+/// every request, matching mock rule -> fulfill with the canned response, otherwise continue.
+#[derive(Clone, Default)]
+pub struct NetShared {
+    inner: Arc<std::sync::Mutex<NetInner>>,
+}
+
+impl NetShared {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, NetInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn blocked(&self) -> Vec<String> {
+        self.lock().blocked.clone()
+    }
+
+    pub fn add_blocked(&self, urls: &[String]) -> Vec<String> {
+        let mut g = self.lock();
+        for u in urls {
+            if !g.blocked.iter().any(|b| b == u) {
+                g.blocked.push(u.clone());
+            }
+        }
+        g.blocked.clone()
+    }
+
+    pub fn remove_blocked(&self, urls: &[String]) -> usize {
+        let mut g = self.lock();
+        let before = g.blocked.len();
+        if urls.is_empty() {
+            g.blocked.clear();
+        } else {
+            g.blocked.retain(|b| !urls.iter().any(|u| u == b));
+        }
+        before - g.blocked.len()
+    }
+
+    pub fn headers(&self) -> Vec<(String, String)> {
+        self.lock().headers.clone()
+    }
+
+    pub fn set_headers(&self, headers: Vec<(String, String)>) {
+        self.lock().headers = headers;
+    }
+
+    pub fn clear_headers(&self) {
+        self.lock().headers.clear();
+    }
+
+    pub fn set_offline(&self, v: bool) {
+        self.lock().offline = v;
+    }
+
+    pub fn mocks(&self) -> Vec<MockRule> {
+        self.lock().mocks.clone()
+    }
+
+    pub fn put_mock(&self, rule: MockRule) -> usize {
+        let mut g = self.lock();
+        if let Some(pos) = g.mocks.iter().position(|r| r.pattern == rule.pattern) {
+            g.mocks[pos] = rule;
+        } else {
+            g.mocks.push(rule);
+        }
+        g.mocks.len()
+    }
+
+    pub fn remove_mock(&self, pattern: Option<&str>) -> usize {
+        let mut g = self.lock();
+        let before = g.mocks.len();
+        match pattern.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => g.mocks.retain(|r| r.pattern != p),
+            None => g.mocks.clear(),
+        }
+        before - g.mocks.len()
+    }
+
+    /// True when request interception (the Fetch domain) has to stay enabled.
+    pub fn needs_fetch(&self) -> bool {
+        let g = self.lock();
+        g.offline || !g.mocks.is_empty()
+    }
+
+    pub fn log(&self, filter: Option<&str>, limit: usize) -> Vec<Value> {
+        let g = self.lock();
+        let f = filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let mut items: Vec<Value> = g
+            .log
+            .iter()
+            .filter(|e| match &f {
+                Some(f) => {
+                    let url = e.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                    let kind = e.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+                    url.to_ascii_lowercase().contains(f.as_str())
+                        || kind.to_ascii_lowercase().contains(f.as_str())
+                }
+                None => true,
+            })
+            .cloned()
+            .collect();
+        let limit = limit.clamp(1, NET_LOG_CAP);
+        if items.len() > limit {
+            items = items.split_off(items.len() - limit);
+        }
+        items
+    }
+
+    pub fn clear_log(&self) {
+        self.lock().log.clear();
+    }
+
+    pub fn reset(&self) {
+        let mut g = self.lock();
+        g.blocked.clear();
+        g.headers.clear();
+        g.offline = false;
+        g.mocks.clear();
+    }
+
+    pub fn state_snapshot(&self) -> Value {
+        let g = self.lock();
+        let headers: serde_json::Map<String, Value> = g
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), json!(v)))
+            .collect();
+        let mocks: Vec<Value> = g
+            .mocks
+            .iter()
+            .map(|m| {
+                json!({
+                    "pattern": m.pattern,
+                    "status": m.status,
+                    "body_bytes": m.body_bytes,
+                })
+            })
+            .collect();
+        json!({
+            "blocked": g.blocked,
+            "headers": headers,
+            "offline": g.offline,
+            "mocks": mocks,
+            "log_entries": g.log.len(),
+        })
+    }
+
+    /// Feed one CDP event (its `params` as JSON). Returns a Fetch command + params to send back
+    /// when a paused request must be answered; `None` for every other event.
+    pub fn handle_event(&self, method: &str, params: &Value) -> Option<(&'static str, Value)> {
+        match method {
+            "Network.requestWillBeSent" => {
+                let id = params.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+                let url = params
+                    .pointer("/request/url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let verb = params
+                    .pointer("/request/method")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("GET");
+                let kind = params.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                let mut g = self.lock();
+                if !id.is_empty() {
+                    if g.last_urls.len() > 400 {
+                        g.last_urls.clear();
+                    }
+                    g.last_urls.insert(id.to_string(), url.to_string());
+                }
+                g.push_log(json!({
+                    "kind": "request",
+                    "id": id,
+                    "method": verb,
+                    "url": url,
+                    "type": kind,
+                }));
+                None
+            }
+            "Network.responseReceived" => {
+                let id = params.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+                let url = params
+                    .pointer("/response/url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let status = params
+                    .pointer("/response/status")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+                let kind = params.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                let mut g = self.lock();
+                g.push_log(json!({
+                    "kind": "response",
+                    "id": id,
+                    "url": url,
+                    "status": status,
+                    "type": kind,
+                }));
+                None
+            }
+            "Network.loadingFailed" => {
+                let id = params.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+                let err = params
+                    .get("errorText")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let blocked = params.get("blockedReason").and_then(|x| x.as_str());
+                let kind = params.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                let mut g = self.lock();
+                let url = g.last_urls.get(id).cloned().unwrap_or_default();
+                let mut entry = json!({
+                    "kind": "failed",
+                    "id": id,
+                    "url": url,
+                    "error": err,
+                    "type": kind,
+                });
+                if let Some(b) = blocked {
+                    entry["blocked"] = json!(b);
+                }
+                g.push_log(entry);
+                None
+            }
+            "Fetch.requestPaused" => Some(self.answer_paused(params)),
+            _ => None,
+        }
+    }
+
+    fn answer_paused(&self, params: &Value) -> (&'static str, Value) {
+        let request_id = params
+            .get("requestId")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let url = params
+            .pointer("/request/url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let verb = params
+            .pointer("/request/method")
+            .and_then(|x| x.as_str())
+            .unwrap_or("GET")
+            .to_string();
+        let kind = params
+            .get("resourceType")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let mut g = self.lock();
+        if g.offline {
+            g.push_log(json!({
+                "kind": "blocked",
+                "reason": "offline",
+                "id": request_id,
+                "url": url,
+                "type": kind,
+            }));
+            return (
+                "Fetch.failRequest",
+                json!({ "requestId": request_id, "errorReason": "InternetDisconnected" }),
+            );
+        }
+        if let Some(rule) = g
+            .mocks
+            .iter()
+            .find(|r| url_pattern_match(&r.pattern, &url))
+            .cloned()
+        {
+            if verb.eq_ignore_ascii_case("OPTIONS") {
+                let hdrs: Vec<Value> = rule
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| k.to_ascii_lowercase().starts_with("access-control-"))
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                g.push_log(json!({
+                    "kind": "mock",
+                    "id": request_id,
+                    "url": url,
+                    "status": 204,
+                    "pattern": rule.pattern,
+                    "preflight": true,
+                }));
+                return (
+                    "Fetch.fulfillRequest",
+                    json!({
+                        "requestId": request_id,
+                        "responseCode": 204,
+                        "responseHeaders": hdrs,
+                        "body": "",
+                    }),
+                );
+            }
+            let headers: Vec<Value> = rule
+                .headers
+                .iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            g.push_log(json!({
+                "kind": "mock",
+                "id": request_id,
+                "url": url,
+                "status": rule.status,
+                "pattern": rule.pattern,
+            }));
+            return (
+                "Fetch.fulfillRequest",
+                json!({
+                    "requestId": request_id,
+                    "responseCode": rule.status,
+                    "responseHeaders": headers,
+                    "body": rule.body_b64,
+                }),
+            );
+        }
+        (
+            "Fetch.continueRequest",
+            json!({ "requestId": request_id }),
+        )
+    }
+}
+
 pub struct CdpClient {
     tx: mpsc::UnboundedSender<async_tungstenite::tungstenite::Message>,
     pending: Pending,
@@ -86,7 +492,7 @@ pub struct CdpClient {
 }
 
 impl CdpClient {
-    pub async fn connect(ws_url: &str) -> Result<Arc<CdpClient>> {
+    pub async fn connect_with_net(ws_url: &str, net: NetShared) -> Result<Arc<CdpClient>> {
         let (stream, _resp) =
             tokio::time::timeout(Duration::from_secs(10), async_tungstenite::tokio::connect_async(ws_url))
                 .await
@@ -97,6 +503,14 @@ impl CdpClient {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let dialogs: DialogStates = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
+        let client = Arc::new(CdpClient {
+            tx,
+            pending: pending.clone(),
+            dialogs: dialogs.clone(),
+            next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+        });
+
         // Writer task.
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
@@ -106,9 +520,12 @@ impl CdpClient {
             }
         });
 
-        // Reader task: resolve pending requests; record JS dialog events per target session.
+        // Reader task: resolve pending requests; record JS dialog events per target session and
+        // feed network / Fetch events into the shared network state (answering paused requests).
         let pending_reader = pending.clone();
         let dialogs_reader = dialogs.clone();
+        let net_reader = net.clone();
+        let client_reader = client.clone();
         tokio::spawn(async move {
             while let Some(item) = read.next().await {
                 let msg = match item {
@@ -156,6 +573,15 @@ impl CdpClient {
                         } else {
                             state.on_closed(&params);
                         }
+                    } else {
+                        let params = v.get("params").cloned().unwrap_or(Value::Null);
+                        if let Some((cmd, cmd_params)) = net_reader.handle_event(method, &params) {
+                            let c = client_reader.clone();
+                            let sid = sid.to_string();
+                            tokio::spawn(async move {
+                                let _ = c.call_on(&sid, cmd, cmd_params).await;
+                            });
+                        }
                     }
                 }
             }
@@ -166,13 +592,7 @@ impl CdpClient {
             }
         });
 
-        Ok(Arc::new(CdpClient {
-            tx,
-            pending,
-            dialogs,
-            next_id: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
-        }))
+        Ok(client)
     }
 
     pub fn dialog_state(&self, session_id: &str) -> DialogState {
@@ -281,6 +701,13 @@ impl Attached {
         let _ = tokio::time::timeout(
             Duration::from_millis(800),
             self.client.call_on(&session_id, "Page.enable", json!({})),
+        )
+        .await;
+        // Network events feed the request log and Fetch pause handling; best effort, same timeout
+        // reasoning as Page.enable.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(800),
+            self.client.call_on(&session_id, "Network.enable", json!({})),
         )
         .await;
         let dialogs = self.client.dialog_state(&session_id);

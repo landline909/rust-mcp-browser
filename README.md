@@ -2,7 +2,7 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。**P2** 已落地书签（星标 + 书签栏）与加密密码库（独立管理窗口 + 登录页自动填充）。**P3** 已补齐 MCP 工具：键盘按键、Cookie 读写、JS 对话框（alert/confirm/prompt）处理、文件下载等待与列出，以及 `target=_blank` / `window.open` 弹窗标签的自动发现与关闭。扩展能力 CEF 暂不支持，留作后续。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 ✓ / 密码库 ✓ → P3 按键 ✓ / Cookie ✓ / 对话框 ✓ / 下载 ✓ → 扩展（待评估）。
+> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。**P2** 已落地书签（星标 + 书签栏）与加密密码库（独立管理窗口 + 登录页自动填充）。**P3** 已补齐 MCP 工具：键盘按键、Cookie 读写、JS 对话框（alert/confirm/prompt）处理、文件下载等待与列出，以及 `target=_blank` / `window.open` 弹窗标签的自动发现与关闭。**P4** 已落地文件上传（`browser_upload` + `browser_act` 的 `upload` 步骤）与网络控制（`browser_network`：屏蔽、mock、附加请求头、离线、请求日志）。扩展能力 CEF 暂不支持，留作后续。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 ✓ / 密码库 ✓ → P3 按键 ✓ / Cookie ✓ / 对话框 ✓ / 下载 ✓ → P4 上传 ✓ / 网络控制 ✓ → 扩展（待评估）。
 >
 > 仓库：<https://github.com/landline909/rust-mcp-browser>
 
@@ -20,6 +20,8 @@
 | `browser_cookies` | Cookie 管理：`list`（可按 `url` 过滤）、`set`（`name`+`value`，可带 `url`/`domain`/`path`/`secure`/`http_only`/`same_site`/`expires`；未给 `url`/`domain` 时用当前页面）、`delete`、`clear` |
 | `browser_dialog` | 处理 alert / confirm / prompt：`info`（查看当前对话框，可 `wait_ms` 等待它出现）、`accept`（可带 `prompt_text`）、`dismiss` |
 | `browser_downloads` | 下载：`wait`（轮询下载目录直到出现新完成文件，可按 `filename` 子串过滤，`timeout_ms` 默认超时保护）、`list`（按修改时间倒序列出目录文件）；可选 `dir` 覆盖下载目录 |
+| `browser_upload` | 给 `<input type=file>` 附加本地文件：`target`（快照 ref 或 CSS 选择器）+ `files`（绝对路径或相对服务 cwd 的路径，文件须存在）；走 CDP `DOM.setFileInputFiles`，触发原生 `input`/`change` 事件；`browser_act` 也支持 `{op:"upload", target, files}` 步骤 |
+| `browser_network` | 网络控制与观测：`block`/`unblock`（URL 模式，`*`/`?` 通配，纯文本按子串匹配；`unblock` 省略 `urls` 清空全部）、`headers`/`clear_headers`（附加请求头）、`offline`/`online`（离线，所有请求失败）、`mock`/`unmock`（按 URL 模式本地回包：`pattern`/`status`/`body`/`content_type`/`response_headers`，自动补 CORS 头，并对 `OPTIONS` 预检回 204）、`log`/`clear_log`（最近请求/响应/失败/mock/blocked 事件，可按 `filter` 过滤、`limit` 截取）、`reset`、`info` |
 
 典型循环：`browser_open` → `browser_snapshot` → `browser_act`（用快照里的 ref）→ `browser_snapshot`。
 快照 ref 在下一次 `browser_snapshot` 之前保持有效；点击使用真实鼠标事件（CDP `Input`），填表用原生 value setter 并派发 `input`/`change`。
@@ -30,6 +32,13 @@
 - **下载**：`rmb-shell` 自带下载处理器（`can_download` 允许，`on_before_download` 指定保存路径到下载目录）；launch 模式启动后通过 `Browser.setDownloadBehavior` 把下载目录指向同一位置。`browser_downloads wait` 只认「新出现的、大小已稳定的、非 `.crdownload/.part/.tmp/.download` 的」文件，并记住已返回过的文件避免重复命中。
 - **弹窗标签**：`browser_tabs list` 会把页面 `window.open` / `target=_blank` 产生的 CDP target 纳入标签列表，可直接 `switch` / `eval` / `close`；`rmb-shell` 里关弹窗通过 `do_close` 调度 UI 线程移除标签并销毁 target，保证 CDP 侧也能正常关闭。
 - **下载目录**：默认 `%USERPROFILE%\Downloads`，可用 `RMB_DOWNLOAD_DIR` 覆盖（MCP 服务与 `rmb-shell` 读取同一变量）；Windows 下传给 Chromium 的路径使用反斜杠（Chromium 对正斜杠 `downloadPath` 会静默不保存）。
+
+### 文件上传与网络控制（P4）
+
+- **上传**：`browser_upload`（或 `browser_act` 的 `{op:"upload", target, files}` 步骤）先校验目标是 `<input type=file>`、未被禁用、文件存在且多文件输入才允许传多个，然后用 `Runtime.evaluate` 拿到元素 `objectId`，调用 `DOM.setFileInputFiles` 把本地文件挂上去（浏览器按真实选择文件的行为派发 `input`/`change`，`input.files` 的 `name`/`size`/内容都可正常读取，`multiple` 输入支持一次多个文件）。
+- **网络策略**：`browser_network` 的 `block` 走 `Network.setBlockedURLs`（命中请求直接失败，页面里 `fetch` 收到 `TypeError: Failed to fetch`）；`headers` 走 `Network.setExtraHTTPHeaders`；`mock`/`offline` 走 Fetch 域拦截（`Fetch.enable` 拦截所有请求，`Fetch.requestPaused` 时按规则 `Fetch.fulfillRequest` 返回本地响应或 `Fetch.failRequest` 让请求失败，其余 `Fetch.continueRequest` 放行）。mock 响应默认带 `Access-Control-Allow-Origin: *`、允许的方法/头，并对 `OPTIONS` 预检直接回 204，设置 `status`/`body`/`content_type`/`response_headers` 即可模拟任意 API。
+- **请求日志**：`browser_network op=log` 返回最近 400 条事件的环形缓冲（`request` / `response` / `failed` / `mock` / `blocked`，含 `seq`、时间戳 `t`、`id`、`url`、`type`、`status`/`error`/`blocked` 等），启动/附着时会自动 `Network.enable` 并持续收集；`filter` 按 URL 或 kind 子串过滤，`limit` 取最近 N 条。
+- **策略作用域**：网络策略保存在当前 MCP 会话（进程）内，对该会话里的所有标签生效，之后新开的标签/弹窗也会自动套用（`open_tab`/弹窗接入时重新下发）；MCP 进程退出后策略随之失效并恢复默认。`reset` 清空屏蔽/请求头/离线/mock（日志保留，`clear_log` 清空）。
 
 ## 环境变量
 
@@ -116,7 +125,9 @@ RMB_CDP_PORT=9222 python tests/smoke.py target/release/rust-mcp-browser.exe
 
 - 下载仅支持普通 HTTP(S) 文件；`browser_downloads wait` 以文件系统轮询判定完成（大小稳定 250ms 且非临时后缀），不跟踪进度百分比。
 - 连续下载同名文件时由浏览器自行重命名（如 `report (1).txt`）或覆盖，`wait` 以（大小 + 修改时间）变化识别新文件，若两次下载大小且修改时间完全相同可能漏判。
-- 网络拦截、文件上传、扩展（`--load-extension` / Chrome Web Store）暂不支持——用 `browser_eval` 兜底；扩展在 CEF 合金运行时下本身不受支持（P2 仅评估）。
+- 网络策略只保存在当前 MCP 会话内（进程退出即恢复默认），不是持久化规则；mock 只覆盖响应，不改写发往真实服务器的请求/响应体；`offline` 会让所有经 Fetch 拦截的请求失败（含页面导航，导航会报 `net::ERR_INTERNET_DISCONNECTED`）。
+- 上传仅支持 `<input type=file>`（含 `multiple`）；拖拽上传区域、`contenteditable` 富文本里的文件粘贴暂不支持——用 `browser_eval`/`DataTransfer` 兜底。
+- Chrome 扩展（`--load-extension` / Chrome Web Store）在 CEF 合金运行时下不受支持——扩展能力暂未实现（P2 仅评估）。
 - 单进程单会话模型，工具调用在进程内串行执行；还没做多 Space 隔离的 MCP 侧感知和 MCP 端口鉴权（stdio 本地通信）。
 - 密码库目前为自动解锁模式（DPAPI 绑定当前 Windows 用户），尚未提供主密码二次校验与导入/导出界面。
 

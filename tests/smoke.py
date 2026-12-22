@@ -91,6 +91,12 @@ def main() -> int:
                 "browser_eval",
                 "browser_screenshot",
                 "browser_tabs",
+                "browser_key",
+                "browser_cookies",
+                "browser_dialog",
+                "browser_downloads",
+                "browser_upload",
+                "browser_network",
             ]
         )
         assert names == expected, f"tool list mismatch: {names}"

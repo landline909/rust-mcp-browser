@@ -1,12 +1,13 @@
 mod browser;
 mod cdp;
 
-use browser::{Action, BrowserSession, CookieOp, CookieSpec};
+use browser::{Action, BrowserSession, CookieOp, CookieSpec, NetCmd};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{ServerCapabilities, ServerConfig};
 use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler, ServiceExt};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -35,12 +36,14 @@ struct SnapshotParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ActStep {
-    /// One of: click, fill, scroll, wait.
+    /// One of: click, fill, upload, scroll, wait.
     op: String,
-    /// For click/fill: snapshot ref like "e3" or a CSS selector.
+    /// For click/fill/upload: snapshot ref like "e3" or a CSS selector.
     target: Option<String>,
     /// For fill: text to set as the value.
     text: Option<String>,
+    /// For upload: local file paths to attach to the file input (absolute, or relative to the server cwd).
+    files: Option<Vec<String>>,
     /// For wait: milliseconds to sleep (max 60000).
     ms: Option<u64>,
     /// For scroll: horizontal delta in px (default 0).
@@ -61,6 +64,14 @@ impl ActStep {
                 let text = self.text.ok_or("fill requires text")?;
                 Ok(Action::Fill { target, text })
             }
+            "upload" => {
+                let target = self.target.ok_or("upload requires target")?;
+                let files = self.files.ok_or("upload requires files")?;
+                if files.is_empty() {
+                    return Err("upload requires at least one file in files".to_string());
+                }
+                Ok(Action::Upload { target, files })
+            }
             "scroll" => Ok(Action::Scroll {
                 dx: self.dx.unwrap_or(0.0),
                 dy: self.dy.unwrap_or(0.0),
@@ -69,7 +80,7 @@ impl ActStep {
                 ms: self.ms.unwrap_or(500),
             }),
             other => Err(format!(
-                "unknown op '{other}' (expected click|fill|scroll|wait)"
+                "unknown op '{other}' (expected click|fill|upload|scroll|wait)"
             )),
         }
     }
@@ -163,6 +174,38 @@ struct DownloadsParams {
     dir: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct UploadParams {
+    /// Snapshot ref like "e3" or a CSS selector for an <input type="file"> element.
+    target: String,
+    /// Local file paths to attach (absolute, or relative to the server working directory).
+    files: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct NetworkParams {
+    /// One of: block, unblock, headers, clear_headers, offline, online, mock, unmock, log, clear_log, reset, info.
+    op: String,
+    /// For block/unblock: URL patterns to block/unblock (`*` and `?` wildcards; plain text matches as substring). Omit urls on unblock to clear all.
+    urls: Option<Vec<String>>,
+    /// For headers: extra HTTP request headers to send on every request (name -> value).
+    headers: Option<HashMap<String, String>>,
+    /// For mock/unmock: URL pattern the rule applies to (`*` / `?` wildcards, or a substring).
+    pattern: Option<String>,
+    /// For mock: HTTP status code to return (default 200).
+    status: Option<u16>,
+    /// For mock: response body text to return (default empty).
+    body: Option<String>,
+    /// For mock: Content-Type header (default application/json).
+    content_type: Option<String>,
+    /// For mock: extra response headers (name -> value) merged over the defaults.
+    response_headers: Option<HashMap<String, String>>,
+    /// For log: only keep entries whose URL or kind contains this text (case-insensitive).
+    filter: Option<String>,
+    /// For log: maximum number of most-recent entries to return (default 50, max 400).
+    limit: Option<u32>,
+}
+
 fn mcp_err(e: anyhow::Error) -> ErrorData {
     ErrorData::internal_error(format!("{e:#}"), None)
 }
@@ -212,7 +255,7 @@ impl BrowserServer {
     }
 
     #[tool(
-        description = "Run actions in order on the active tab. Each step: op=click(target), op=fill(target,text), op=scroll(dx,dy), op=wait(ms). target is a snapshot ref like e3 or a CSS selector. Returns per-step results, current url and title."
+        description = "Run actions in order on the active tab. Each step: op=click(target), op=fill(target,text), op=upload(target,files), op=scroll(dx,dy), op=wait(ms). target is a snapshot ref like e3 or a CSS selector. Returns per-step results, current url and title."
     )]
     async fn browser_act(
         &self,
@@ -359,13 +402,51 @@ impl BrowserServer {
             .map_err(mcp_err)?;
         pretty(v)
     }
+
+    #[tool(
+        description = "Attach local files to an <input type=\"file\"> in the active tab via CDP DOM.setFileInputFiles (fires native input/change events). target is a snapshot ref like e3 or a CSS selector; files are absolute paths (or relative to the server cwd) and must exist. Returns ok, target, count, files, multiple."
+    )]
+    async fn browser_upload(
+        &self,
+        Parameters(p): Parameters<UploadParams>,
+    ) -> Result<String, ErrorData> {
+        let v = self
+            .session
+            .upload(&p.target, &p.files)
+            .await
+            .map_err(mcp_err)?;
+        pretty(v)
+    }
+
+    #[tool(
+        description = "Control network behaviour for the active session and inspect requests. op=block(urls) fails matching requests (wildcards * ?; plain text = substring); op=unblock(urls) / unblock with no urls clears all; op=headers(headers) adds extra HTTP request headers; op=clear_headers; op=offline / online; op=mock(pattern, status, body, content_type, response_headers) answers matching requests locally with a canned response (CORS headers added automatically); op=unmock(pattern or empty to clear all); op=log(filter, limit) returns recent request/response/failed/mock entries; op=clear_log; op=reset clears blocking, headers, offline and mocks; op=info shows the current policy. Policy lives in this MCP session and is re-applied to tabs opened later."
+    )]
+    async fn browser_network(
+        &self,
+        Parameters(p): Parameters<NetworkParams>,
+    ) -> Result<String, ErrorData> {
+        let cmd = NetCmd {
+            op: p.op,
+            urls: p.urls,
+            headers: p.headers.map(|m| m.into_iter().collect()),
+            pattern: p.pattern,
+            status: p.status,
+            body: p.body,
+            content_type: p.content_type,
+            response_headers: p.response_headers.map(|m| m.into_iter().collect()),
+            filter: p.filter,
+            limit: p.limit.map(|n| n as usize),
+        };
+        let v = self.session.network(cmd).await.map_err(mcp_err)?;
+        pretty(v)
+    }
 }
 
 #[tool_handler]
 impl ServerHandler for BrowserServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Local Chromium browser driven over CDP from Rust. Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_eval for custom JS and browser_screenshot for visuals.",
+            "Local Chromium browser driven over CDP from Rust. Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_upload for file inputs, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_network for request blocking/mocking/headers/offline/logging, browser_eval for custom JS and browser_screenshot for visuals.",
         )
     }
 }
