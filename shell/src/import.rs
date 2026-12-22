@@ -77,17 +77,17 @@ impl Report {
     /// One-line summary for the vault status line / bookmark manager status (fits the label).
     pub fn summary(&self) -> String {
         let mut s = format!(
-            "Import: +{} bookmarks, +{} passwords",
+            "已导入：书签 +{}，密码 +{}",
             self.bookmarks_added, self.passwords_added
         );
         if self.passwords_existing > 0 {
-            s.push_str(&format!(", {} saved", self.passwords_existing));
+            s.push_str(&format!("，已存在 {}", self.passwords_existing));
         }
         if self.passwords_app_bound > 0 {
-            s.push_str(&format!(", {} v20 need CSV export", self.passwords_app_bound));
+            s.push_str(&format!("，{} 条系统加密需导出 CSV", self.passwords_app_bound));
         }
         if self.passwords_failed > 0 {
-            s.push_str(&format!(", {} failed", self.passwords_failed));
+            s.push_str(&format!("，失败 {}", self.passwords_failed));
         }
         s
     }

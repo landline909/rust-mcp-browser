@@ -84,6 +84,25 @@ const UPDATE_MANIFEST_URLS: [&str; 3] = [
     "https://raw.githubusercontent.com/landline909/rust-mcp-browser/main/update.json",
     "https://cdn.jsdelivr.net/gh/landline909/rust-mcp-browser@main/update.json",
 ];
+/// Download guide page (served from `site/` via the OEC portal for now).
+/// PLACEHOLDER: replace with the public address once the domain / ICP decision is made;
+/// `update.json` may also carry its own `page`, which wins over this constant.
+const DOWNLOAD_GUIDE_URL: &str = "http://10.126.126.2/rmb/";
+/// `RMB_DOWNLOAD_PAGE` overrides the guide page (testing / self-hosted mirror).
+fn download_guide_url(manifest_page: &str) -> String {
+    if let Ok(v) = std::env::var("RMB_DOWNLOAD_PAGE") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    let page = manifest_page.trim();
+    if page.is_empty() {
+        DOWNLOAD_GUIDE_URL.to_string()
+    } else {
+        page.to_string()
+    }
+}
 
 const COLOR_TOOLBAR: u32 = 0xFF_F1F3_F4;
 const COLOR_TAB_BAR: u32 = 0xFF_DADCE0;
@@ -670,6 +689,11 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
                 .unwrap_or(0);
             let mut task = RmbDevMenuTask::new(idx as i32);
             post_task(ThreadId::UI, Some(&mut task));
+            ("200 OK", "{\"ok\":true}".to_string())
+        }
+        // Debug-only: same as clicking 「检查更新…」 in the Space menu.
+        ("POST", "/control/dev/check-update") if debug_ui() => {
+            start_manual_update_check();
             ("200 OK", "{\"ok\":true}".to_string())
         }
         _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
@@ -1603,7 +1627,7 @@ fn bm_select(row: BmRow) {
                 ui.url.set_text(Some(&CefString::from("")));
                 ui.folder.set_text(Some(&CefString::from(parent.as_str())));
                 status = format!(
-                    "文件夹 {path}：改「标题」即重命名（含子文件夹），点「保存」生效；「删除」连同里面的书签一起删"
+                    "文件夹 {path}：改「标题」后点「保存」即重命名；「删除」会连同里面的书签一起删"
                 );
             }
             BmRow::Bookmark(key) => {
@@ -1617,7 +1641,7 @@ fn bm_select(row: BmRow) {
                     ui.title.set_text(Some(&CefString::from(title.as_str())));
                     ui.url.set_text(Some(&CefString::from(url.as_str())));
                     ui.folder.set_text(Some(&CefString::from(folder.as_str())));
-                    status = "书签：改「标题」「网址」「文件夹」后点「保存」；文件夹留空=收藏栏根目录，填 工作/项目 即移动".to_string();
+                    status = "书签：改好「标题」「网址」「文件夹」后点「保存」；文件夹留空为根目录，填 工作/项目 即移动".to_string();
                 } else {
                     return;
                 }
@@ -1648,7 +1672,7 @@ fn bm_new(kind: BmNew) {
                 ui.folder.set_text(Some(&CefString::from(folder.as_str())));
                 set_label_text(
                     &ui.status,
-                    "新建书签：填「标题」和「网址」，确认「文件夹」后点「保存」",
+                    "新建书签：填「标题」「网址」「文件夹」后点「保存」",
                 );
                 ui.title.request_focus();
             }
@@ -1663,7 +1687,7 @@ fn bm_new(kind: BmNew) {
                 }
                 set_label_text(
                     &ui.status,
-                    "新建文件夹：填「标题」为名称，「文件夹」填所在位置（留空 = 顶层），点「保存」",
+                    "新建文件夹：填「标题」；「文件夹」填上一级位置，留空为顶层",
                 );
                 ui.title.request_focus();
             }
@@ -1937,7 +1961,7 @@ fn bm_delete() {
 fn bm_apply_preset(preset: BmPreset) {
     match preset {
         BmPreset::None => {
-            bm_status("点上面列表里的文件夹或书签进行编辑，或用「＋ 新建书签」「＋ 新建文件夹」添加");
+            bm_status("在列表里选一项编辑，或点「＋ 新建书签」「＋ 新建文件夹」添加");
         }
         BmPreset::NewBookmark { folder } => {
             bm_new(BmNew::Bookmark);
@@ -2003,7 +2027,7 @@ fn open_bookmark_manager(preset: BmPreset) {
     )
     .expect("bm import");
     import_button.set_tooltip_text(Some(&CefString::from(
-        "把 Edge / Chrome / 360 / 夸克等浏览器的收藏和已存密码导入 RMB（纯本地）",
+        "从其它浏览器导入收藏和已存密码，只在本机完成",
     )));
     let backup_button = backup_ui::make_bm_backup_button().expect("bm backup button");
 
@@ -2911,10 +2935,10 @@ fn hist_rebuild_rows() {
     if !any {
         if query.trim().is_empty() {
             hist_add_header(&list, "还没有历史记录");
-            hist_add_header(&list, "打开网页后会出现在这里；也可以在上面的搜索框输入网址或关键词，回车打开。");
+            hist_add_header(&list, "打开过的网页会出现在这里，也可以在上面的搜索框输入网址或关键词。");
         } else {
             hist_add_header(&list, "没有匹配的标签页或历史记录");
-            hist_add_header(&list, "按回车：把输入当作网址打开，或直接用 Bing 搜索。");
+            hist_add_header(&list, "按回车：按网址打开，或用 Bing 搜索。");
         }
     }
 }
@@ -3216,6 +3240,7 @@ const SPACE_MENU_BASE: i32 = 200; // ids 201..= are "switch to Space at index id
 const SPACE_MENU_NEW: i32 = 250;
 const SPACE_MENU_RENAME: i32 = 251;
 const SPACE_MENU_DELETE: i32 = 252;
+const SPACE_MENU_CHECK_UPDATE: i32 = 253;
 const SPACE_MENU_COLOR_BASE: i32 = 260; // + preset colour index (0..6)
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3281,6 +3306,8 @@ fn open_space_menu(menu_button: Option<&mut MenuButton>, _screen_point: Option<&
     if snapshot.len() > 1 {
         model.add_item(SPACE_MENU_DELETE, Some(&CefString::from("🗑 删除当前空间")));
     }
+    model.add_separator();
+    model.add_item(SPACE_MENU_CHECK_UPDATE, Some(&CefString::from("⟳ 检查更新…")));
     keep.borrow_mut().push(model.clone());
     MENU_KEEP.with(|cell| {
         *cell.borrow_mut() = std::mem::take(&mut *keep.borrow_mut());
@@ -3326,6 +3353,7 @@ wrap_menu_model_delegate! {
                     let mut task = RmbRemoveSpaceTask::new();
                     post_task(ThreadId::UI, Some(&mut task));
                 }
+                SPACE_MENU_CHECK_UPDATE => start_manual_update_check(),
                 id if id >= SPACE_MENU_COLOR_BASE && id < SPACE_MENU_COLOR_BASE + SPACE_COLORS.len() as i32 => {
                     set_active_space_color((id - SPACE_MENU_COLOR_BASE) as usize);
                 }
@@ -3630,7 +3658,7 @@ fn open_space_dialog(mode: SpaceDialogMode) {
     }
 
     let mut hint_delegate = RmbBmStatusLabel::new();
-    let hint = label_button_create(Some(&mut hint_delegate), Some(&CefString::from("给空间起个名字。每个空间都有独立的标签页、登录状态、缓存。")))
+    let hint = label_button_create(Some(&mut hint_delegate), Some(&CefString::from("空间名称。每个空间有独立的标签页、登录状态和缓存。")))
         .expect("space hint");
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
         hint.set_text_color(state, COLOR_TEXT_INACTIVE);
@@ -6828,10 +6856,73 @@ wrap_task! {
         notes: String,
         url: String,
         file: String,
+        page: String,
+        sha256: String,
+        manual: bool,
     }
     impl Task {
         fn execute(&self) {
-            show_update_prompt(&self.version, &self.notes, &self.url, &self.file);
+            show_update_prompt(
+                &self.version,
+                &self.notes,
+                &self.url,
+                &self.file,
+                &self.page,
+                &self.sha256,
+                self.manual,
+            );
+        }
+    }
+}
+
+/// Opens the download guide in a new tab on the UI thread (safe to call from worker threads).
+fn post_open_guide(url: String) {
+    let mut task = RmbOpenGuideTask::new(url);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    struct RmbOpenGuideTask {
+        url: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            if open_new_tab(&self.url).is_none() {
+                navigate_active_tab(&self.url);
+            }
+            rmb_log!("[rmb-update] opened download guide {}", self.url);
+        }
+    }
+}
+
+// Result of a manual "检查更新" (startup checks stay silent).
+wrap_task! {
+    struct RmbUpdateDoneTask {
+        manual: bool,
+        latest: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            if !self.manual {
+                return;
+            }
+            if self.latest.is_empty() {
+                let guide = download_guide_url("");
+                if update_confirm(
+                    "RMB Browser 更新",
+                    &format!("检查更新失败，连不上更新服务。\n\n打开下载页手动下载？\n{guide}"),
+                ) {
+                    if open_new_tab(&guide).is_none() {
+                        navigate_active_tab(&guide);
+                    }
+                }
+            } else {
+                update_message(
+                    "RMB Browser 更新",
+                    &format!("当前已是最新版本 v{APP_VERSION}（线上 v{}）。", self.latest),
+                );
+                rmb_log!("[rmb-update] manual check: up to date (latest={})", self.latest);
+            }
         }
     }
 }
@@ -6881,6 +6972,31 @@ fn update_message(title: &str, text: &str) {
     }
 }
 
+/// Yes/No prompt used by the manual update check.
+#[cfg(windows)]
+fn update_confirm(title: &str, text: &str) -> bool {
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let wt = wide(text);
+    let wc = wide(title);
+    let hwnd: windows_sys::Win32::Foundation::HWND = MAIN_WINDOW_HWND.load(Ordering::Relaxed) as _;
+    let answer = unsafe {
+        MessageBoxW(
+            hwnd,
+            wt.as_ptr(),
+            wc.as_ptr(),
+            MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
+}
+
+#[cfg(not(windows))]
+fn update_confirm(_title: &str, _text: &str) -> bool {
+    false
+}
+
 #[cfg(windows)]
 fn update_installer_name(version: &str, url: &str) -> String {
     let from_url = url.split(['?', '#']).next().unwrap_or(url).rsplit(['/', '\\']).next().unwrap_or("");
@@ -6895,17 +7011,22 @@ fn update_installer_name(version: &str, url: &str) -> String {
 /// 1. If the manifest points at a reachable installer file (e.g. a mapped OEC share), copy it
 ///    to %TEMP% and run it — the NSIS installer stops the running browser, upgrades in place
 ///    and keeps the profile (bookmarks / spaces / history).
-/// 2. If `url` is a direct installer link, download it to %TEMP% in the background and run it.
+/// 2. If `url` is a direct installer link, download it to %TEMP%, verify the optional SHA-256
+///    from the manifest, then run it.
 /// 3. If `url` is a page, open it in a new tab.
-/// 4. Otherwise explain where to find the installer by hand.
+/// 4. Otherwise (or whenever a step fails) open the download guide page (`page` / built-in).
 #[cfg(windows)]
-fn update_apply(version: &str, file: &str, url: &str) {
+fn update_apply(version: &str, file: &str, url: &str, page: &str, sha256: &str) {
+    let guide = download_guide_url(page);
+    let sha = sha256.trim().to_string();
     let file = file.trim();
     if !file.is_empty() {
         let src = PathBuf::from(file);
         if src.exists() {
             let version = version.to_string();
             let file_owned = file.to_string();
+            let sha = sha.clone();
+            let guide_t = guide.clone();
             std::thread::spawn(move || {
                 let tmp_dir = std::env::var_os("TEMP")
                     .map(PathBuf::from)
@@ -6915,11 +7036,28 @@ fn update_apply(version: &str, file: &str, url: &str) {
                     .map(|n| n.to_os_string())
                     .unwrap_or_else(|| std::ffi::OsString::from(format!("RMB-Browser-Setup-{version}.exe")));
                 let dest = tmp_dir.join(name);
-                let ok = match std::fs::copy(&src, &dest) {
-                    Ok(_) => shell_open(&dest.to_string_lossy()),
-                    Err(_) => shell_open(&file_owned),
-                };
+                let copied = std::fs::copy(&src, &dest).is_ok();
+                if copied && !sha.is_empty() {
+                    if let Err(e) = update::verify_file_sha256(&dest, &sha) {
+                        let _ = std::fs::remove_file(&dest);
+                        rmb_log!("[rmb-update] sha256 mismatch (file): {e}");
+                        update_message(
+                            "RMB Browser 更新",
+                            &format!("安装包校验没通过，已删除：{e}\n\n请从下载页重新下载：\n{guide_t}"),
+                        );
+                        post_open_guide(guide_t);
+                        return;
+                    }
+                }
+                let ok = if copied { shell_open(&dest.to_string_lossy()) } else { shell_open(&file_owned) };
                 rmb_log!("[rmb-update] launch installer ok={ok} src={file_owned}");
+                if !ok {
+                    update_message(
+                        "RMB Browser 更新",
+                        &format!("打不开安装程序。\n\n请从下载页重新下载：\n{guide_t}"),
+                    );
+                    post_open_guide(guide_t);
+                }
             });
             return;
         }
@@ -6929,6 +7067,7 @@ fn update_apply(version: &str, file: &str, url: &str) {
     if !url.is_empty() && is_installer_url(url) {
         let version_for_thread = version.to_string();
         let url_owned = url.to_string();
+        let guide_t = guide.clone();
         std::thread::spawn(move || {
             let tmp_dir = std::env::var_os("TEMP")
                 .map(PathBuf::from)
@@ -6937,6 +7076,18 @@ fn update_apply(version: &str, file: &str, url: &str) {
             rmb_log!("[rmb-update] downloading installer {url_owned} -> {}", dest.display());
             match update::download(&url_owned, &dest) {
                 Ok(bytes) => {
+                    if !sha.is_empty() {
+                        if let Err(e) = update::verify_file_sha256(&dest, &sha) {
+                            let _ = std::fs::remove_file(&dest);
+                            rmb_log!("[rmb-update] sha256 mismatch: {e}");
+                            update_message(
+                                "RMB Browser 更新",
+                                &format!("安装包校验没通过，已删除：{e}\n\n请从下载页重新下载：\n{guide_t}"),
+                            );
+                            post_open_guide(guide_t);
+                            return;
+                        }
+                    }
                     let ok = shell_open(&dest.to_string_lossy());
                     rmb_log!(
                         "[rmb-update] downloaded {bytes} bytes, launch installer ok={ok} path={}",
@@ -6944,29 +7095,29 @@ fn update_apply(version: &str, file: &str, url: &str) {
                     );
                     if !ok {
                         update_message(
-                            "RMB Browser 升级",
+                            "RMB Browser 更新",
                             &format!(
-                                "安装包已下载完成，但无法自动启动：\n{}\n\n请手动双击运行它完成升级。",
+                                "安装包已下载，但打不开安装程序：\n{}\n\n请手动双击运行，或从下载页重新下载：\n{guide_t}",
                                 dest.display()
                             ),
                         );
+                        post_open_guide(guide_t);
                     }
                 }
                 Err(e) => {
                     rmb_log!("[rmb-update] download failed: {e} url={url_owned}");
                     update_message(
-                        "RMB Browser 升级",
-                        &format!(
-                            "下载安装包失败：{e}\n\n请稍后重试（重新打开浏览器会再次提示），或手动下载：\n{url_owned}"
-                        ),
+                        "RMB Browser 更新",
+                        &format!("下载安装包失败：{e}\n\n已给你打开下载页，也可以稍后重试：\n{guide_t}"),
                     );
+                    post_open_guide(guide_t);
                 }
             }
         });
         update_message(
-            "RMB Browser 升级",
+            "RMB Browser 更新",
             &format!(
-                "正在后台下载新版本 v{version} 的安装包…\n\n下载完成后会自动启动安装程序：会覆盖安装到原目录，书签 / 空间 / 历史都保留。\n下载期间可以继续使用浏览器（点「确定」关闭本提示）。"
+                "正在下载 v{version} 安装包…\n\n下载完成后会自动打开安装程序，书签、空间、历史、密码都会保留。"
             ),
         );
         return;
@@ -6977,34 +7128,32 @@ fn update_apply(version: &str, file: &str, url: &str) {
         }
         return;
     }
-    update_message(
-        "RMB Browser 升级",
-        &format!(
-            "暂时访问不到安装包：\n{file}\n\n请打开 OEC 共享的「AI工具推荐」目录，手动运行 RMB-Browser-Setup-{version}.exe 完成升级。"
-        ),
-    );
+    // No installer link in the manifest: show the download guide.
+    if open_new_tab(&guide).is_none() {
+        navigate_active_tab(&guide);
+    }
 }
 
 #[cfg(windows)]
-fn show_update_prompt(version: &str, notes: &str, url: &str, file: &str) {
+fn show_update_prompt(version: &str, notes: &str, url: &str, file: &str, page: &str, sha256: &str, manual: bool) {
     let profile_dir = UI.with(|ui| ui.borrow().as_ref().map(|u| u.profile_dir.clone()));
-    if let Some(dir) = &profile_dir {
-        if !update_should_prompt(dir, version) {
-            return;
+    if !manual {
+        if let Some(dir) = &profile_dir {
+            if !update_should_prompt(dir, version) {
+                return;
+            }
         }
     }
     let mut text = format!("发现新版本 v{version}（当前 v{APP_VERSION}）。\n");
     if !notes.is_empty() {
         text.push_str(&format!("\n{notes}\n"));
     }
-    text.push_str(
-        "\n是否现在下载安装包？下载完成后运行安装程序即可升级：会覆盖安装到原目录，书签 / 空间 / 历史都保留。",
-    );
+    text.push_str("\n现在下载并安装？书签、空间、历史、密码都会保留。");
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
     let wtext = wide(&text);
-    let wcap = wide("RMB Browser 有新版本");
+    let wcap = wide("RMB Browser 更新");
     let hwnd: windows_sys::Win32::Foundation::HWND = MAIN_WINDOW_HWND.load(Ordering::Relaxed) as _;
     let answer = unsafe {
         MessageBoxW(
@@ -7014,35 +7163,52 @@ fn show_update_prompt(version: &str, notes: &str, url: &str, file: &str) {
             MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
         )
     };
-    rmb_log!("[rmb-update] prompt version={version} answer={answer}");
+    rmb_log!("[rmb-update] prompt version={version} answer={answer} manual={manual}");
     if let Some(dir) = &profile_dir {
         update_mark_prompted(dir, version);
     }
     if answer == IDYES {
-        update_apply(version, file, url);
+        update_apply(version, file, url, page, sha256);
     }
 }
 
 #[cfg(not(windows))]
-fn show_update_prompt(_version: &str, _notes: &str, _url: &str, _file: &str) {}
+fn show_update_prompt(_version: &str, _notes: &str, _url: &str, _file: &str, _page: &str, _sha256: &str, _manual: bool) {}
 
+/// Startup check: silent, runs once a few seconds after launch.
 fn start_update_check() {
+    spawn_update_check(false);
+}
+
+/// Manual check from the space menu: no 24h suppression, reports the result.
+fn start_manual_update_check() {
+    spawn_update_check(true);
+}
+
+fn spawn_update_check(manual: bool) {
     let urls = update_manifest_urls();
     if urls.is_empty() {
+        if manual {
+            update_message("RMB Browser 更新", "没有配置更新地址，无法检查更新。");
+        }
         return;
     }
     std::thread::spawn(move || {
         // Let the window finish painting first; a slow network never blocks the UI.
-        std::thread::sleep(Duration::from_millis(2500));
+        if !manual {
+            std::thread::sleep(Duration::from_millis(2500));
+        }
+        let mut latest = String::new();
         for url in urls {
             let Ok(body) = update::fetch(&url) else { continue };
             let Some(manifest) = update::parse_manifest(&body) else { continue };
+            latest = manifest.version.clone();
             if !update::version_gt(&manifest.version, APP_VERSION) {
-                rmb_log!("[rmb-update] up to date (latest={})", manifest.version);
-                return;
+                rmb_log!("[rmb-update] up to date (latest={}) manual={manual}", manifest.version);
+                break;
             }
             rmb_log!(
-                "[rmb-update] found {} (current {}), url={}",
+                "[rmb-update] found {} (current {}), url={} manual={manual}",
                 manifest.version,
                 APP_VERSION,
                 manifest.url
@@ -7052,11 +7218,18 @@ fn start_update_check() {
                 manifest.notes,
                 manifest.url,
                 manifest.file,
+                manifest.page,
+                manifest.sha256,
+                manual,
             );
             post_task(ThreadId::UI, Some(&mut task));
             return;
         }
-        rmb_log!("[rmb-update] check failed (no reachable manifest)");
+        if latest.is_empty() {
+            rmb_log!("[rmb-update] check failed (no reachable manifest) manual={manual}");
+        }
+        let mut done = RmbUpdateDoneTask::new(manual, latest);
+        post_task(ThreadId::UI, Some(&mut done));
     });
 }
 

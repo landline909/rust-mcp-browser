@@ -145,7 +145,7 @@ fn backup_refresh_preview() {
         clear_children(&ui.list);
         if col.rows.is_empty() {
             if let Some(btn) = backup_label(
-                "还没有可备份的账号：先在密码库导入/保存登录，并给对应网站加个书签（Ctrl+D）。",
+                "还没有可备份的账号：先在密码库保存登录，再给这个网站加书签（Ctrl+D）。",
                 700,
                 24,
                 COLOR_TEXT_INACTIVE,
@@ -203,7 +203,7 @@ fn backup_restore_state() {
                 }
             });
             set_backup_email_status(&format!(
-                "✓ 已验证：{}（{} 天内有效，换邮箱需重新验证）",
+                "✓ 已验证：{}（{} 天内有效）",
                 v.email,
                 backup::VERIFY_VALID_DAYS
             ));
@@ -250,7 +250,7 @@ fn backup_send_code() {
     };
     let email = backup::normalize_email(&email_raw);
     if !backup::is_valid_email(&email) {
-        set_backup_email_status("请先填写正确的邮箱地址，例如 name@qq.com");
+        set_backup_email_status("请填正确的邮箱地址，例如 name@qq.com");
         return;
     }
     if !backup_try_begin() {
@@ -285,11 +285,11 @@ wrap_task! {
                 if mode == "outbox" {
                     let code = v["dev_code"].as_str().unwrap_or("------");
                     set_backup_email_status(&format!(
-                        "占位模式未真实发信 · 验证码：{code}（{ttl} 分钟内有效）"
+                        "内测模式：邮件未真发 · 验证码 {code}（{ttl} 分钟内有效）"
                     ));
                 } else {
                     set_backup_email_status(&format!(
-                        "验证码已发到 {}（{ttl} 分钟内有效，60 秒内勿重发）",
+                        "验证码已发到 {}（{ttl} 分钟内有效，60 秒内只能发一次）",
                         self.email
                     ));
                 }
@@ -315,11 +315,11 @@ fn backup_verify_code() {
     let email = backup::normalize_email(&email_raw);
     let code = code_raw.trim().to_string();
     if !backup::is_valid_email(&email) {
-        set_backup_email_status("请先填写正确的邮箱地址，例如 name@qq.com");
+        set_backup_email_status("请填正确的邮箱地址，例如 name@qq.com");
         return;
     }
     if code.is_empty() {
-        set_backup_email_status("请填写邮件里的 6 位验证码（占位模式见上一行提示）");
+        set_backup_email_status("请填 6 位验证码（内测模式看上一行）");
         return;
     }
     if !backup_try_begin() {
@@ -367,9 +367,9 @@ wrap_task! {
                 });
                 if saved.is_some() {
                     set_backup_email_status(&format!("✓ 已验证：{}（{days} 天内有效）", self.email));
-                    set_backup_action_status("邮箱已验证：现在可以点「发送到我的邮箱」了");
+                    set_backup_action_status("邮箱已验证，可以发送备份了");
                 } else {
-                    set_backup_email_status("已验证，但保存 backup-account.json 失败");
+                    set_backup_email_status("已验证，但保存验证状态失败");
                 }
             } else {
                 let msg = v["error"].as_str().unwrap_or("验证失败，请稍后再试");
@@ -393,31 +393,31 @@ fn backup_send_to_email() {
     };
     let email = backup::normalize_email(&email_raw);
     if !backup::is_valid_email(&email) {
-        set_backup_action_status("请先填写正确的邮箱地址（① 邮箱验证）");
+        set_backup_action_status("请先在「① 邮箱验证」填好邮箱");
         return;
     }
     let Some(dir) = backup_profile_dir() else {
         return;
     };
     let Some(v) = backup::load_verified(&dir) else {
-        set_backup_action_status("请先验证邮箱：① 发送验证码 → 填验证码 → 点「验证邮箱」");
+        set_backup_action_status("请先验证邮箱：点「发送验证码」，填 6 位验证码，再点「验证邮箱」");
         return;
     };
     if v.email != email {
-        set_backup_action_status("该邮箱尚未验证：请先点「发送验证码」并完成验证");
+        set_backup_action_status("这个邮箱还没验证：先点「发送验证码」");
         return;
     }
     if !backup::verified_valid(&v, backup::now_unix()) {
         backup::clear_verified(&dir);
         set_backup_email_status("验证已过期：请重新点「发送验证码」并验证邮箱");
-        set_backup_action_status("验证已过期：请重新发送验证码并验证邮箱");
+        set_backup_action_status("验证已过期，请重新验证邮箱");
         return;
     }
     let Some((_, col)) = backup_snapshot() else {
         return;
     };
     if col.rows.is_empty() {
-        set_backup_action_status("没有可备份的账号：收藏夹里还没有匹配到已保存的账号密码");
+        set_backup_action_status("没有可备份的账号：收藏夹里没有匹配到已保存的登录");
         return;
     }
     if !backup_try_begin() {
@@ -470,8 +470,8 @@ wrap_task! {
                 let count = v["count"].as_i64().unwrap_or(0);
                 if v["delivered"].as_bool() == Some(true) {
                     set_backup_action_status(&format!(
-                        "✓ 已发送到 {}（{} 条账号，附件 {}）",
-                        self.email, count, self.filename
+                        "✓ 已发送到 {}（{} 条账号）",
+                        self.email, count
                     ));
                     return;
                 }
@@ -487,11 +487,11 @@ wrap_task! {
                         let actual = written_name(&path, &eml_name);
                         dbg_ui!("[rmb-backup-ui] outbox eml saved {}", path.display());
                         set_backup_action_status(&format!(
-                            "占位模式未真实投递：整封邮件已存到下载文件夹（{actual}）"
+                            "内测模式：邮件未真发，已存到下载文件夹（{actual}）"
                         ));
                     }
                     Err(e) => {
-                        set_backup_action_status(&format!("占位模式未真实投递，且本地保存失败：{e}"));
+                        set_backup_action_status(&format!("内测模式：邮件未真发，本地保存也失败：{e}"));
                     }
                 }
                 return;
@@ -501,7 +501,7 @@ wrap_task! {
                 if let Some(d) = backup_profile_dir() {
                     backup::clear_verified(&d);
                 }
-                set_backup_email_status("验证已失效：请重新点「发送验证码」并验证邮箱");
+                set_backup_email_status("验证已失效，请重新验证邮箱");
             }
             let msg = v["error"].as_str().unwrap_or("发送失败，请稍后再试");
             // Never lose the export: keep a local copy even when the mail hop failed.
@@ -524,7 +524,7 @@ fn backup_export_local() {
         return;
     };
     if col.rows.is_empty() {
-        set_backup_action_status("没有可导出的账号：收藏夹里还没有匹配到已保存的账号密码");
+        set_backup_action_status("没有可导出的账号：收藏夹里没有匹配到已保存的登录");
         return;
     }
     let csv = backup::build_csv(&col.rows);
@@ -538,7 +538,7 @@ fn backup_export_local() {
                 .unwrap_or_else(|| filename.clone());
             rmb_log!("[rmb-backup] local-export rows={} path={}", col.rows.len(), path.display());
             set_backup_action_status(&format!(
-                "✓ 已导出 {} 条到下载文件夹：{name}（可用 Excel/WPS 打开）",
+                "✓ 已导出 {} 条到下载文件夹：{name}",
                 col.rows.len()
             ));
         }
@@ -555,7 +555,7 @@ fn backup_pick_plan(plan: &str) {
             rmb_log!("[rmb-backup] plan={} price={} placeholder={}", plan, lic.price.as_deref().unwrap_or(""), lic.placeholder);
             set_backup_plan_status(&lic.status_line());
         }
-        None => set_backup_plan_status("写入 license.json 失败"),
+        None => set_backup_plan_status("保存方案失败"),
     }
 }
 
@@ -885,7 +885,7 @@ pub(crate) fn open_backup_window() {
     // ---- card ① email verification
     let (card1, card1_layout) = backup_card();
     let cap1 = backup_label(
-        "① 邮箱验证（发到邮箱前先验证这是你的邮箱，验证后 30 天内有效）",
+        "① 邮箱验证（验证后 30 天内有效）",
         710,
         22,
         COLOR_TEXT_ACTIVE,
@@ -918,7 +918,7 @@ pub(crate) fn open_backup_window() {
         Some(&CefString::from("验证邮箱")),
     )
     .expect("backup verify");
-    verify_button.set_tooltip_text(Some(&CefString::from("校验验证码；通过后记住该邮箱")));
+    verify_button.set_tooltip_text(Some(&CefString::from("验证这个邮箱")));
     let hint = backup_label("10 分钟内有效；收不到请检查垃圾邮件", 280, 30, COLOR_TEXT_INACTIVE, true)
         .expect("hint");
     let (row2, row2_layout) = backup_hbox(8);
@@ -935,7 +935,7 @@ pub(crate) fn open_backup_window() {
     // ---- card ② export
     let (card2, card2_layout) = backup_card();
     let cap2 = backup_label(
-        "② 导出备份（同一份 CSV 文件：邮箱附件 = 本地导出的那个文件，可直接用 Excel/WPS 打开）",
+        "② 导出备份（邮箱附件和本地导出是同一份 CSV）",
         710,
         22,
         COLOR_TEXT_ACTIVE,
@@ -949,7 +949,7 @@ pub(crate) fn open_backup_window() {
     )
     .expect("backup email button");
     email_button.set_tooltip_text(Some(&CefString::from(
-        "把备份 CSV 作为附件发送到已验证的邮箱（需先完成 ① 邮箱验证）",
+        "把 CSV 发到已验证的邮箱（需先完成 ①）",
     )));
     let local_button = label_button_create(
         Some(&mut RmbBackupLocalButton::new()),
@@ -957,7 +957,7 @@ pub(crate) fn open_backup_window() {
     )
     .expect("backup local button");
     local_button.set_tooltip_text(Some(&CefString::from(
-        "把同一份备份 CSV 保存到下载文件夹，不覆盖旧备份",
+        "存到下载文件夹，不覆盖旧文件",
     )));
     let (row3, row3_layout) = backup_hbox(10);
     let l3 = backup_label("导出", 56, 34, COLOR_TEXT_ACTIVE, true).expect("l3");
@@ -971,7 +971,7 @@ pub(crate) fn open_backup_window() {
     // ---- card ③ placeholder pricing
     let (card3, card3_layout) = backup_card();
     let cap3 = backup_label(
-        "③ 会员方案（一次性付费、不自动续费；当前收款占位：实际付不付费都不影响使用）",
+        "③ 会员方案（一次性付费，不自动续费；内测期间免费，全部功能可用）",
         710,
         22,
         COLOR_TEXT_ACTIVE,
@@ -987,7 +987,7 @@ pub(crate) fn open_backup_window() {
     )
     .expect("plan year");
     plan_year_button.set_tooltip_text(Some(&CefString::from(
-        "年付方案 ¥1 / 年（一次性 365 天，不自动续费；收款占位：仅记录选择，不扣款、不影响使用）",
+        "年付 ¥1（一次性 365 天，不自动续费；内测占位：只记选择，不扣款）",
     )));
     let plan_life_button = label_button_create(
         Some(&mut RmbBackupPlanLifeButton::new()),
@@ -995,7 +995,7 @@ pub(crate) fn open_backup_window() {
     )
     .expect("plan life");
     plan_life_button.set_tooltip_text(Some(&CefString::from(
-        "终身方案 ¥9.9（一次性买断，不自动续费；收款占位：仅记录选择，不扣款、不影响使用）",
+        "终身 ¥9.9（一次性买断，不自动续费；内测占位：只记选择，不扣款）",
     )));
     let (row4, row4_layout) = backup_hbox(10);
     let l4 = backup_label("方案", 56, 32, COLOR_TEXT_ACTIVE, true).expect("l4");

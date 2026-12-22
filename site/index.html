@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RMB 浏览器 · 下载</title>
+<meta name="description" content="RMB 浏览器：无广告、无捆绑推荐、默认本地的 Windows 桌面浏览器。支持多空间、收藏夹、密码库，可自动导入其它浏览器的收藏和密码。">
+<style>
+  :root {
+    --ink: #1d2129;
+    --ink-2: #4e5969;
+    --ink-3: #86909c;
+    --line: #e5e8ef;
+    --bg: #f5f7fb;
+    --card: #ffffff;
+    --blue: #4f6ef7;
+    --violet: #7b3fe4;
+    --grad: linear-gradient(135deg, #4f6ef7 0%, #7b3fe4 100%);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font: 15px/1.65 "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+    color: var(--ink);
+    background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 0 24px; }
+
+  header.top { display: flex; align-items: center; gap: 12px; padding: 22px 0; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 9px; background: var(--grad);
+    display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 19px;
+    box-shadow: 0 4px 12px rgba(79, 110, 247, .28);
+  }
+  .brand { font-weight: 700; font-size: 17px; letter-spacing: .2px; }
+  .top .spacer { flex: 1; }
+  .top .ver {
+    font-size: 12.5px; color: var(--ink-2); background: #fff; border: 1px solid var(--line);
+    padding: 3px 10px; border-radius: 99px;
+  }
+
+  .hero {
+    background: var(--card); border: 1px solid var(--line); border-radius: 20px;
+    padding: 44px 44px 40px; margin-top: 6px;
+    box-shadow: 0 10px 30px rgba(29, 33, 41, .05);
+  }
+  .hero h1 { margin: 0; font-size: 34px; line-height: 1.25; letter-spacing: -.5px; }
+  .hero h1 span { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .hero .lead { margin: 14px 0 0; font-size: 16.5px; color: var(--ink-2); max-width: 640px; }
+  .hero .points { margin: 10px 0 0; color: var(--ink-2); font-size: 14px; }
+  .hero .points b { color: var(--ink); font-weight: 600; }
+  .points .dot { margin: 0 8px; color: var(--ink-3); }
+
+  .dl { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; margin-top: 28px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 13px 26px; border-radius: 12px; border: 0; cursor: pointer;
+    font-size: 16px; font-weight: 600; color: #fff; text-decoration: none;
+    background: var(--grad); box-shadow: 0 8px 20px rgba(79, 110, 247, .30);
+    transition: transform .15s ease, box-shadow .15s ease;
+  }
+  .btn:hover { transform: translateY(-1px); box-shadow: 0 10px 24px rgba(79, 110, 247, .36); }
+  .btn:focus-visible { outline: 3px solid rgba(79, 110, 247, .35); outline-offset: 2px; }
+  .btn[aria-disabled="true"] { pointer-events: none; opacity: .55; box-shadow: none; }
+  .btn svg { width: 18px; height: 18px; }
+  .dl-note { font-size: 13px; color: var(--ink-2); line-height: 1.6; }
+  .dl-note b { font-weight: 600; color: var(--ink); }
+  .dl-err { margin-top: 10px; font-size: 13.5px; color: #b54708; display: none; }
+
+  section { margin-top: 34px; }
+  h2 { font-size: 19px; margin: 0 0 14px; letter-spacing: -.2px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 18px 20px;
+  }
+  .card .n {
+    width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center;
+    background: #eef2ff; color: var(--blue); font-weight: 700; font-size: 13px; margin-bottom: 10px;
+  }
+  .card h3 { margin: 0 0 6px; font-size: 15.5px; }
+  .card p { margin: 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.65; }
+  code {
+    font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px;
+    background: #f2f4f8; border-radius: 5px; padding: 1px 5px; color: #35405a;
+  }
+
+  .wide { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; }
+  .wide p { margin: 0 0 8px; color: var(--ink-2); font-size: 14px; }
+  .wide p:last-child { margin-bottom: 0; }
+  .wide ul { margin: 6px 0 0; padding-left: 20px; color: var(--ink-2); font-size: 14px; }
+  .wide li { margin: 4px 0; }
+
+  footer { padding: 34px 0 40px; color: var(--ink-3); font-size: 12.5px; text-align: center; }
+
+  @media (max-width: 760px) {
+    .hero { padding: 28px 22px; }
+    .hero h1 { font-size: 27px; }
+    .grid { grid-template-columns: 1fr; }
+    .wrap { padding: 0 16px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="logo" aria-hidden="true">R</div>
+    <div class="brand">RMB 浏览器</div>
+    <div class="spacer"></div>
+    <div class="ver" id="ver">正在读取版本…</div>
+  </header>
+
+  <div class="hero">
+    <h1><span>RMB 浏览器</span></h1>
+    <p class="lead">带独立内核的 Windows 桌面浏览器。没有广告位，没有捆绑推荐，书签、空间、历史、密码默认只存在你自己的电脑上。</p>
+    <p class="points"><b>多空间</b><span class="dot">·</span><b>收藏夹管理</b><span class="dot">·</span><b>加密密码库与自动填充</b><span class="dot">·</span><b>从其它浏览器导入收藏和密码</b></p>
+
+    <div class="dl">
+      <a class="btn" id="dl-btn" aria-disabled="true" href="#">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>
+        <span id="dl-label">正在获取安装包…</span>
+      </a>
+      <div class="dl-note" id="dl-note">适用 Windows 10 / 11（64 位）<br>安装到当前用户目录，不需要管理员权限</div>
+    </div>
+    <div class="dl-err" id="dl-err" role="alert">暂时拿不到版本信息，请刷新页面重试。</div>
+  </div>
+
+  <section>
+    <h2>装好之后</h2>
+    <div class="grid">
+      <div class="card">
+        <div class="n">1</div>
+        <h3>运行安装包</h3>
+        <p>双击下载好的 <code>RMB-Browser-Setup</code> 安装包，下一步 → 完成。桌面和开始菜单会出现 RMB Browser。</p>
+      </div>
+      <div class="card">
+        <div class="n">2</div>
+        <h3>第一次打开</h3>
+        <p>浏览器会在本机读取 Edge / Chrome / 360 / 夸克等浏览器的收藏夹和已保存密码，归到单独的文件夹里，不上传。</p>
+      </div>
+      <div class="card">
+        <div class="n">3</div>
+        <h3>接入 WorkBuddy</h3>
+        <p>完整退出并重开 WorkBuddy，在「连接器 → 自定义连接器」里给 <code>rmb-browser</code> 点「信任」。之后可以让 AI 操作浏览器。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>升级</h2>
+    <div class="wide">
+      <p>浏览器每次启动后会自动检查新版本，有更新时弹窗提示。点「是」就下载安装包并打开安装程序，覆盖安装到原目录，书签、空间、历史、密码都会保留。</p>
+      <ul>
+        <li>想手动检查：点左上角的空间按钮 <code>● ▾</code> → <code>检查更新…</code></li>
+        <li>已装旧版可以直接装新版覆盖，不用先卸载</li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>RMB 浏览器 · 无广告 · 无捆绑推荐 · 默认本地</footer>
+</div>
+
+<script>
+(function () {
+  var btn = document.getElementById('dl-btn');
+  var label = document.getElementById('dl-label');
+  var note = document.getElementById('dl-note');
+  var ver = document.getElementById('ver');
+  var err = document.getElementById('dl-err');
+
+  function humanSize(n) {
+    if (!n || n <= 0) return '';
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    return Math.round(n / 1024) + ' KB';
+  }
+
+  fetch('../update.json', { cache: 'no-store' })
+    .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(function (m) {
+      if (!m || !m.version || !m.url) throw new Error('bad manifest');
+      var size = humanSize(m.size);
+      ver.textContent = 'v' + m.version;
+      label.textContent = '下载安装包' + (size ? '（' + size + '）' : '');
+      btn.href = m.url;
+      btn.removeAttribute('aria-disabled');
+      note.innerHTML = '适用 Windows 10 / 11（64 位）<br>安装到当前用户目录，不需要管理员权限';
+    })
+    .catch(function () {
+      ver.textContent = '版本未知';
+      label.textContent = '下载';
+      err.style.display = 'block';
+      note.style.display = 'none';
+    });
+})();
+</script>
+</body>
+</html>

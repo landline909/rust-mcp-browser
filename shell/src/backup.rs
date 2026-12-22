@@ -436,9 +436,9 @@ impl License {
 
     pub fn status_line(&self) -> String {
         match (self.plan.as_deref(), self.placeholder) {
-            (None, _) => "收款占位中：未选方案，功能照常可用（付不付费都不影响使用）".to_string(),
+            (None, _) => "内测期间免费：未选方案，全部功能可用".to_string(),
             (Some(_), true) => format!(
-                "已选：{}（收款占位，未实际扣款）· 功能照常可用",
+                "已选：{}（内测占位，未扣款），全部功能可用",
                 self.plan_title()
             ),
             (Some(p), false) => {
@@ -839,7 +839,8 @@ mod tests {
         assert_eq!(l.price.as_deref(), Some("9.9"));
         assert_eq!(l.expires_at, None);
         assert!(l.status_line().contains("¥9.9 / 终身"));
-        assert!(l.status_line().contains("占位"));
+        assert!(l.status_line().contains("未扣款"), "placeholder licences must say they were not charged");
+        assert_eq!(l.status_line(), "已选：¥9.9 / 终身（内测占位，未扣款），全部功能可用");
         assert_eq!(load_license(&dir).plan.as_deref(), Some("lifetime"));
         assert!(activate_placeholder(&dir, "weird", now).is_none());
         // All labels / amounts come from the single PLANS table.
