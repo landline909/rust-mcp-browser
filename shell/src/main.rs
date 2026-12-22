@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -165,6 +166,10 @@ thread_local! {
     static UI: RefCell<Option<UiHandles>> = const { RefCell::new(None) };
     static LAST_SUBMIT: RefCell<Option<(String, std::time::Instant)>> = const { RefCell::new(None) };
     static CONTROL_UI: RefCell<Option<ControlUi>> = const { RefCell::new(None) };
+    /// Keeps bookmark folder menus alive while CEF shows them asynchronously.
+    static MENU_KEEP: RefCell<Vec<MenuModel>> = const { RefCell::new(Vec::new()) };
+    /// Folder dropdown buttons of the bookmarks bar (used by the debug-only menu trigger).
+    static FOLDER_MENU_BUTTONS: RefCell<Vec<MenuButton>> = const { RefCell::new(Vec::new()) };
 }
 
 // ---------------------------------------------------------------- AI control / user takeover
@@ -282,6 +287,15 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             }
             ("200 OK", control_state_json())
         }
+        // Debug-only: trigger the N-th bookmark folder dropdown as if it were clicked.
+        ("POST", "/control/dev/menu") if debug_ui() => {
+            let idx: usize = query_param(query, "index")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let mut task = RmbDevMenuTask::new(idx as i32);
+            post_task(ThreadId::UI, Some(&mut task));
+            ("200 OK", "{\"ok\":true}".to_string())
+        }
         _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
     };
     let resp = format!(
@@ -308,6 +322,30 @@ fn start_control_server(port: u16) {
             let _ = handle_control_http(&mut s);
         }
     });
+}
+
+wrap_task! {
+    struct RmbDevMenuTask {
+        index: i32,
+    }
+    impl Task {
+        fn execute(&self) {
+            FOLDER_MENU_BUTTONS.with(|cell| {
+                let buttons = cell.borrow();
+                match buttons.get(self.index as usize) {
+                    Some(button) => {
+                        dbg_ui!("[rmb-bm] dev trigger folder menu index={}", self.index);
+                        button.trigger_menu();
+                    }
+                    None => dbg_ui!(
+                        "[rmb-bm] dev trigger failed index={} count={}",
+                        self.index,
+                        buttons.len()
+                    ),
+                }
+            });
+        }
+    }
 }
 
 wrap_button_delegate! {
@@ -711,6 +749,8 @@ fn make_bookmark_chip(title: &str, url: &str) -> Option<Panel> {
 }
 
 /// Rebuild the bookmarks bar from `ui.bookmarks` and hide it while there are no bookmarks.
+/// Layout: one dropdown chip per top-level Edge folder, then chips for bar-level/local bookmarks,
+/// then the "sync from Edge" chip.
 fn rebuild_bookmarks_bar_now() {
     UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -718,8 +758,34 @@ fn rebuild_bookmarks_bar_now() {
             return;
         };
         clear_children(&ui.bookmarks_bar);
+        let mut top_folders: Vec<String> = Vec::new();
         for bm in &ui.bookmarks {
-            if let Some(chip) = make_bookmark_chip(&bm.title, &bm.url) {
+            if let Some(folder) = bm.folder.as_deref() {
+                if let Some(top) = folder.split('/').next() {
+                    if !top.is_empty() && !top_folders.iter().any(|f| f == top) {
+                        top_folders.push(top.to_string());
+                    }
+                }
+            }
+        }
+        FOLDER_MENU_BUTTONS.with(|cell| cell.borrow_mut().clear());
+        for name in &top_folders {
+            if let Some((chip, button)) = make_folder_chip(name) {
+                FOLDER_MENU_BUTTONS.with(|cell| cell.borrow_mut().push(button));
+                let mut v = View::from(&chip);
+                ui.bookmarks_bar.add_child_view(Some(&mut v));
+            }
+        }
+        for bm in &ui.bookmarks {
+            if bm.folder.as_deref().map_or(true, |f| f.is_empty()) {
+                if let Some(chip) = make_bookmark_chip(&bm.title, &bm.url) {
+                    let mut v = View::from(&chip);
+                    ui.bookmarks_bar.add_child_view(Some(&mut v));
+                }
+            }
+        }
+        if !ui.bookmarks.is_empty() {
+            if let Some(chip) = make_sync_chip() {
                 let mut v = View::from(&chip);
                 ui.bookmarks_bar.add_child_view(Some(&mut v));
             }
@@ -728,6 +794,186 @@ fn rebuild_bookmarks_bar_now() {
             .set_visible(if ui.bookmarks.is_empty() { 0 } else { 1 });
     });
     schedule_main_hit_log();
+}
+
+/// Dropdown chip for a top-level Edge folder (e.g. `▾ 360收藏夹`); clicking opens a native menu
+/// with the folder's subfolders and bookmarks.
+fn make_folder_chip(folder: &str) -> Option<(Panel, MenuButton)> {
+    let label = format!("▾ {}", truncate_label(folder, 34));
+    let mut delegate = RmbFolderMenuButton::new(folder.to_string());
+    let button = menu_button_create(Some(&mut delegate), Some(&CefString::from(label.as_str())))?;
+    button.set_tooltip_text(Some(&CefString::from(
+        format!("打开「{folder}」收藏夹（来自 Edge）").as_str(),
+    )));
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        button.set_text_color(state, COLOR_TEXT_ACTIVE);
+    }
+    let chip = panel_create(None)?;
+    chip.set_background_color(COLOR_BOOKMARK_CHIP);
+    chip.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_horizontal_spacing: 4,
+        inside_border_vertical_spacing: 2,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut bv = View::from(&button);
+    chip.add_child_view(Some(&mut bv));
+    Some((chip, button))
+}
+
+/// Chip at the end of the bar that re-reads Edge's favourites file on demand.
+fn make_sync_chip() -> Option<Panel> {
+    let mut delegate = RmbSyncBookmarksButton::new();
+    let button = label_button_create(Some(&mut delegate), Some(&CefString::from("⟳ 同步收藏夹")))?;
+    button.set_tooltip_text(Some(&CefString::from(
+        "重新从 Edge 同步收藏夹（本浏览器里添加的书签会保留）",
+    )));
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        button.set_text_color(state, COLOR_TEXT_INACTIVE);
+    }
+    button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+    let chip = panel_create(None)?;
+    chip.set_background_color(COLOR_BOOKMARKS_BAR);
+    chip.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_horizontal_spacing: 2,
+        inside_border_vertical_spacing: 2,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut bv = View::from(&button);
+    chip.add_child_view(Some(&mut bv));
+    Some(chip)
+}
+
+/// Re-read Edge's favourites file and merge it into `ui.bookmarks`; persists when changed.
+fn sync_edge_now() {
+    let changed = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return false;
+        };
+        let before = ui.bookmarks.clone();
+        match bookmarks::sync_from_edge(&mut ui.bookmarks) {
+            Some(n) => {
+                dbg_ui!(
+                    "[rmb-bm] edge sync entries={n} total={} before={}",
+                    ui.bookmarks.len(),
+                    before.len()
+                );
+                if ui.bookmarks != before {
+                    bookmarks::save(&ui.profile_dir, &ui.bookmarks);
+                    update_star(ui);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                dbg_ui!("[rmb-bm] edge sync failed: no readable Edge Bookmarks file");
+                false
+            }
+        }
+    });
+    if changed {
+        schedule_bookmarks_refresh();
+    }
+}
+
+/// Append one level of a bookmark folder menu: direct bookmarks first, then submenus (in order of
+/// first appearance) for each child folder.
+fn build_folder_menu(
+    model: &mut MenuModel,
+    path: &str,
+    entries: &[(String, String, String)],
+    urls: &Rc<RefCell<Vec<String>>>,
+    keep: &Rc<RefCell<Vec<MenuModel>>>,
+) {
+    for (folder, title, url) in entries {
+        if folder == path {
+            let id = {
+                let mut u = urls.borrow_mut();
+                u.push(url.clone());
+                u.len() as i32
+            };
+            let label = truncate_label(title, 60);
+            model.add_item(id, Some(&CefString::from(label.as_str())));
+        }
+    }
+    let prefix = format!("{path}/");
+    let mut subs: Vec<String> = Vec::new();
+    for (folder, _, _) in entries {
+        if let Some(rest) = folder.strip_prefix(&prefix) {
+            if let Some(seg) = rest.split('/').next() {
+                if !seg.is_empty() && !subs.iter().any(|s| s == seg) {
+                    subs.push(seg.to_string());
+                }
+            }
+        }
+    }
+    for seg in subs {
+        let child_path = format!("{prefix}{seg}");
+        let label = truncate_label(&seg, 44);
+        let Some(mut sub) = model.add_sub_menu(0, Some(&CefString::from(label.as_str()))) else {
+            continue;
+        };
+        keep.borrow_mut().push(sub.clone());
+        build_folder_menu(&mut sub, &child_path, entries, urls, keep);
+    }
+}
+
+fn open_folder_menu(
+    folder: &str,
+    menu_button: Option<&mut MenuButton>,
+    screen_point: Option<&Point>,
+) {
+    let Some(button) = menu_button else {
+        return;
+    };
+    let entries: Vec<(String, String, String)> = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return Vec::new();
+        };
+        ui.bookmarks
+            .iter()
+            .filter_map(|b| {
+                let folder = b.folder.as_deref()?;
+                if folder.is_empty() {
+                    return None;
+                }
+                Some((folder.to_string(), b.title.clone(), b.url.clone()))
+            })
+            .collect()
+    });
+    if entries.is_empty() {
+        return;
+    }
+    let urls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let mut model_delegate = RmbBookmarkMenuDelegate::new(urls.clone());
+    let Some(mut model) = menu_model_create(Some(&mut model_delegate)) else {
+        dbg_ui!("[rmb-bm] menu_model_create failed");
+        return;
+    };
+    let keep = Rc::new(RefCell::new(Vec::<MenuModel>::new()));
+    build_folder_menu(&mut model, folder, &entries, &urls, &keep);
+    let (items, subs) = (urls.borrow().len(), keep.borrow().len());
+    keep.borrow_mut().push(model.clone());
+    // CEF shows the menu asynchronously; keep the models alive until the next menu opens.
+    MENU_KEEP.with(|cell| {
+        *cell.borrow_mut() = std::mem::take(&mut *keep.borrow_mut());
+    });
+    dbg_ui!(
+        "[rmb-bm] showing folder menu folder={folder} items={items} submenus={subs} entries={} point={:?}",
+        entries.len(),
+        screen_point.map(|p| (p.x, p.y))
+    );
+    button.show_menu(Some(&mut model), screen_point, MenuAnchorPosition::TOPLEFT);
 }
 
 /// Debug-only geometry dump of main-window hit targets (consumed by UI tests).
@@ -874,6 +1120,74 @@ wrap_button_delegate! {
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             remove_bookmark(&self.url);
+        }
+    }
+}
+
+wrap_menu_button_delegate! {
+    struct RmbFolderMenuButton {
+        folder: String,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            let units: i32 = self
+                .folder
+                .chars()
+                .map(|c| if (c as u32) >= 0x2E80 { 2 } else { 1 })
+                .sum();
+            Size { width: (44 + units * 7).clamp(76, 230), height: 26 }
+        }
+    }
+    impl ButtonDelegate {}
+    impl MenuButtonDelegate {
+        fn on_menu_button_pressed(
+            &self,
+            menu_button: Option<&mut MenuButton>,
+            screen_point: Option<&Point>,
+            _button_pressed_lock: Option<&mut MenuButtonPressedLock>,
+        ) {
+            dbg_ui!("[rmb-bm] folder menu pressed folder={}", self.folder);
+            open_folder_menu(&self.folder, menu_button, screen_point);
+        }
+    }
+}
+
+wrap_menu_model_delegate! {
+    struct RmbBookmarkMenuDelegate {
+        urls: Rc<RefCell<Vec<String>>>,
+    }
+    impl MenuModelDelegate {
+        fn execute_command(
+            &self,
+            _menu_model: Option<&mut MenuModel>,
+            command_id: i32,
+            _event_flags: EventFlags,
+        ) {
+            if command_id <= 0 {
+                return;
+            }
+            let url = {
+                let urls = self.urls.borrow();
+                urls.get((command_id - 1) as usize).cloned()
+            };
+            if let Some(url) = url {
+                dbg_ui!("[rmb-bm] open {url}");
+                navigate_active_tab(&url);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbSyncBookmarksButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 108, height: 26 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            sync_edge_now();
         }
     }
 }
@@ -3217,7 +3531,17 @@ wrap_browser_process_handler! {
                 }))
                 .expect("bookmarks bar layout");
             bookmarks_bar.set_visible(0);
-            let initial_bookmarks = bookmarks::load(&profile_dir);
+            let saved_bookmarks = bookmarks::load(&profile_dir);
+            let mut initial_bookmarks = saved_bookmarks.clone();
+            if let Some(n) = bookmarks::sync_from_edge(&mut initial_bookmarks) {
+                if initial_bookmarks != saved_bookmarks {
+                    bookmarks::save(&profile_dir, &initial_bookmarks);
+                }
+                dbg_ui!(
+                    "[rmb-bm] startup edge sync entries={n} total={}",
+                    initial_bookmarks.len()
+                );
+            }
 
             // --- content host: only the active tab's BrowserView lives here ---
             let content = panel_create(None).expect("create content host");
