@@ -343,9 +343,20 @@ fn space_cache_dir(profile_dir: &std::path::Path, space_id: u64) -> PathBuf {
     profile_dir.join(format!("space-{space_id}"))
 }
 
+/// CEF compares the cache path against the root cache path component-wise, so separators must
+/// match the ones CEF uses (backslashes on Windows) no matter how the user wrote the data dir.
+fn normalized_dir(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    if cfg!(windows) {
+        s.replace('/', "\\")
+    } else {
+        s
+    }
+}
+
 fn create_space_context(profile_dir: &std::path::Path, space_id: u64) -> Option<RequestContext> {
     let dir = space_cache_dir(profile_dir, space_id);
-    let dir_str = dir.to_string_lossy().to_string();
+    let dir_str = normalized_dir(&dir);
     let settings = RequestContextSettings {
         cache_path: CefString::from(dir_str.as_str()),
         persist_session_cookies: 1,
@@ -1688,7 +1699,7 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| exe_dir.join("rmb-shell-data"));
     // The global request context uses `data_dir`; per-Space contexts use direct children of it.
-    let cache = CefString::from(data_dir.to_string_lossy().as_ref());
+    let cache = CefString::from(normalized_dir(&data_dir).as_str());
 
     let mut app = RmbApp::new();
     let settings = Settings {
