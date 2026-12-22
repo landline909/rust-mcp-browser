@@ -1,9 +1,9 @@
 {
-  "version": "0.5.0",
-  "url": "http://10.126.126.2/RMB-Browser-Setup-0.5.0.exe",
-  "file": "Z:/AI工具推荐/RMB-Browser-Setup-0.5.0.exe",
+  "version": "0.5.1",
+  "url": "http://10.126.126.2/RMB-Browser-Setup-0.5.1.exe",
+  "file": "Z:/AI工具推荐/RMB-Browser-Setup-0.5.1.exe",
   "page": "http://10.126.126.2/rmb/",
-  "sha256": "9430e5c85dbbd5afb16117e25815dba393b5c5a37a0948f24c4d7a6853d5b688",
-  "size": 132741611,
-  "notes": "更新内容：\n- 新增下载页（10.126.126.2/rmb/）\n- 空间菜单可以手动「检查更新」\n- 下载安装包后先校验 SHA-256 再安装\n- 精简界面和提示文案"
+  "sha256": "7bea2f1531ea5697ec40b7240a7ad208cd5c25f5b6f2a93529193e72cc21830b",
+  "size": 132739180,
+  "notes": "更新内容：\n- 修复：登录框放在 iframe 里的网站（如阿里云）打开登录页会自动填入账号密码\n- 登录页稍晚加载出输入框时会等待并填入；密码库 Fill 也会填进同站登录 iframe\n- 含 0.5.0 全部更新：下载页、手动检查更新、SHA-256 校验、精简界面文案"
 }

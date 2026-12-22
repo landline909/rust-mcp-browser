@@ -212,38 +212,78 @@ pub fn find_for_url<'a>(entries: &'a [Credential], url: &str) -> Option<&'a Cred
     best.map(|(_, c)| c)
 }
 
+fn is_ip_literal(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Last two DNS labels of a host (the rough registrable site), used to recognise login
+/// iframes on a sibling subdomain such as `passport.aliyun.com` for a credential saved on
+/// `account.aliyun.com`. `shortcut:` two-label comparison; multi-part public suffixes such as
+/// `.co.uk` just get a wider key. The credential itself is still chosen by the top-level URL.
+fn site_base(host: &str) -> Option<String> {
+    if is_ip_literal(host) {
+        return None;
+    }
+    let parts: Vec<&str> = host.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    Some(format!(
+        "{}.{}",
+        parts[parts.len() - 2],
+        parts[parts.len() - 1]
+    ))
+}
+
+/// May a credential matched for the top-level page be injected into this frame host?
+/// Exact/subdomain matches pass; sibling hosts under the same site base pass (cross-origin
+/// login iframes); IP literals and unrelated domains are refused.
+pub fn same_site_for_frame(cred: &Credential, frame_host: &str) -> bool {
+    if match_score(cred, frame_host) > 0 {
+        return true;
+    }
+    let Some(site) = site_host(cred) else {
+        return false;
+    };
+    match (site_base(&site), site_base(frame_host)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Subframes worth injecting the login script into: same-site frames whose URL looks like a
+/// login / auth endpoint. Keeps the password script out of unrelated same-domain iframes
+/// (marketing widgets, chat, …).
+pub fn frame_may_host_login(frame_url: &str) -> bool {
+    let Some(host) = host_of(frame_url) else {
+        return false;
+    };
+    let rest = frame_url.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let hay = format!("{host}/{rest}").to_ascii_lowercase();
+    [
+        "login", "signin", "sign-in", "passport", "auth", "account", "sso",
+    ]
+    .iter()
+    .any(|k| hay.contains(k))
+}
+
 fn js_string(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-/// JavaScript that fills the login form on the current page. It refuses to overwrite a
-/// password the user already typed and flashes the filled fields briefly.
+/// JavaScript that fills the login form on the current page. SPA / iframe login pages render
+/// their password field after `load_end`, so the script polls for up to ~12 s (40 × 300 ms).
+/// It refuses to overwrite a password the user already typed and flashes filled fields.
 pub fn autofill_script(username: &str, password: &str) -> String {
     format!(
         r#"(function(){{
   try {{
-    if (window.top !== window) return 'noop';
+    var tries = 0, timer = 0, done = false;
     var visible = function(e){{
       var r = e.getBoundingClientRect();
       var st = window.getComputedStyle(e);
       return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none' && !e.disabled && !e.readOnly;
     }};
-    var pws = Array.prototype.slice.call(document.querySelectorAll('input[type=password]')).filter(visible);
-    if (!pws.length) return 'no-password-field';
-    var pw = pws[0];
-    if (pw.value) return 'already-filled';
-    var scope = pw.form || document;
-    var texts = Array.prototype.slice.call(scope.querySelectorAll('input')).filter(function(e){{
-      var t = (e.getAttribute('type') || 'text').toLowerCase();
-      return (t === 'text' || t === 'email' || t === 'tel' || t === '') && visible(e) && e !== pw;
-    }});
-    var user = null;
-    for (var i = 0; i < texts.length; i++) {{
-      if (texts[i].compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING) user = texts[i];
-    }}
-    if (!user) {{
-      user = texts.filter(function(e){{ return /user|email|account|login|name/i.test((e.name || '') + ' ' + (e.id || '') + ' ' + (e.placeholder || '')); }})[0] || null;
-    }}
     var setVal = function(el, v) {{
       var d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
       d.set.call(el, v);
@@ -255,10 +295,38 @@ pub fn autofill_script(username: &str, password: &str) -> String {
       el.style.backgroundColor = '#fff8c5';
       setTimeout(function(){{ el.style.backgroundColor = prev; }}, 2500);
     }};
-    if (user && !user.value) {{ setVal(user, {username}); flash(user); }}
-    setVal(pw, {password}); flash(pw);
-    return 'filled';
-  }} catch (e) {{ return 'error:' + e; }}
+    var stop = function(){{ done = true; if (timer) {{ clearInterval(timer); timer = 0; }} }};
+    var attempt = function() {{
+      tries++;
+      try {{
+        var pws = Array.prototype.slice.call(document.querySelectorAll('input[type=password]')).filter(visible);
+        if (!pws.length) {{
+          if (tries >= 40) stop();
+          return;
+        }}
+        var pw = pws[0];
+        if (pw.value) {{ stop(); return; }}
+        var scope = pw.form || document;
+        var texts = Array.prototype.slice.call(scope.querySelectorAll('input')).filter(function(e){{
+          var t = (e.getAttribute('type') || 'text').toLowerCase();
+          return (t === 'text' || t === 'email' || t === 'tel' || t === '') && visible(e) && e !== pw;
+        }});
+        var user = null;
+        for (var i = 0; i < texts.length; i++) {{
+          if (texts[i].compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING) user = texts[i];
+        }}
+        if (!user) {{
+          user = texts.filter(function(e){{ return /user|email|account|login|name/i.test((e.name || '') + ' ' + (e.id || '') + ' ' + (e.placeholder || '')); }})[0] || null;
+        }}
+        if (user && !user.value) {{ setVal(user, {username}); flash(user); }}
+        setVal(pw, {password}); flash(pw);
+        stop();
+      }} catch (e) {{ stop(); }}
+    }};
+    attempt();
+    if (!done && tries < 40) timer = setInterval(attempt, 300);
+  }} catch (e) {{}}
+  return 'armed';
 }})()"#,
         username = js_string(username),
         password = js_string(password),
@@ -455,5 +523,28 @@ mod tests {
         assert_eq!(find_for_url(&entries, "https://github.com/").unwrap().site, "GitHub");
         assert!(find_for_url(&entries, "https://example.org/").is_none());
         assert_eq!(host_of("https://user:pw@www.Example.com:8443/x"), Some("example.com".into()));
+    }
+
+    #[test]
+    fn cross_origin_login_iframes() {
+        let mk = |site: &str, url: &str| Credential {
+            site: site.into(),
+            url: url.into(),
+            username: "u".into(),
+            password: "p".into(),
+            note: String::new(),
+        };
+        let ali = mk("account.aliyun.com", "https://account.aliyun.com/");
+        assert!(same_site_for_frame(&ali, "passport.aliyun.com"));
+        assert!(same_site_for_frame(&ali, "account.aliyun.com"));
+        assert!(!same_site_for_frame(&ali, "evil.com"));
+        assert!(!same_site_for_frame(&ali, "aliyun.com.evil.net"));
+        let ip = mk("192.168.1.10", "http://192.168.1.10:5000/");
+        assert!(!same_site_for_frame(&ip, "192.168.1.11"));
+        assert!(frame_may_host_login(
+            "https://passport.aliyun.com/havanaone/login/login.htm?appName=aliyun"
+        ));
+        assert!(!frame_may_host_login("https://free.aliyun.com/smarter-engine?at_iframe=1"));
+        assert!(!frame_may_host_login("about:blank"));
     }
 }

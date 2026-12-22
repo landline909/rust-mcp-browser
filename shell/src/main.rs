@@ -5251,13 +5251,39 @@ fn vault_fill(idx: usize) {
         set_vault_status("No active tab to fill.");
         return;
     };
-    let Some(frame) = browser.main_frame() else {
+    let script = vault::autofill_script(&c.username, &c.password);
+    // Login forms (e.g. Aliyun) can live in a cross-origin iframe; a manual Fill reaches every
+    // frame of the tab that looks like a same-site login frame, not just the main frame.
+    let mut ids = CefStringList::new();
+    browser.frame_identifiers(Some(&mut ids));
+    let mut frames: Vec<Frame> = ids
+        .into_iter()
+        .filter_map(|id| browser.frame_by_identifier(Some(&CefString::from(id.as_str()))))
+        .collect();
+    if !frames.iter().any(|f| f.is_main() != 0) {
+        if let Some(f) = browser.main_frame() {
+            frames.insert(0, f);
+        }
+    }
+    if frames.is_empty() {
         set_vault_status("Active tab has no frame yet.");
         return;
-    };
-    let script = vault::autofill_script(&c.username, &c.password);
-    frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
-    dbg_ui!("[rmb-vault] fill idx={idx} site={}", c.site);
+    }
+    let mut filled = 0usize;
+    for frame in frames {
+        let frame_url = CefString::from(&frame.url()).to_string();
+        if frame.is_main() == 0 {
+            let Some(host) = vault::host_of(&frame_url) else {
+                continue;
+            };
+            if !vault::frame_may_host_login(&frame_url) || !vault::same_site_for_frame(&c, &host) {
+                continue;
+            }
+        }
+        frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+        filled += 1;
+    }
+    dbg_ui!("[rmb-vault] fill idx={idx} site={} frames={filled}", c.site);
     set_vault_status(&format!("Filled {} into the active tab.", c.site));
 }
 
@@ -5667,25 +5693,46 @@ fn log_vault_hits() {
     });
 }
 
-/// Inject the matching login (if any) into a freshly loaded page.
-fn autofill_for_url(url: &str, frame: &mut Frame) -> bool {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+/// Inject the matching login (if any) into a freshly loaded frame.
+///
+/// `top_url` (the main-frame URL) picks the credential; `frame` may be a same-site login
+/// iframe (Aliyun's account.aliyun.com embeds passport.aliyun.com/havanaone/login). The
+/// password script itself waits for SPA-rendered fields, so injecting at `load_end` is safe.
+fn autofill_for_frame(top_url: &str, frame: &mut Frame, is_main: bool) -> bool {
+    if !(top_url.starts_with("http://") || top_url.starts_with("https://")) {
+        return false;
+    }
+    let frame_url = CefString::from(&frame.url()).to_string();
+    if !(frame_url.starts_with("http://") || frame_url.starts_with("https://")) {
+        return false;
+    }
+    if !is_main && !vault::frame_may_host_login(&frame_url) {
         return false;
     }
     if !ensure_vault_data() {
         return false;
     }
     let cred = VAULT_DATA.with(|d| {
-        d.borrow()
-            .as_ref()
-            .and_then(|v| vault::find_for_url(&v.entries, url).cloned())
+        d.borrow().as_ref().and_then(|v| {
+            let c = vault::find_for_url(&v.entries, top_url)?;
+            if !is_main {
+                let frame_host = vault::host_of(&frame_url)?;
+                if !vault::same_site_for_frame(c, &frame_host) {
+                    return None;
+                }
+            }
+            Some(c.clone())
+        })
     });
     let Some(c) = cred else {
         return false;
     };
     let script = vault::autofill_script(&c.username, &c.password);
     frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
-    dbg_ui!("[rmb-vault] autofill {url} -> {}", c.site);
+    dbg_ui!(
+        "[rmb-vault] autofill top={top_url} frame={frame_url} -> {}",
+        c.site
+    );
     true
 }
 
@@ -5695,18 +5742,26 @@ wrap_load_handler! {
     impl LoadHandler {
         fn on_load_end(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             _http_status_code: i32,
         ) {
             let Some(frame) = frame else {
                 return;
             };
-            if frame.is_main() == 0 {
+            let frame_url = CefString::from(&frame.url()).to_string();
+            if frame.is_main() != 0 {
+                autofill_for_frame(&frame_url, frame, true);
                 return;
             }
-            let url = CefString::from(&frame.url()).to_string();
-            autofill_for_url(&url, frame);
+            let Some(browser) = browser else {
+                return;
+            };
+            let Some(main) = browser.main_frame() else {
+                return;
+            };
+            let top_url = CefString::from(&main.url()).to_string();
+            autofill_for_frame(&top_url, frame, false);
         }
     }
 }

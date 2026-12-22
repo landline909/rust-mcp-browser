@@ -2,12 +2,13 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-## 当前状态（0.5.0）
+## 当前状态（0.5.1）
 
 RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-browser`**，定位「无广告 · 无捆绑推荐 · 默认本地」。
 
 - **界面与内核**：原生窗口、工具栏（后退/前进/刷新 + 地址栏）、多标签栏、Space 隔离（独立 Cookie / 缓存，`spaces.json` 持久化）、无痕浏览（内存上下文，不写历史）、历史与搜索面板（`Ctrl+Shift+A`）。
-- **收藏与密码**：书签栏与 360 风格收藏夹管理（新建、重命名、移动、删除、搜索；Edge 同步会保留本地改动和删除记录）；AES-256-GCM + DPAPI 密码库（过滤、保存、删除、`Fill`、登录页自动填充）。
+- **收藏与密码**：书签栏与 360 风格收藏夹管理（新建、重命名、移动、删除、搜索；Edge 同步会保留本地改动和删除记录）；AES-256-GCM + DPAPI 密码库（过滤、保存、删除、`Fill`、登录页自动填充；0.5.1 起支持跨域登录 iframe）。
+- **自动填充修复（0.5.1）**：登录表单嵌在 iframe 的站点（如阿里云 `account.aliyun.com` 页里的 `passport.aliyun.com` 登录框）现在也会匹配并填入；SPA 晚渲染的输入框最多等待约 12 秒再填；密码库 `Fill` 同样会填进同站登录 iframe。
 - **内置导入（0.3.0）**：启动时自动、也可在按钮或 `browser_import` 工具里手动触发，在本机导入 Edge / Chrome / 360 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹与已保存密码；`v20` 系统加密密码用浏览器导出的 CSV 补导。
 - **账号备份（0.4.0，0.4.1 加固）**：把收藏夹网址对应的已存账号密码导出成同一份 CSV，可发到已验证邮箱（`rmb-mail` 中继，6 位验证码 / 30 天有效）或一键导出到本地；会员方案 ¥1 / 年、¥9.9 / 终身（推荐）为一次性、不自动续费的占位记录（不扣款、不限功能）。
 - **MCP 工具**：`browser_open/snapshot/act/eval/screenshot/tabs/key/cookies/dialog/downloads/upload/network/import`；AI 驱动时用户可点右下角「接手」暂停（本机控制口 `127.0.0.1:9223`）。
@@ -25,7 +26,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 > **无广告 · 无捆绑推荐 · 默认本地**：没有广告位、没有捆绑推荐、没有账号绑定；书签、空间、历史记录、密码库默认只存在你自己的电脑上。**唯一会把数据发到本机之外的出口**是你在「账号备份」里主动点击「发送到我的邮箱」时——备份 CSV 会经自建邮件中继 `rmb-mail` 发到你已验证的邮箱；「一键导出到本地」、导入、浏览都不经过它。
 
-1. **安装**：打开下载页 `http://10.126.126.2/rmb/`（占位地址，域名定了再换），或直接双击 `RMB-Browser-Setup-0.5.0.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。旧版本在应用内点「是」升级（或空间菜单 → 检查更新…），书签 / 空间 / 历史 / 密码都保留。
+1. **安装**：打开下载页 `http://10.126.126.2/rmb/`（占位地址，域名定了再换），或直接双击 `RMB-Browser-Setup-0.5.1.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。旧版本在应用内点「是」升级（或空间菜单 → 检查更新…），书签 / 空间 / 历史 / 密码都保留。
 2. **接入 WorkBuddy**：完全退出并重新启动 WorkBuddy → 打开「连接器」→「自定义连接器」→ 在 `rmb-browser` 旁点「信任」即可。对应 `~/.workbuddy/mcp.json` 里的 `"rmb-browser": {"command": "…\\rust-mcp-browser.exe"}`（见下方「接入 MCP 客户端」）。
 3. **自动导入收藏和账号密码（内置，0.3.0 起）**：装好第一次打开 RMB 浏览器时，会自动在本机读取 Edge / Chrome / 360 极速 / 360 安全 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹和已保存密码：收藏夹按来源浏览器名归到独立文件夹（如 `360极速浏览器`）出现在书签栏（Edge 的仍按原目录结构同步为 `360收藏夹` / `观客来` 等），密码进加密密码库。也可以手动触发：① 点书签栏 `✎ 管理收藏夹` → 窗口顶部 `⇣ 导入其它浏览器`；② 点工具栏 `🔑` 打开密码库 → 顶部 `Import`；③ 在 WorkBuddy 里直接让 AI 调 `browser_import`。全程只在本机完成、不上传。Edge / Chrome 的 `v20`（App-Bound）加密密码第三方无法离线解密，导入报告会提示数量——在浏览器「设置 → 密码 → 导出密码」存成 CSV 放进下载目录（`%USERPROFILE%\Downloads`）后再点一次导入即可自动读入。
 4. **账号备份（0.4.0 起，邮箱验证 + 一键导出本地）**：点工具栏 `🔑` 打开密码库 → 表头 `Backup`（或点书签栏 `✎ 管理收藏夹` → 表头 `备份账号`）打开「账号备份 · 邮箱 / 本地导出」窗口。窗口顶部列出可备份条目（`文件夹 · 标题 · 账号 · ••••••`，不显示明文密码）。① **验证邮箱**：填邮箱 → `发送验证码` → 填 6 位验证码 → `验证邮箱`（验证后 30 天内有效；未验证不能发邮件）；② **导出**：`发送到我的邮箱` 把备份 CSV 作为附件发到已验证邮箱；`一键导出到本地` 把同一份 CSV 写进下载文件夹（同名不覆盖，自动加 `-2`、`-3`…），可直接用 Excel / WPS 打开；③ **会员方案**：`¥1 / 年`、`¥9.9 / 终身（推荐）` 均为一次性付费、不自动续费；内测期间免费，点一下只记下选择，不扣款，全部功能照常可用。
@@ -121,14 +122,14 @@ P2 能力：
 - **密码库**：工具栏 `🔑` 打开独立密码库窗口：按站点/用户名过滤、点行载入表单、`Fill` 填入当前标签、`Del` 删除、`Save` 新增或更新，表头 `Import` 一键从其它浏览器导入（0.3.0），`Backup` 打开账号备份窗口（0.4.0）。凭据整体用 AES-256-GCM 加密存于 `<数据目录>/vault.json`；随机 256 位主密钥用 Windows DPAPI（当前用户范围）包裹后存 `<数据目录>/vault.key`，换 Windows 用户或换机器无法解密，启动时静默解锁。
 - **导入其它浏览器（0.3.0）**：启动时自动把其它浏览器的书签与密码并入（详见上文「内置导入」小节）；收藏夹管理窗口顶部 `⇣ 导入其它浏览器`、密码库 `Import` 按钮可随时手动再导一次（幂等，只补新增），状态栏显示 `已导入：书签 +N，密码 +M…`。
 - **账号备份（0.4.0 起；0.4.1 加固）**：收藏夹管理窗口顶部「备份账号」、密码库 `Backup` 打开「账号备份 · 邮箱 / 本地导出」窗口：验证邮箱后可把收藏夹网址对应的账号密码作为 CSV 附件发到邮箱，也可一键导出到本地下载文件夹（同一份 CSV）；会员方案 ¥1 / 年、¥9.9 / 终身 为一次性占位收费（不扣款、不自动续费、不影响使用）。详见上文「账号备份」小节与 `docs/compliance/审查报告-0.4.1.md`。
-- **自动填充**：http/https 页面加载完成时按域名匹配凭据（精确主机优先，其次父子域），注入脚本填用户名与密码并派发 `input`/`change` 事件，不覆盖用户已输入的密码；也可随时在密码库点 `Fill` 手动填入当前标签。
+- **自动填充（0.5.1 修复 iframe）**：http/https 页面、以及同站登录 iframe（`frame_may_host_login`：URL 含 login/signin/passport/auth/account/sso；`same_site_for_frame` 要求与匹配凭据同主机、父子域或同一二级域）加载完成时按顶层页面域名匹配凭据（精确主机优先，其次父子域，多个同分取先出现的），注入脚本填用户名与密码并派发 `input`/`change` 事件，不覆盖用户已输入的密码。脚本对 SPA 晚渲染的密码框每 300ms 重试、最多 40 次（约 12 秒）；密码库 `Fill` 会遍历标签页全部 frame，主框架无条件、子框架按同上规则注入。阿里云（`account.aliyun.com` → `passport.aliyun.com/havanaone/login`）已实测。
 
 P3 能力（外壳侧）：
 
 - **下载**：注册 CEF `DownloadHandler`，`on_before_download` 把文件保存到下载目录（`RMB_DOWNLOAD_DIR` 或 `%USERPROFILE%\Downloads`，文件名清理非法字符，Windows 路径统一反斜杠），`RMB_DEBUG_UI=1` 时可看到 `[rmb-download] updated …` 进度日志。
 - **配色统一（0.2.0）**：不管 Windows 的应用是浅色还是深色主题，启动时（`on_before_command_line_processing`）都给 Chromium 追加 `force-light-mode`，原生控件（菜单、输入框、滚动条、错误页、书签栏/工具栏底色）与手绘部分保持同一套浅色调色板，不会出现「一半深一半浅 / 白底方块按钮」。
 - **内网地址与自签名证书（0.2.0）**：`normalize_address` 对 IPv4 / IPv6 / `localhost` / 单标签主机名 / `.local`、`.lan`、`.internal` 等内网后缀默认补 `http://`（公网域名仍 `https://`）；很多路由器、NAS 会把 http 再 307 到 https 且用自签名证书，`RmbRequestHandler::on_certificate_error` 对本地主机的证书错误直接放行并加载页面（日志 `[rmb-cert] allow local self-signed cert`），公网域名的证书错误仍按默认拦截，不再卡在「Your connection is not private」。
-- **自动检查与手动检查更新（0.5.0）**：窗口出现约 2.5 秒后后台线程用 WinINet 依次拉取 `update.json`（OEC `http://10.126.126.2/update.json` → GitHub raw → jsDelivr；`RMB_UPDATE_URL` 可覆盖为分号分隔的地址列表，设为空关闭检查）；空间菜单 `● ▾` 末尾的 `⟳ 检查更新…` 立即检查一次（不做 24 小时去重，查到会提示已是最新版 / 连不上时可打开下载页）。发现新版本时弹窗询问，点「是」：① 清单 `file` 指向的本地安装包（如共享盘/映射盘）存在 → 复制到 `%TEMP%` 并运行；② 否则 `url` 是 `.exe` 直链 → 后台下载到 `%TEMP%`（清单带 `sha256` 时先校验，不一致就删掉并打开下载页），完成后启动安装程序（NSIS 先结束正在运行的 `rmb-shell.exe` 再覆盖安装，书签 / 空间 / 历史 / 密码保留）；③ `url` 是网页 → 新标签打开；④ 没有直链，或下载 / 启动失败 → 新标签打开下载引导页（清单 `page`，否则 `DOWNLOAD_GUIDE_URL`，`RMB_DOWNLOAD_PAGE` 可覆盖）。同一版本 24 小时内只提示一次（`<数据目录>/update-state.json`）。清单格式：`{"version":"0.5.0","url":"http://…/RMB-Browser-Setup-0.5.0.exe","file":"可选本地路径","page":"http://…/rmb/","sha256":"可选 64 位十六进制","size":132726830,"notes":"更新说明"}`；`page` / `sha256` / `size` 可省略。发布新版本时同步仓库根目录 `update.json`、OEC `/opt/portal/update.json` 与下载页。下载页源码在 `site/`（见 `site/README.md`）。
+- **自动检查与手动检查更新（0.5.0）**：窗口出现约 2.5 秒后后台线程用 WinINet 依次拉取 `update.json`（OEC `http://10.126.126.2/update.json` → GitHub raw → jsDelivr；`RMB_UPDATE_URL` 可覆盖为分号分隔的地址列表，设为空关闭检查）；空间菜单 `● ▾` 末尾的 `⟳ 检查更新…` 立即检查一次（不做 24 小时去重，查到会提示已是最新版 / 连不上时可打开下载页）。发现新版本时弹窗询问，点「是」：① 清单 `file` 指向的本地安装包（如共享盘/映射盘）存在 → 复制到 `%TEMP%` 并运行；② 否则 `url` 是 `.exe` 直链 → 后台下载到 `%TEMP%`（清单带 `sha256` 时先校验，不一致就删掉并打开下载页），完成后启动安装程序（NSIS 先结束正在运行的 `rmb-shell.exe` 再覆盖安装，书签 / 空间 / 历史 / 密码保留）；③ `url` 是网页 → 新标签打开；④ 没有直链，或下载 / 启动失败 → 新标签打开下载引导页（清单 `page`，否则 `DOWNLOAD_GUIDE_URL`，`RMB_DOWNLOAD_PAGE` 可覆盖）。同一版本 24 小时内只提示一次（`<数据目录>/update-state.json`）。清单格式：`{"version":"0.5.1","url":"http://…/RMB-Browser-Setup-0.5.1.exe","file":"可选本地路径","page":"http://…/rmb/","sha256":"可选 64 位十六进制","size":132726830,"notes":"更新说明"}`；`page` / `sha256` / `size` 可省略。发布新版本时同步仓库根目录 `update.json`、OEC `/opt/portal/update.json` 与下载页。下载页源码在 `site/`（见 `site/README.md`）。
 - **弹窗/外部关闭**：`target=_blank` / `window.open` 已在标签栏开新标签；`do_close` 被外部（CDP `Target.closeTarget` / `Page.close`）触发时调度 `RmbExternalCloseTask` 在 UI 线程移除标签并销毁 target，避免残留空白标签。
 - **对话框**：`Page.javascriptDialogOpening/Closed` 事件被 CEF CDP 透传，配合 `browser_dialog` 工具可 accept/dismiss/prompt。
 
