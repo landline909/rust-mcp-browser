@@ -6,6 +6,15 @@
 >
 > 仓库：<https://github.com/landline909/rust-mcp-browser>
 
+## 使用说明（RMB 纯原浏览器）
+
+> **无广告 · 无套路 · 纯本地**：没有广告位、没有捆绑推荐、没有账号绑定；书签、空间、历史记录、密码库只存在你自己的电脑上。
+
+1. **安装**：双击 `RMB-Browser-Setup-0.2.0.exe`（或更新版本），下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会自动出现 RMB Browser。旧版本直接在应用内点升级，书签 / 空间 / 历史 / 密码都保留。
+2. **接入 WorkBuddy**：完全退出并重新启动 WorkBuddy → 打开「连接器」→「自定义连接器」→ 在 `rmb-browser` 旁点「信任」即可。对应 `~/.workbuddy/mcp.json` 里的 `"rmb-browser": {"command": "…\\rust-mcp-browser.exe"}`（见下方「接入 MCP 客户端」）。
+3. **让 AI 迁移数据**：直接对 AI 说「把其他浏览器的收藏和账号密码全部导进 RMB 浏览器」。AI 在本机读取 Edge / Chrome / 360 等浏览器的收藏夹和已保存密码，写入 RMB 浏览器的书签栏（`bookmarks.json`）与加密密码库（`vault.json`），全程只在本机完成、不上传。
+4. **日常使用**：地址栏输入网址或搜索词回车；`Ctrl+L` 地址栏、`Ctrl+T` 新标签、`Ctrl+D` / `☆` 收藏、`🔑` 打开密码库、`Ctrl+Shift+A` 打开历史与搜索面板。
+
 ## 工具
 
 | 工具 | 作用 |
@@ -118,6 +127,8 @@ cargo build --release
 `command` 指向构建产物（Windows 用 `rust-mcp-browser.exe`，Linux/macOS 用 `rust-mcp-browser`）；可把产物目录加入 `PATH` 后直接写 `rust-mcp-browser`。
 
 服务走 stdio（`rmcp`，MCP 协议 2025-11-25），stdout 只输出 JSON-RPC，日志全部走 stderr。可用环境变量 `RMB_HEADLESS=1` 让它跑在后台。
+
+**WorkBuddy 的入口**是「连接器 → 自定义连接器」：在 `%USERPROFILE%\.workbuddy\mcp.json` 的 `mcpServers` 里加一项 `"rmb-browser": { "command": "<…>\\rust-mcp-browser.exe" }`，重启 WorkBuddy 后在「连接器 → 自定义连接器」里给 `rmb-browser` 点「信任」，接下来就可以直接让 AI 操作 RMB 浏览器（导入书签 / 密码、填表、截图等）。
 
 ## 冒烟测试
 

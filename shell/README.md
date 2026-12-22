@@ -2,6 +2,8 @@
 
 A minimal native browser window built on **Chromium Embedded Framework (CEF 158)** with a Rust host, written as the self-hosted shell for `rust-mcp-browser`.
 
+Quick start (RMB 纯原浏览器 · 无广告、无套路、纯本地): install `RMB-Browser-Setup-<version>.exe` → fully restart WorkBuddy → 「连接器 → 自定义连接器」→ press 「信任」 (Trust) next to `rmb-browser` → ask the AI to "把其他浏览器的收藏和账号密码全部导进 RMB 浏览器". Everything (bookmarks, Spaces, history, encrypted password vault) stays on this machine.
+
 What it does today:
 
 - Opens a native top-level window (CEF Views, 1280x800) with a browser toolbar: Back / Forward / Reload buttons and an address bar.
