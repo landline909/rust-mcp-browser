@@ -11,6 +11,7 @@
 //!   RMB_USER_DATA_DIR      cache/profile directory (default: <exe dir>/rmb-shell-data)
 
 mod bookmarks;
+mod pill;
 mod vault;
 
 use cef::*;
@@ -19,8 +20,16 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::POINT;
+#[cfg(windows)]
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
 
 fn debug_ui() -> bool {
     std::env::var_os("RMB_DEBUG_UI").is_some()
@@ -39,9 +48,7 @@ const DEFAULT_DEBUG_PORT: i32 = 9222;
 
 const COLOR_TOOLBAR: u32 = 0xFF_F1F3_F4;
 const COLOR_TAB_BAR: u32 = 0xFF_DADCE0;
-const COLOR_SPACE_BAR: u32 = 0xFF_C4C7CC;
-const COLOR_SPACE_CHIP_ACTIVE: u32 = 0xFF_202124;
-const COLOR_SPACE_CHIP_INACTIVE: u32 = 0xFF_5F6368;
+const COLOR_SPACE_BAR: u32 = 0xFF_FFFFFF;
 const COLOR_TAB_ACTIVE: u32 = 0xFFFF_FFFF;
 const COLOR_TAB_INACTIVE: u32 = 0xFF_E8EAED;
 const COLOR_TEXT_ACTIVE: u32 = 0xFF_202124;
@@ -49,6 +56,11 @@ const COLOR_TEXT_INACTIVE: u32 = 0xFF_5F6368;
 const COLOR_BOOKMARKS_BAR: u32 = 0xFF_F8F9FA;
 const COLOR_STAR_ON: u32 = 0xFF_E37400;
 const COLOR_BOOKMARK_CHIP: u32 = 0xFF_E8F0FE;
+// Hover / pressed feedback (ARGB) for the hand-rolled chips and toolbar buttons.
+const COLOR_HOVER_NEUTRAL: u32 = 0xFF_DDE1E6;
+const COLOR_PRESSED_NEUTRAL: u32 = 0xFF_CBD0D6;
+const COLOR_HOVER_BLUE: u32 = 0xFF_D7E3FB;
+const COLOR_PRESSED_BLUE: u32 = 0xFF_C2D5F7;
 
 // Window accelerator command ids (main window only).
 const CMD_NEW_TAB: i32 = 1001;
@@ -60,6 +72,21 @@ const CMD_RELOAD: i32 = 1006;
 const CMD_NEW_SPACE: i32 = 1007;
 const CMD_BOOKMARK: i32 = 1008;
 const CMD_SPACE_BASE: i32 = 1100; // Ctrl+1..9 -> CMD_SPACE_BASE + digit
+
+/// Accent colours (ARGB, label, menu text) for Spaces — ego-style coloured dot + name.
+const SPACE_COLORS: [(u32, &str); 6] = [
+    (0xFF_1A73E8, "蓝色"),
+    (0xFF_188038, "绿色"),
+    (0xFF_E37400, "橙色"),
+    (0xFF_7B3FE4, "紫色"),
+    (0xFF_D93025, "红色"),
+    (0xFF_009688, "青色"),
+];
+
+// Bookmark manager command ids (only used inside the folder dropdown menu).
+const BM_CMD_NEW_BOOKMARK: i32 = 9001;
+const BM_CMD_NEW_FOLDER: i32 = 9002;
+const BM_CMD_MANAGE: i32 = 9003;
 
 struct TabEntry {
     id: u64,
@@ -77,14 +104,57 @@ struct TabEntry {
 /// (separate cookie jar / storage / cache under `<profile>/spaces/space-<id>`).
 struct SpaceState {
     id: u64,
-    chip: LabelButton,
+    /// User-visible name (ego-style Space label, renameable from the Space menu).
+    name: String,
+    /// Accent colour (ARGB) for the dot + label.
+    color: u32,
     tabs: Vec<TabEntry>,
     active_id: Option<u64>,
     context: Option<RequestContext>,
 }
 
+/// Space preferences persisted to `<profile>/spaces.json` so names / colours survive restarts.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct SavedSpace {
+    id: u64,
+    name: String,
+    color: u32,
+}
+
+fn load_saved_spaces(profile_dir: &std::path::Path) -> Vec<SavedSpace> {
+    let mut v: Vec<SavedSpace> = std::fs::read_to_string(profile_dir.join("spaces.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if v.is_empty() {
+        v.push(SavedSpace {
+            id: 1,
+            name: "Space 1".to_string(),
+            color: SPACE_COLORS[0].0,
+        });
+    }
+    v
+}
+
+fn save_spaces(ui: &UiHandles) {
+    let saved: Vec<SavedSpace> = ui
+        .spaces
+        .iter()
+        .map(|s| SavedSpace {
+            id: s.id,
+            name: s.name.clone(),
+            color: s.color,
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&saved) {
+        let _ = std::fs::write(ui.profile_dir.join("spaces.json"), json);
+    }
+}
+
 struct UiHandles {
     space_bar: Panel,
+    /// Active Space button at the top-left (`● Space 1 ▾`); click opens the Space menu.
+    space_button: MenuButton,
     tab_bar: Panel,
     content: Panel,
     content_layout: BoxLayout,
@@ -93,6 +163,7 @@ struct UiHandles {
     key_button: LabelButton,
     bookmarks_bar: Panel,
     bookmarks: Vec<bookmarks::Bookmark>,
+    bookmarks_meta: bookmarks::Meta,
     plus_button: LabelButton,
     space_plus_button: LabelButton,
     spaces: Vec<SpaceState>,
@@ -165,12 +236,174 @@ impl UiHandles {
 thread_local! {
     static UI: RefCell<Option<UiHandles>> = const { RefCell::new(None) };
     static LAST_SUBMIT: RefCell<Option<(String, std::time::Instant)>> = const { RefCell::new(None) };
-    static CONTROL_UI: RefCell<Option<ControlUi>> = const { RefCell::new(None) };
     /// Keeps bookmark folder menus alive while CEF shows them asynchronously.
     static MENU_KEEP: RefCell<Vec<MenuModel>> = const { RefCell::new(Vec::new()) };
     /// Folder dropdown buttons of the bookmarks bar (used by the debug-only menu trigger).
     static FOLDER_MENU_BUTTONS: RefCell<Vec<MenuButton>> = const { RefCell::new(Vec::new()) };
+    /// Chip panels of the folder dropdown buttons (used to align the dropdown under the chip).
+    static FOLDER_CHIPS: RefCell<Vec<(String, View)>> = const { RefCell::new(Vec::new()) };
+    /// Hover targets that live as long as the window (toolbar buttons).
+    static HOVER_FIXED: RefCell<Vec<HoverTarget>> = const { RefCell::new(Vec::new()) };
+    /// Hover targets rebuilt whenever the bookmarks bar is rebuilt.
+    static HOVER_BOOKMARKS: RefCell<Vec<HoverTarget>> = const { RefCell::new(Vec::new()) };
+    /// Bookmark manager ("收藏夹管理") window state.
+    static BM_UI: RefCell<Option<BookmarkUi>> = const { RefCell::new(None) };
+    /// Rows currently shown in the bookmark manager list (rebuilt on every change).
+    static BM_ROWS: RefCell<Vec<BmRow>> = const { RefCell::new(Vec::new()) };
+    /// Space rename / create dialog state.
+    static SPACE_DIALOG: RefCell<Option<SpaceDialogUi>> = const { RefCell::new(None) };
 }
+
+static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+// ---------------------------------------------------------------- hover feedback
+//
+// CEF Views has no mouse-enter/leave callbacks, so a tiny poller watches the cursor while
+// the main window is in the foreground and posts the position to the UI thread. Views are
+// only touched on the UI thread (`bounds` / `convert_point_from_screen` are UI-thread APIs).
+
+struct HoverTarget {
+    view: View,
+    panel: Panel,
+    normal: u32,
+    hover: u32,
+    pressed: u32,
+    state: u8,
+}
+
+fn register_hover(fixed: bool, view: &View, panel: &Panel, normal: u32, hover: u32, pressed: u32) {
+    let target = HoverTarget {
+        view: view.clone(),
+        panel: panel.clone(),
+        normal,
+        hover,
+        pressed,
+        state: 0,
+    };
+    if fixed {
+        HOVER_FIXED.with(|cell| cell.borrow_mut().push(target));
+    } else {
+        HOVER_BOOKMARKS.with(|cell| cell.borrow_mut().push(target));
+    }
+}
+
+/// CEF's safe Rust wrapper for `convert_point_from_screen` converts a temporary copy and throws
+/// the result away, so call the raw vtable entry (in/out point, DIP screen coordinates).
+fn view_screen_to_local(view: &View, x: i32, y: i32) -> Option<(i32, i32)> {
+    unsafe {
+        let base = cef::rc::Rc::as_base(view);
+        let raw = base as *const _ as *mut cef::sys::_cef_view_t;
+        let f = (*raw).convert_point_from_screen?;
+        let mut pt = cef::sys::cef_point_t { x, y };
+        if f(raw, &mut pt) != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+/// Paint the chip background on the wrapper panel *and* on every child button: the inner
+/// LabelButton paints its own (theme) background, which would otherwise hide the panel colour.
+fn paint_chip(view: &View, panel: &Panel, color: u32) {
+    panel.set_background_color(color);
+    for i in 0..panel.child_view_count() {
+        if let Some(c) = panel.child_view_at(i as i32) {
+            c.set_background_color(color);
+        }
+    }
+    view.invalidate_layout();
+}
+
+fn apply_hover_list(list: &mut [HoverTarget], x: i32, y: i32, pressed: bool, force: bool) {
+    for t in list.iter_mut() {
+        let b = t.view.bounds();
+        let loc = view_screen_to_local(&t.view, x, y);
+        let inside = match loc {
+            Some((lx, ly)) => lx >= 0 && ly >= 0 && lx < b.width && ly < b.height,
+            None => false,
+        };
+        let next = if inside { if pressed { 2 } else { 1 } } else { 0 };
+        if next != t.state || force {
+            t.state = next;
+            paint_chip(&t.view, &t.panel, match next {
+                0 => t.normal,
+                1 => t.hover,
+                _ => t.pressed,
+            });
+        }
+    }
+}
+
+fn apply_hover(x: i32, y: i32, pressed: bool, force: bool) {
+    HOVER_FIXED.with(|cell| apply_hover_list(&mut cell.borrow_mut(), x, y, pressed, force));
+    HOVER_BOOKMARKS.with(|cell| apply_hover_list(&mut cell.borrow_mut(), x, y, pressed, force));
+}
+
+wrap_task! {
+    struct RmbHoverTask {
+        inside: i32,
+        x: i32,
+        y: i32,
+        pressed: i32,
+        force: i32,
+    }
+    impl Task {
+        fn execute(&self) {
+            let (x, y) = if self.inside != 0 {
+                (self.x, self.y)
+            } else {
+                (-100_000, -100_000)
+            };
+            apply_hover(x, y, self.pressed != 0, self.force != 0);
+        }
+    }
+}
+
+/// Poll the cursor while the main window is foreground; post only when something changes.
+/// `force` is set when the window (re)gains foreground so every chip's normal colour is
+/// repainted even if CEF reset backgrounds on a theme change.
+fn start_hover_poller() {
+    std::thread::spawn(move || {
+        let mut last: Option<(i32, i32, i32, bool, bool)> = None;
+        let mut was_fg = false;
+        loop {
+            std::thread::sleep(Duration::from_millis(40));
+            let mut cur: (i32, i32, i32, bool, bool) = (0, -100_000, -100_000, false, false);
+            let hwnd = MAIN_WINDOW_HWND.load(Ordering::Relaxed);
+            if hwnd != 0 {
+                unsafe {
+                    let fg = GetForegroundWindow() as isize;
+                    let fg_match = fg == hwnd;
+                    let force = fg_match && !was_fg;
+                    was_fg = fg_match;
+                    if fg_match {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt) != 0 {
+                            let scale = pill::dpi_scale();
+                            let x = (pt.x as f32 / scale).round() as i32;
+                            let y = (pt.y as f32 / scale).round() as i32;
+                            let pressed = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
+                            cur = (1, x, y, pressed, force);
+                        }
+                    }
+                }
+            }
+            if last != Some(cur) {
+                last = Some(cur);
+                let mut task = RmbHoverTask::new(
+                    cur.0,
+                    cur.1,
+                    cur.2,
+                    if cur.3 { 1 } else { 0 },
+                    if cur.4 { 1 } else { 0 },
+                );
+                post_task(ThreadId::UI, Some(&mut task));
+            }
+        }
+    });
+}
+
 
 // ---------------------------------------------------------------- AI control / user takeover
 //
@@ -187,24 +420,12 @@ thread_local! {
 
 const DEFAULT_CONTROL_PORT: u16 = 9223;
 const CONTROL_BUSY_MS: u64 = 10_000;
-const COLOR_CONTROL_PILL: u32 = 0xFF_202124;
-const COLOR_CONTROL_TEXT: u32 = 0xFF_FFFF_FF;
-const COLOR_CONTROL_ACTION: u32 = 0xFF_8AB4F8;
 
 struct ControlState {
     /// `control_now_ms()` timestamp of the last AI activity (None = never / cleared).
     last_activity_ms: Option<u64>,
     taken_over: bool,
     tool: String,
-}
-
-struct ControlUi {
-    panel: Panel,
-    overlay: OverlayController,
-    status: LabelButton,
-    action: LabelButton,
-    visible: bool,
-    taken_over: bool,
 }
 
 fn control_now_ms() -> u64 {
@@ -348,30 +569,6 @@ wrap_task! {
     }
 }
 
-wrap_button_delegate! {
-    struct RmbControlStatusLabel {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 150, height: 30 }
-        }
-    }
-    impl ButtonDelegate {}
-}
-
-wrap_button_delegate! {
-    struct RmbControlActionButton {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 62, height: 30 }
-        }
-    }
-    impl ButtonDelegate {
-        fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            toggle_manual_takeover();
-        }
-    }
-}
-
 /// Click on the pill: flip between "AI is in control" and "user took over".
 fn toggle_manual_takeover() {
     {
@@ -384,90 +581,18 @@ fn toggle_manual_takeover() {
     apply_control_ui();
 }
 
-/// Create the pill and dock it bottom-right over the page content. UI thread only.
+/// Create the pill as a native child window over the page content. UI thread only.
 fn init_control_ui(window: &mut Window) -> Option<()> {
-    let mut status_delegate = RmbControlStatusLabel::new();
-    let status = label_button_create(
-        Some(&mut status_delegate),
-        Some(&CefString::from("AI 正在控制浏览器")),
-    )?;
-    let mut action_delegate = RmbControlActionButton::new();
-    let action = label_button_create(
-        Some(&mut action_delegate),
-        Some(&CefString::from("接手")),
-    )?;
-    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        status.set_text_color(state, COLOR_CONTROL_TEXT);
-        action.set_text_color(state, COLOR_CONTROL_ACTION);
-    }
-    action.set_text_color(ButtonState::HOVERED, COLOR_CONTROL_TEXT);
-    action.set_tooltip_text(Some(&CefString::from(
-        "接手后 AI 的浏览器操作会被暂停，再点一次「交还 AI」恢复",
-    )));
-
-    let panel = panel_create(None)?;
-    panel.set_background_color(COLOR_CONTROL_PILL);
-    let _layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 1,
-        between_child_spacing: 2,
-        inside_border_horizontal_spacing: 12,
-        inside_border_vertical_spacing: 4,
-        cross_axis_alignment: AxisAlignment::CENTER,
-        default_flex: 0,
-        ..Default::default()
-    }))?;
-    let mut sv = View::from(&status);
-    panel.add_child_view(Some(&mut sv));
-    let mut av = View::from(&action);
-    panel.add_child_view(Some(&mut av));
-
-    let mut panel_view = View::from(&panel);
-    let overlay = window.add_overlay_view(Some(&mut panel_view), DockingMode::BOTTOM_RIGHT, 1)?;
-    overlay.set_insets(Some(&Insets {
-        top: 0,
-        left: 0,
-        bottom: 16,
-        right: 16,
-    }));
-    overlay.size_to_preferred_size();
-    overlay.set_visible(0);
-    CONTROL_UI.with(|cell| {
-        *cell.borrow_mut() = Some(ControlUi {
-            panel,
-            overlay,
-            status,
-            action,
-            visible: false,
-            taken_over: false,
-        });
-    });
+    let hwnd = window.window_handle().0 as isize;
+    MAIN_WINDOW_HWND.store(hwnd, Ordering::Relaxed);
+    pill::init(hwnd, toggle_manual_takeover);
     Some(())
 }
 
 /// Sync the pill with the control state. UI thread only.
 fn apply_control_ui() {
     let (busy, taken_over) = control_snapshot();
-    CONTROL_UI.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(ui) = borrow.as_mut() else { return };
-        let visible = busy || taken_over;
-        if ui.visible != visible {
-            ui.overlay.set_visible(if visible { 1 } else { 0 });
-            ui.visible = visible;
-            // Background set before the view is attached does not stick; re-apply once shown.
-            ui.panel.set_background_color(COLOR_CONTROL_PILL);
-        }
-        if ui.taken_over != taken_over {
-            ui.taken_over = taken_over;
-            if taken_over {
-                ui.status.set_text(Some(&CefString::from("你已接手 · AI 已暂停")));
-                ui.action.set_text(Some(&CefString::from("交还 AI")));
-            } else {
-                ui.status.set_text(Some(&CefString::from("AI 正在控制浏览器")));
-                ui.action.set_text(Some(&CefString::from("接手")));
-            }
-        }
-    });
+    pill::update(busy || taken_over, taken_over);
 }
 
 wrap_task! {
@@ -479,14 +604,17 @@ wrap_task! {
     }
 }
 
-/// Poll the control state off the UI thread; post a task only when busy/taken changes.
+/// Poll the control state (and the main window's client size, so the pill stays docked
+/// bottom-right when the window is resized) off the UI thread; post a task only on change.
 /// (A lease has to expire on its own after the last AI call, so this cannot be push-only.)
 fn start_control_poller() {
     std::thread::spawn(move || {
-        let mut last: Option<(bool, bool)> = None;
+        let mut last: Option<(bool, bool, i32, i32)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(200));
-            let cur = control_snapshot();
+            let (busy, taken_over) = control_snapshot();
+            let (cw, ch) = pill::client_size().unwrap_or((0, 0));
+            let cur = (busy, taken_over, cw, ch);
             if last != Some(cur) {
                 last = Some(cur);
                 let mut task = RmbControlRefreshTask::new();
@@ -612,18 +740,24 @@ fn arg_value(cmd_line: &CommandLine, name: &str) -> String {
     CefString::from(&cmd_line.switch_value(Some(&key))).to_string()
 }
 
+/// Refresh the top-left Space button to reflect the active Space's name and colour.
+fn update_space_button(ui: &UiHandles) {
+    let Some(space) = ui.active_space_ref() else {
+        return;
+    };
+    let label = format!("● {}  ▾", space.name);
+    ui.space_button.set_text(Some(&CefString::from(label.as_str())));
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        ui.space_button.set_text_color(state, space.color);
+    }
+    let tip = format!("空间：{}（点击切换 / 管理）", space.name);
+    ui.space_button.set_tooltip_text(Some(&CefString::from(tip.as_str())));
+}
+
 fn update_tab_styles(ui: &UiHandles) {
+    update_space_button(ui);
     for (si, space) in ui.spaces.iter().enumerate() {
-        let space_active = si == ui.active_space;
-        let chip_color = if space_active {
-            COLOR_SPACE_CHIP_ACTIVE
-        } else {
-            COLOR_SPACE_CHIP_INACTIVE
-        };
-        for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-            space.chip.set_text_color(state, chip_color);
-        }
-        if !space_active {
+        if si != ui.active_space {
             continue;
         }
         for t in &space.tabs {
@@ -671,15 +805,14 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
     ui.tab_bar.add_child_view(Some(&mut plus));
 }
 
-/// Rebuild the space bar so it shows one chip per space followed by the "+" button.
+/// Rebuild the space bar: ego-style single button for the active Space + quick "＋" button.
 fn rebuild_space_bar(ui: &mut UiHandles) {
     clear_children(&ui.space_bar);
-    for space in &ui.spaces {
-        let mut v = View::from(&space.chip);
-        ui.space_bar.add_child_view(Some(&mut v));
-    }
+    let mut v = View::from(&ui.space_button);
+    ui.space_bar.add_child_view(Some(&mut v));
     let mut plus = View::from(&ui.space_plus_button);
     ui.space_bar.add_child_view(Some(&mut plus));
+    update_space_button(ui);
 }
 
 // ---------------------------------------------------------------- bookmarks
@@ -745,6 +878,8 @@ fn make_bookmark_chip(title: &str, url: &str) -> Option<Panel> {
     chip.add_child_view(Some(&mut tv));
     let mut rv = View::from(&remove_button);
     chip.add_child_view(Some(&mut rv));
+    let chip_view = View::from(&chip);
+    register_hover(false, &chip_view, &chip, COLOR_BOOKMARK_CHIP, COLOR_HOVER_BLUE, COLOR_PRESSED_BLUE);
     Some(chip)
 }
 
@@ -758,20 +893,24 @@ fn rebuild_bookmarks_bar_now() {
             return;
         };
         clear_children(&ui.bookmarks_bar);
+        HOVER_BOOKMARKS.with(|cell| cell.borrow_mut().clear());
+        // Top-level folders: Edge folders plus folders the user created (even when empty).
         let mut top_folders: Vec<String> = Vec::new();
-        for bm in &ui.bookmarks {
-            if let Some(folder) = bm.folder.as_deref() {
-                if let Some(top) = folder.split('/').next() {
-                    if !top.is_empty() && !top_folders.iter().any(|f| f == top) {
-                        top_folders.push(top.to_string());
-                    }
+        for path in bookmarks::all_folders(&ui.bookmarks_meta, &ui.bookmarks) {
+            if let Some(top) = path.split('/').next() {
+                if !top.is_empty() && !top_folders.iter().any(|f| f == top) {
+                    top_folders.push(top.to_string());
                 }
             }
         }
         FOLDER_MENU_BUTTONS.with(|cell| cell.borrow_mut().clear());
+        FOLDER_CHIPS.with(|cell| cell.borrow_mut().clear());
         for name in &top_folders {
             if let Some((chip, button)) = make_folder_chip(name) {
                 FOLDER_MENU_BUTTONS.with(|cell| cell.borrow_mut().push(button));
+                FOLDER_CHIPS.with(|cell| {
+                    cell.borrow_mut().push((name.clone(), View::from(&chip)))
+                });
                 let mut v = View::from(&chip);
                 ui.bookmarks_bar.add_child_view(Some(&mut v));
             }
@@ -784,16 +923,51 @@ fn rebuild_bookmarks_bar_now() {
                 }
             }
         }
-        if !ui.bookmarks.is_empty() {
+        let has_any = !ui.bookmarks.is_empty()
+            || !top_folders.is_empty()
+            || !ui.bookmarks_meta.folders.is_empty();
+        if has_any {
             if let Some(chip) = make_sync_chip() {
                 let mut v = View::from(&chip);
                 ui.bookmarks_bar.add_child_view(Some(&mut v));
             }
+            if let Some(chip) = make_manager_chip() {
+                let mut v = View::from(&chip);
+                ui.bookmarks_bar.add_child_view(Some(&mut v));
+            }
         }
-        ui.bookmarks_bar
-            .set_visible(if ui.bookmarks.is_empty() { 0 } else { 1 });
+        ui.bookmarks_bar.set_visible(if has_any { 1 } else { 0 });
     });
     schedule_main_hit_log();
+}
+
+/// Chip at the end of the bar that opens the bookmark manager (360-style editing).
+fn make_manager_chip() -> Option<Panel> {
+    let mut delegate = RmbManagerOpenButton::new();
+    let button = label_button_create(Some(&mut delegate), Some(&CefString::from("✎ 管理收藏夹")))?;
+    button.set_tooltip_text(Some(&CefString::from(
+        "管理收藏夹：新建 / 重命名 / 编辑网址 / 移动到文件夹 / 删除",
+    )));
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        button.set_text_color(state, COLOR_TEXT_INACTIVE);
+    }
+    button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+    let chip = panel_create(None)?;
+    chip.set_background_color(COLOR_BOOKMARKS_BAR);
+    chip.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_horizontal_spacing: 6,
+        inside_border_vertical_spacing: 2,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut bv = View::from(&button);
+    chip.add_child_view(Some(&mut bv));
+    let chip_view = View::from(&chip);
+    register_hover(false, &chip_view, &chip, COLOR_BOOKMARKS_BAR, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL);
+    Some(chip)
 }
 
 /// Dropdown chip for a top-level Edge folder (e.g. `▾ 360收藏夹`); clicking opens a native menu
@@ -821,6 +995,8 @@ fn make_folder_chip(folder: &str) -> Option<(Panel, MenuButton)> {
     }))?;
     let mut bv = View::from(&button);
     chip.add_child_view(Some(&mut bv));
+    let chip_view = View::from(&chip);
+    register_hover(false, &chip_view, &chip, COLOR_BOOKMARK_CHIP, COLOR_HOVER_BLUE, COLOR_PRESSED_BLUE);
     Some((chip, button))
 }
 
@@ -840,7 +1016,7 @@ fn make_sync_chip() -> Option<Panel> {
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
-        inside_border_horizontal_spacing: 2,
+        inside_border_horizontal_spacing: 6,
         inside_border_vertical_spacing: 2,
         cross_axis_alignment: AxisAlignment::CENTER,
         default_flex: 0,
@@ -848,6 +1024,28 @@ fn make_sync_chip() -> Option<Panel> {
     }))?;
     let mut bv = View::from(&button);
     chip.add_child_view(Some(&mut bv));
+    let chip_view = View::from(&chip);
+    register_hover(false, &chip_view, &chip, COLOR_BOOKMARKS_BAR, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL);
+    Some(chip)
+}
+
+/// Wrap a toolbar glyph button in a padded panel that gets a hover / pressed background.
+fn make_tool_chip(button_view: View) -> Option<Panel> {
+    let chip = panel_create(None)?;
+    chip.set_background_color(COLOR_TOOLBAR);
+    chip.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_horizontal_spacing: 8,
+        inside_border_vertical_spacing: 4,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut v = button_view;
+    chip.add_child_view(Some(&mut v));
+    let chip_view = View::from(&chip);
+    register_hover(true, &chip_view, &chip, COLOR_TOOLBAR, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL);
     Some(chip)
 }
 
@@ -859,15 +1057,23 @@ fn sync_edge_now() {
             return false;
         };
         let before = ui.bookmarks.clone();
-        match bookmarks::sync_from_edge(&mut ui.bookmarks) {
+        let mut meta = ui.bookmarks_meta.clone();
+        match bookmarks::sync_from_edge(&mut ui.bookmarks, &mut meta) {
             Some(n) => {
                 dbg_ui!(
                     "[rmb-bm] edge sync entries={n} total={} before={}",
                     ui.bookmarks.len(),
                     before.len()
                 );
+                let meta_changed = meta != ui.bookmarks_meta;
+                ui.bookmarks_meta = meta;
                 if ui.bookmarks != before {
                     bookmarks::save(&ui.profile_dir, &ui.bookmarks);
+                }
+                if meta_changed {
+                    bookmarks::save_meta(&ui.profile_dir, &ui.bookmarks_meta);
+                }
+                if ui.bookmarks != before || meta_changed {
                     update_star(ui);
                     true
                 } else {
@@ -935,6 +1141,31 @@ fn open_folder_menu(
     let Some(button) = menu_button else {
         return;
     };
+    // Drop the menu straight below the chip, aligned with its left edge (the chip panel's
+    // screen bounds give the exact left edge of the visible pill).
+    let btn_view = View::from(&*button);
+    let chip_view = FOLDER_CHIPS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(name, _)| name == folder)
+            .map(|(_, v)| v.clone())
+    });
+    let bounds = chip_view.unwrap_or(btn_view).bounds_in_screen();
+    let anchor = Point {
+        x: bounds.x,
+        y: bounds.y + bounds.height + 2,
+    };
+    dbg_ui!(
+        "[rmb-bm] open menu folder={} cb_point={:?} chip_bounds=({},{} {}x{}) anchor=({},{})",
+        folder,
+        screen_point.map(|p| (p.x, p.y)),
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        anchor.x,
+        anchor.y
+    );
     let entries: Vec<(String, String, String)> = UI.with(|cell| {
         let borrow = cell.borrow();
         let Some(ui) = borrow.as_ref() else {
@@ -951,16 +1182,25 @@ fn open_folder_menu(
             })
             .collect()
     });
-    if entries.is_empty() {
-        return;
-    }
     let urls = Rc::new(RefCell::new(Vec::<String>::new()));
-    let mut model_delegate = RmbBookmarkMenuDelegate::new(urls.clone());
+    let mut model_delegate = RmbBookmarkMenuDelegate::new(urls.clone(), folder.to_string());
     let Some(mut model) = menu_model_create(Some(&mut model_delegate)) else {
         dbg_ui!("[rmb-bm] menu_model_create failed");
         return;
     };
     let keep = Rc::new(RefCell::new(Vec::<MenuModel>::new()));
+    // Editing entries on top of the folder menu (360-style: always reachable, even when the
+    // folder holds many bookmarks).
+    model.add_item(
+        BM_CMD_NEW_BOOKMARK,
+        Some(&CefString::from("＋ 在此文件夹新建书签…")),
+    );
+    model.add_item(
+        BM_CMD_NEW_FOLDER,
+        Some(&CefString::from("＋ 新建子文件夹…")),
+    );
+    model.add_item(BM_CMD_MANAGE, Some(&CefString::from("✎ 管理收藏夹…")));
+    model.add_separator();
     build_folder_menu(&mut model, folder, &entries, &urls, &keep);
     let (items, subs) = (urls.borrow().len(), keep.borrow().len());
     keep.borrow_mut().push(model.clone());
@@ -969,11 +1209,1491 @@ fn open_folder_menu(
         *cell.borrow_mut() = std::mem::take(&mut *keep.borrow_mut());
     });
     dbg_ui!(
-        "[rmb-bm] showing folder menu folder={folder} items={items} submenus={subs} entries={} point={:?}",
+        "[rmb-bm] showing folder menu folder={folder} items={items} submenus={subs} entries={} anchor=({},{})",
         entries.len(),
-        screen_point.map(|p| (p.x, p.y))
+        anchor.x,
+        anchor.y
     );
-    button.show_menu(Some(&mut model), screen_point, MenuAnchorPosition::TOPLEFT);
+    button.show_menu(Some(&mut model), Some(&anchor), MenuAnchorPosition::TOPLEFT);
+}
+
+// ---------------------------------------------------------------- bookmark manager (360-style)
+//
+// A separate window opened from the "✎ 管理收藏夹" chip on the bar or from a folder dropdown
+// ("在此文件夹新建书签…" / "新建子文件夹…" / "管理收藏夹…"). Left: searchable list of every
+// folder (indented tree) and bookmark; right/bottom: the form for the selected item or a new
+// one. One form covers the whole 360-style toolset: 新建书签、新建文件夹、重命名、改网址、
+// 移动到其他文件夹（改「文件夹」字段）、删除.
+
+#[derive(Clone, Debug, PartialEq)]
+enum BmRow {
+    Folder(String),
+    /// `entry_key` of the bookmark (folder + normalized URL).
+    Bookmark(String),
+}
+
+#[derive(Clone, Debug)]
+enum BmPreset {
+    None,
+    NewBookmark { folder: String },
+    NewFolder { parent: String },
+    SelectFolder(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BmNew {
+    None,
+    Bookmark,
+    Folder,
+}
+
+struct BookmarkUi {
+    window: Option<Window>,
+    filter: Textfield,
+    list: Panel,
+    title: Textfield,
+    url: Textfield,
+    folder: Textfield,
+    status: LabelButton,
+    selected: Option<BmRow>,
+    pending_new: BmNew,
+}
+
+fn set_label_text(label: &LabelButton, text: &str) {
+    label.set_text(Some(&CefString::from(text)));
+    label.set_tooltip_text(Some(&CefString::from(text)));
+}
+
+fn bm_status(text: &str) {
+    BM_UI.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            set_label_text(&ui.status, text);
+        }
+    });
+}
+
+fn bm_clear_form(ui: &mut BookmarkUi) {
+    ui.title.set_text(Some(&CefString::from("")));
+    ui.url.set_text(Some(&CefString::from("")));
+    ui.folder.set_text(Some(&CefString::from("")));
+}
+
+fn bm_select(row: BmRow) {
+    let mut status = String::new();
+    BM_UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        ui.pending_new = BmNew::None;
+        match &row {
+            BmRow::Folder(path) => {
+                let leaf = path.rsplit('/').next().unwrap_or(path).to_string();
+                let parent = path
+                    .rsplit_once('/')
+                    .map(|(p, _)| p.to_string())
+                    .unwrap_or_default();
+                ui.title.set_text(Some(&CefString::from(leaf.as_str())));
+                ui.url.set_text(Some(&CefString::from("")));
+                ui.folder.set_text(Some(&CefString::from(parent.as_str())));
+                status = format!(
+                    "文件夹 {path}：改「标题」即重命名（含子文件夹），点「保存」生效；「删除」连同里面的书签一起删"
+                );
+            }
+            BmRow::Bookmark(key) => {
+                let found = UI.with(|cell| {
+                    let borrow = cell.borrow();
+                    let ui = borrow.as_ref()?;
+                    let b = ui.bookmarks.iter().find(|b| &bookmarks::entry_key(b) == key)?;
+                    Some((b.title.clone(), b.url.clone(), b.folder.clone().unwrap_or_default()))
+                });
+                if let Some((title, url, folder)) = found {
+                    ui.title.set_text(Some(&CefString::from(title.as_str())));
+                    ui.url.set_text(Some(&CefString::from(url.as_str())));
+                    ui.folder.set_text(Some(&CefString::from(folder.as_str())));
+                    status = "书签：改「标题」「网址」「文件夹」后点「保存」；文件夹留空=收藏栏根目录，填 工作/项目 即移动".to_string();
+                } else {
+                    return;
+                }
+            }
+        }
+        ui.selected = Some(row.clone());
+        set_label_text(&ui.status, &status);
+    });
+}
+
+fn bm_new(kind: BmNew) {
+    BM_UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        let selected_folder = match &ui.selected {
+            Some(BmRow::Folder(p)) => Some(p.clone()),
+            _ => None,
+        };
+        let form_folder = CefString::from(&ui.folder.text()).to_string();
+        ui.pending_new = kind;
+        ui.selected = None;
+        match kind {
+            BmNew::Bookmark => {
+                let folder = selected_folder.unwrap_or(form_folder);
+                bm_clear_form(ui);
+                ui.folder.set_text(Some(&CefString::from(folder.as_str())));
+                set_label_text(
+                    &ui.status,
+                    "新建书签：填「标题」和「网址」，确认「文件夹」后点「保存」",
+                );
+                ui.title.request_focus();
+            }
+            BmNew::Folder => {
+                let parent = selected_folder.or_else(|| {
+                    let f = form_folder.trim().to_string();
+                    if f.is_empty() { None } else { Some(f) }
+                });
+                bm_clear_form(ui);
+                if let Some(p) = &parent {
+                    ui.folder.set_text(Some(&CefString::from(p.as_str())));
+                }
+                set_label_text(
+                    &ui.status,
+                    "新建文件夹：填「标题」为名称，「文件夹」填所在位置（留空 = 顶层），点「保存」",
+                );
+                ui.title.request_focus();
+            }
+            BmNew::None => {}
+        }
+    });
+}
+
+/// Build the list rows (folders tree first, then bookmarks, filtered by the search box).
+fn bm_rebuild_rows() {
+    let query = BM_UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ui| CefString::from(&ui.filter.text()).to_string().trim().to_lowercase())
+            .unwrap_or_default()
+    });
+    let (rows, labels): (Vec<BmRow>, Vec<(String, bool)>) = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut folder_rows: Vec<(BmRow, String)> = Vec::new();
+        let mut rows = Vec::new();
+        let mut labels = Vec::new();
+        for path in bookmarks::all_folders(&ui.bookmarks_meta, &ui.bookmarks) {
+            if !query.is_empty() && !path.to_lowercase().contains(&query) {
+                continue;
+            }
+            let depth = path.matches('/').count();
+            let leaf = path.rsplit('/').next().unwrap_or(path.as_str());
+            let prefix = format!("{path}/");
+            let count = ui
+                .bookmarks
+                .iter()
+                .filter(|b| {
+                    b.folder
+                        .as_deref()
+                        .map(|f| f == path || f.starts_with(&prefix))
+                        .unwrap_or(false)
+                })
+                .count();
+            let label = format!("{}📁 {}  ({count})", "　".repeat(depth), leaf);
+            folder_rows.push((BmRow::Folder(path), label));
+        }
+        for bm in &ui.bookmarks {
+            let folder_text = bm.folder.clone().unwrap_or_default();
+            if !query.is_empty() {
+                let hay = format!("{} {} {}", bm.title, bm.url, folder_text).to_lowercase();
+                if !hay.contains(&query) {
+                    continue;
+                }
+            }
+            let where_ = if folder_text.is_empty() {
+                "收藏栏".to_string()
+            } else {
+                format!("📁 {folder_text}")
+            };
+            let label = format!(
+                "    🔖 {}   ·   {}   ·   {}",
+                truncate_label(&bm.title, 30),
+                where_,
+                truncate_label(&bm.url, 48)
+            );
+            rows.push(BmRow::Bookmark(bookmarks::entry_key(bm)));
+            labels.push((label, false));
+        }
+        if query.is_empty() {
+            // Tree view: folders first, then all bookmarks.
+            let mut fr: Vec<BmRow> = Vec::with_capacity(folder_rows.len() + rows.len());
+            let mut fl: Vec<(String, bool)> = Vec::with_capacity(folder_rows.len() + labels.len());
+            for (r, l) in folder_rows {
+                fr.push(r);
+                fl.push((l, true));
+            }
+            fr.extend(rows);
+            fl.extend(labels);
+            (fr, fl)
+        } else {
+            // Search: matching bookmarks on top (visible without scrolling), matching folders after.
+            for (r, l) in folder_rows {
+                rows.push(r);
+                labels.push((l, true));
+            }
+            (rows, labels)
+        }
+    });
+    BM_ROWS.with(|cell| *cell.borrow_mut() = rows.clone());
+    BM_UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return;
+        };
+        clear_children(&ui.list);
+        for (i, (label, is_folder)) in labels.iter().enumerate() {
+            let Some(row) = rows.get(i) else { continue };
+            let mut delegate = RmbBmRowButton::new(row.clone());
+            if let Some(btn) =
+                label_button_create(Some(&mut delegate), Some(&CefString::from(label.as_str())))
+            {
+                btn.set_horizontal_alignment(HorizontalAlignment::LEFT);
+                let color = if *is_folder { COLOR_TEXT_ACTIVE } else { 0xFF_3C4043 };
+                for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                    btn.set_text_color(state, color);
+                }
+                let mut v = View::from(&btn);
+                ui.list.add_child_view(Some(&mut v));
+            }
+        }
+    });
+}
+
+/// Persist bookmarks + meta and refresh the bar / star on the main window.
+fn bm_persist_and_refresh() {
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        if let Some(ui) = borrow.as_ref() {
+            bookmarks::save(&ui.profile_dir, &ui.bookmarks);
+            bookmarks::save_meta(&ui.profile_dir, &ui.bookmarks_meta);
+            update_star(ui);
+        }
+    });
+    schedule_bookmarks_refresh();
+}
+
+fn bm_save() {
+    let Some((pending, selected, title, url, folder_raw)) = BM_UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        Some((
+            ui.pending_new,
+            ui.selected.clone(),
+            CefString::from(&ui.title.text()).to_string(),
+            CefString::from(&ui.url.text()).to_string(),
+            CefString::from(&ui.folder.text()).to_string(),
+        ))
+    }) else {
+        return;
+    };
+    let result: Result<Option<BmRow>, String> = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return Err("收藏夹尚未就绪".into());
+        };
+        let mut meta = ui.bookmarks_meta.clone();
+        let out = match pending {
+            BmNew::Bookmark => bookmarks::add(
+                &mut ui.bookmarks,
+                &mut meta,
+                &title,
+                &url,
+                Some(folder_raw.as_str()),
+            )
+            .map(|idx| Some(BmRow::Bookmark(bookmarks::entry_key(&ui.bookmarks[idx])))),
+            BmNew::Folder => {
+                let parent = bookmarks::clean_folder(&folder_raw);
+                bookmarks::add_folder(&mut meta, &ui.bookmarks, parent.as_deref(), &title)
+                    .map(|p| Some(BmRow::Folder(p)))
+            }
+            BmNew::None => match &selected {
+                Some(BmRow::Bookmark(key)) => {
+                    let idx = ui
+                        .bookmarks
+                        .iter()
+                        .position(|b| &bookmarks::entry_key(b) == key)
+                        .ok_or_else(|| "这条书签已经不存在了".to_string());
+                    idx.and_then(|idx| {
+                        bookmarks::update(
+                            &mut ui.bookmarks,
+                            &mut meta,
+                            idx,
+                            &title,
+                            &url,
+                            Some(folder_raw.as_str()),
+                        )
+                        .map(|_| Some(BmRow::Bookmark(bookmarks::entry_key(&ui.bookmarks[idx]))))
+                    })
+                }
+                Some(BmRow::Folder(path)) => {
+                    bookmarks::rename_folder(&mut meta, &mut ui.bookmarks, path, &title)
+                        .map(|p| Some(BmRow::Folder(p)))
+                }
+                None => Err("请先在列表里选择要修改的文件夹或书签".into()),
+            },
+        };
+        ui.bookmarks_meta = meta;
+        out
+    });
+    match result {
+        Ok(Some(row)) => {
+            bm_persist_and_refresh();
+            bm_rebuild_rows();
+            bm_select(row.clone());
+            match row {
+                BmRow::Folder(p) => bm_status(&format!("已保存：文件夹「{p}」")),
+                BmRow::Bookmark(_) => bm_status("已保存修改；点列表里的任意一项可继续编辑"),
+            }
+        }
+        Ok(None) => {}
+        Err(e) => bm_status(&format!("⚠ {e}")),
+    }
+}
+
+fn bm_delete() {
+    let Some((pending, selected)) = BM_UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        Some((ui.pending_new, ui.selected.clone()))
+    }) else {
+        return;
+    };
+    if pending != BmNew::None {
+        bm_new(BmNew::None);
+        BM_UI.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            if let Some(ui) = borrow.as_mut() {
+                ui.pending_new = BmNew::None;
+                bm_clear_form(ui);
+                set_label_text(&ui.status, "已取消新建");
+            }
+        });
+        return;
+    }
+    let Some(sel) = selected else {
+        bm_status("请先在列表里选择要删除的文件夹或书签");
+        return;
+    };
+    let msg: Result<String, String> = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return Err("收藏夹尚未就绪".into());
+        };
+        let mut meta = ui.bookmarks_meta.clone();
+        let out = match &sel {
+            BmRow::Bookmark(key) => {
+                if let Some(idx) = ui
+                    .bookmarks
+                    .iter()
+                    .position(|b| &bookmarks::entry_key(b) == key)
+                {
+                    let b = bookmarks::remove_at(&mut ui.bookmarks, &mut meta, idx);
+                    Ok(format!("已删除书签「{}」", b.map(|b| b.title).unwrap_or_default()))
+                } else {
+                    Err("这条书签已经不存在了".into())
+                }
+            }
+            BmRow::Folder(path) => {
+                let n = bookmarks::remove_folder(&mut meta, &mut ui.bookmarks, path);
+                Ok(format!("已删除文件夹「{path}」（含 {n} 条书签）"))
+            }
+        };
+        ui.bookmarks_meta = meta;
+        out
+    });
+    match msg {
+        Ok(text) => {
+            BM_UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if let Some(ui) = borrow.as_mut() {
+                    ui.selected = None;
+                    bm_clear_form(ui);
+                }
+            });
+            bm_persist_and_refresh();
+            bm_rebuild_rows();
+            bm_status(&text);
+        }
+        Err(e) => bm_status(&format!("⚠ {e}")),
+    }
+}
+
+fn bm_apply_preset(preset: BmPreset) {
+    match preset {
+        BmPreset::None => {
+            bm_status("点上面列表里的文件夹或书签进行编辑，或用「＋ 新建书签」「＋ 新建文件夹」添加");
+        }
+        BmPreset::NewBookmark { folder } => {
+            bm_new(BmNew::Bookmark);
+            BM_UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if let Some(ui) = borrow.as_mut() {
+                    ui.folder.set_text(Some(&CefString::from(folder.as_str())));
+                }
+            });
+        }
+        BmPreset::NewFolder { parent } => {
+            bm_new(BmNew::Folder);
+            BM_UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if let Some(ui) = borrow.as_mut() {
+                    ui.folder.set_text(Some(&CefString::from(parent.as_str())));
+                }
+            });
+        }
+        BmPreset::SelectFolder(path) => {
+            bm_select(BmRow::Folder(path));
+        }
+    }
+}
+
+fn open_bookmark_manager(preset: BmPreset) {
+    let existing = BM_UI.with(|cell| {
+        cell.borrow().as_ref().map(|ui| ui.window.clone()).flatten()
+    });
+    if let Some(win) = existing {
+        if win.is_closed() == 0 {
+            win.show();
+            win.activate();
+            bm_apply_preset(preset);
+            return;
+        }
+    }
+
+    let mut filter_delegate = RmbBmFilterDelegate::new();
+    let filter = textfield_create(Some(&mut filter_delegate)).expect("bm filter");
+    filter.set_placeholder_text(Some(&CefString::from("搜索书签：标题 / 网址 / 文件夹")));
+
+    let mut new_bookmark_delegate = RmbBmNewBookmarkButton::new();
+    let new_bookmark_button = label_button_create(
+        Some(&mut new_bookmark_delegate),
+        Some(&CefString::from("＋ 新建书签")),
+    )
+    .expect("bm new bookmark");
+    new_bookmark_button.set_tooltip_text(Some(&CefString::from("新建一条书签（可指定文件夹）")));
+
+    let mut new_folder_delegate = RmbBmNewFolderButton::new();
+    let new_folder_button = label_button_create(
+        Some(&mut new_folder_delegate),
+        Some(&CefString::from("＋ 新建文件夹")),
+    )
+    .expect("bm new folder");
+    new_folder_button.set_tooltip_text(Some(&CefString::from("新建一个文件夹")));
+
+    let list = panel_create(None).expect("bm list");
+    list.set_background_color(0xFF_F7F8FA);
+    list.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        between_child_spacing: 1,
+        inside_border_horizontal_spacing: 4,
+        inside_border_vertical_spacing: 4,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 0,
+        ..Default::default()
+    }))
+    .expect("bm list layout");
+
+    let mut scroll_delegate = RmbScrollHostDelegate::new();
+    let scroll = scroll_view_create(Some(&mut scroll_delegate)).expect("bm scroll");
+    {
+        let mut list_view = View::from(&list);
+        scroll.set_content_view(Some(&mut list_view));
+    }
+
+    let mut title_delegate = RmbBmFieldDelegate::new();
+    let title_field = textfield_create(Some(&mut title_delegate)).expect("bm title");
+    title_field.set_placeholder_text(Some(&CefString::from("标题（书签标题 / 文件夹名称）")));
+    let mut url_delegate = RmbBmFieldDelegate::new();
+    let url_field = textfield_create(Some(&mut url_delegate)).expect("bm url");
+    url_field.set_placeholder_text(Some(&CefString::from("网址（仅书签需要），如 https://example.com")));
+    let mut folder_delegate = RmbBmFieldDelegate::new();
+    let folder_field = textfield_create(Some(&mut folder_delegate)).expect("bm folder");
+    folder_field.set_placeholder_text(Some(&CefString::from(
+        "文件夹：留空 = 收藏栏根目录；多级用 / 分隔，如 工作/项目",
+    )));
+
+    let mut save_delegate = RmbBmSaveButton::new();
+    let save_button = label_button_create(Some(&mut save_delegate), Some(&CefString::from("保存")))
+        .expect("bm save");
+    save_button.set_tooltip_text(Some(&CefString::from("保存修改 / 创建新项目（回车同效）")));
+    let mut delete_delegate = RmbBmDeleteButton::new();
+    let delete_button =
+        label_button_create(Some(&mut delete_delegate), Some(&CefString::from("删除")))
+            .expect("bm delete");
+    delete_button.set_tooltip_text(Some(&CefString::from("删除选中的书签或文件夹（连同其中书签）")));
+
+    let mut status_delegate = RmbBmStatusLabel::new();
+    let status = label_button_create(Some(&mut status_delegate), Some(&CefString::from("")))
+        .expect("bm status");
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        status.set_text_color(state, COLOR_TEXT_INACTIVE);
+    }
+    status.set_horizontal_alignment(HorizontalAlignment::LEFT);
+
+    // header: search + new buttons
+    let header = panel_create(None).expect("bm header");
+    let header_layout = header
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            inside_border_horizontal_spacing: 0,
+            inside_border_vertical_spacing: 0,
+            cross_axis_alignment: AxisAlignment::CENTER,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("bm header layout");
+    let mut filter_view = View::from(&filter);
+    header.add_child_view(Some(&mut filter_view));
+    header_layout.set_flex_for_view(Some(&mut filter_view), 1);
+    let mut nb_view = View::from(&new_bookmark_button);
+    header.add_child_view(Some(&mut nb_view));
+    let mut nf_view = View::from(&new_folder_button);
+    header.add_child_view(Some(&mut nf_view));
+
+    let title_row = make_form_row("标题", &title_field);
+    let url_row = make_form_row("网址", &url_field);
+    let folder_row = make_form_row("文件夹", &folder_field);
+
+    let actions = panel_create(None).expect("bm actions");
+    actions
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            inside_border_horizontal_spacing: 0,
+            inside_border_vertical_spacing: 0,
+            cross_axis_alignment: AxisAlignment::CENTER,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("bm actions layout");
+    for button in [&save_button, &delete_button] {
+        let mut v = View::from(button);
+        actions.add_child_view(Some(&mut v));
+    }
+
+    let root = panel_create(None).expect("bm root");
+    let root_layout = root
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 0,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            between_child_spacing: 6,
+            inside_border_horizontal_spacing: 12,
+            inside_border_vertical_spacing: 10,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("bm root layout");
+    let mut header_view = View::from(&header);
+    root.add_child_view(Some(&mut header_view));
+    let mut scroll_view_v = View::from(&scroll);
+    root.add_child_view(Some(&mut scroll_view_v));
+    root_layout.set_flex_for_view(Some(&mut scroll_view_v), 1);
+    for row in [&title_row, &url_row, &folder_row] {
+        let mut v = View::from(row);
+        root.add_child_view(Some(&mut v));
+    }
+    let mut actions_view = View::from(&actions);
+    root.add_child_view(Some(&mut actions_view));
+    let mut status_view = View::from(&status);
+    root.add_child_view(Some(&mut status_view));
+
+    BM_UI.with(|cell| {
+        *cell.borrow_mut() = Some(BookmarkUi {
+            window: None,
+            filter: filter.clone(),
+            list: list.clone(),
+            title: title_field.clone(),
+            url: url_field.clone(),
+            folder: folder_field.clone(),
+            status: status.clone(),
+            selected: None,
+            pending_new: BmNew::None,
+        });
+    });
+
+    let mut delegate = RmbBmWindowDelegate::new(RefCell::new(Some(root)));
+    let win = window_create_top_level(Some(&mut delegate));
+    if let Some(w) = win {
+        BM_UI.with(|cell| {
+            if let Some(ui) = cell.borrow_mut().as_mut() {
+                ui.window = Some(w);
+            }
+        });
+        bm_rebuild_rows();
+        bm_apply_preset(preset);
+        dbg_ui!("[rmb-bm] manager opened");
+    }
+}
+
+fn close_bookmark_manager() {
+    let win = BM_UI.with(|cell| cell.borrow().as_ref().and_then(|u| u.window.clone()));
+    if let Some(w) = win {
+        if w.is_closed() == 0 {
+            w.close();
+        }
+    }
+}
+
+wrap_view_delegate! {
+    struct RmbScrollHostDelegate {}
+    impl ViewDelegate {}
+}
+
+wrap_textfield_delegate! {
+    struct RmbBmFilterDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 360, height: 32 }
+        }
+    }
+    impl TextfieldDelegate {
+        fn on_key_event(
+            &self,
+            _textfield: Option<&mut Textfield>,
+            event: Option<&KeyEvent>,
+        ) -> i32 {
+            if let Some(ev) = event {
+                if ev.type_ == KeyEventType::KEYDOWN || ev.type_ == KeyEventType::KEYUP {
+                    bm_rebuild_rows();
+                }
+            }
+            0
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct RmbBmFieldDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 460, height: 32 }
+        }
+    }
+    impl TextfieldDelegate {
+        fn on_key_event(
+            &self,
+            _textfield: Option<&mut Textfield>,
+            event: Option<&KeyEvent>,
+        ) -> i32 {
+            if let Some(ev) = event {
+                let down = ev.type_ == KeyEventType::KEYDOWN || ev.type_ == KeyEventType::RAWKEYDOWN;
+                if down && ev.windows_key_code == 13 {
+                    let mut task = RmbBmSaveTask::new();
+                    post_task(ThreadId::UI, Some(&mut task));
+                    return 1;
+                }
+            }
+            0
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbBmSaveTask {}
+    impl Task {
+        fn execute(&self) {
+            bm_save();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBmRowButton {
+        row: BmRow,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 560, height: 28 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            bm_select(self.row.clone());
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBmSaveButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 96, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            bm_save();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBmDeleteButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 96, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            bm_delete();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBmNewBookmarkButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 116, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            bm_new(BmNew::Bookmark);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBmNewFolderButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 130, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            bm_new(BmNew::Folder);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBmStatusLabel {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 660, height: 24 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_window_delegate! {
+    struct RmbBmWindowDelegate {
+        root: RefCell<Option<Panel>>,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 760, height: 660 }
+        }
+    }
+    impl PanelDelegate {}
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(window) = window else {
+                return;
+            };
+            {
+                let root = self.root.borrow();
+                if let Some(root) = root.as_ref() {
+                    let mut view = View::from(root);
+                    window.add_child_view(Some(&mut view));
+                }
+            }
+            window.set_title(Some(&CefString::from("收藏夹管理")));
+            window.show();
+            window.center_window(Some(&Size { width: 760, height: 660 }));
+            BM_UI.with(|cell| {
+                if let Some(ui) = cell.borrow().as_ref() {
+                    ui.filter.request_focus();
+                }
+            });
+            bm_rebuild_rows();
+        }
+        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            BM_UI.with(|cell| {
+                cell.borrow_mut().take();
+            });
+            BM_ROWS.with(|cell| cell.borrow_mut().clear());
+            self.root.borrow_mut().take();
+            dbg_ui!("[rmb-bm] manager destroyed");
+        }
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbManagerOpenButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 112, height: 26 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            open_bookmark_manager(BmPreset::None);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Space UI (ego-style)
+//
+// Top-left shows only the active Space as "● Name ▾" in the Space's accent colour (like ego's
+// Space 1 pill). Clicking opens a menu: every Space (current one ticked), 新建 / 重命名 / 颜色 /
+// 删除. Names and colours persist in <profile>/spaces.json.
+
+const SPACE_MENU_BASE: i32 = 200; // ids 201..= are "switch to Space at index id-201"
+const SPACE_MENU_NEW: i32 = 250;
+const SPACE_MENU_RENAME: i32 = 251;
+const SPACE_MENU_DELETE: i32 = 252;
+const SPACE_MENU_COLOR_BASE: i32 = 260; // + preset colour index (0..6)
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SpaceDialogMode {
+    New,
+    Rename(u64),
+}
+
+struct SpaceDialogUi {
+    window: Option<Window>,
+    mode: SpaceDialogMode,
+    name: Textfield,
+    preview: LabelButton,
+    status: LabelButton,
+    pending_color: u32,
+}
+
+fn open_space_menu(menu_button: Option<&mut MenuButton>, _screen_point: Option<&Point>) {
+    let Some(button) = menu_button else {
+        return;
+    };
+    let Some((snapshot, active)) = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let snap: Vec<(usize, String, usize)> = ui
+            .spaces
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.name.clone(), s.tabs.len()))
+            .collect();
+        Some((snap, ui.active_space))
+    }) else {
+        return;
+    };
+    let mut delegate = RmbSpaceMenuDelegate::new();
+    let Some(mut model) = menu_model_create(Some(&mut delegate)) else {
+        return;
+    };
+    let keep = Rc::new(RefCell::new(Vec::<MenuModel>::new()));
+    for (idx, name, tabs) in &snapshot {
+        if *idx - active.min(*idx) > 40 {
+            continue;
+        }
+        let label = if *idx == active {
+            format!("✓  ● {name}  （{tabs} 个标签）")
+        } else {
+            format!("     ● {name}  （{tabs} 个标签）")
+        };
+        model.add_item(SPACE_MENU_BASE + 1 + *idx as i32, Some(&CefString::from(label.as_str())));
+    }
+    model.add_separator();
+    model.add_item(SPACE_MENU_NEW, Some(&CefString::from("＋ 新建空间…")));
+    model.add_item(SPACE_MENU_RENAME, Some(&CefString::from("✎ 重命名当前空间…")));
+    if let Some(sub) = model.add_sub_menu(0, Some(&CefString::from("🎨 空间颜色"))) {
+        for (ci, (_, cname)) in SPACE_COLORS.iter().enumerate() {
+            sub.add_item(
+                SPACE_MENU_COLOR_BASE + ci as i32,
+                Some(&CefString::from(format!("● {cname}").as_str())),
+            );
+        }
+        keep.borrow_mut().push(sub.clone());
+    }
+    if snapshot.len() > 1 {
+        model.add_item(SPACE_MENU_DELETE, Some(&CefString::from("🗑 删除当前空间")));
+    }
+    keep.borrow_mut().push(model.clone());
+    MENU_KEEP.with(|cell| {
+        *cell.borrow_mut() = std::mem::take(&mut *keep.borrow_mut());
+    });
+    let bounds = View::from(&*button).bounds_in_screen();
+    let anchor = Point {
+        x: bounds.x,
+        y: bounds.y + bounds.height + 2,
+    };
+    dbg_ui!(
+        "[rmb-space] open menu spaces={} active={} anchor=({},{})",
+        snapshot.len(),
+        active,
+        anchor.x,
+        anchor.y
+    );
+    button.show_menu(Some(&mut model), Some(&anchor), MenuAnchorPosition::TOPLEFT);
+}
+
+wrap_menu_model_delegate! {
+    struct RmbSpaceMenuDelegate {}
+    impl MenuModelDelegate {
+        fn execute_command(
+            &self,
+            _menu_model: Option<&mut MenuModel>,
+            command_id: i32,
+            _event_flags: EventFlags,
+        ) {
+            dbg_ui!("[rmb-space] menu command={command_id}");
+            match command_id {
+                SPACE_MENU_NEW => open_space_dialog(SpaceDialogMode::New),
+                SPACE_MENU_RENAME => {
+                    let id = UI.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .and_then(|ui| ui.active_space_ref().map(|s| s.id))
+                    });
+                    if let Some(id) = id {
+                        open_space_dialog(SpaceDialogMode::Rename(id));
+                    }
+                }
+                SPACE_MENU_DELETE => {
+                    let mut task = RmbRemoveSpaceTask::new();
+                    post_task(ThreadId::UI, Some(&mut task));
+                }
+                id if id >= SPACE_MENU_COLOR_BASE && id < SPACE_MENU_COLOR_BASE + SPACE_COLORS.len() as i32 => {
+                    set_active_space_color((id - SPACE_MENU_COLOR_BASE) as usize);
+                }
+                id if id > SPACE_MENU_BASE && id < SPACE_MENU_NEW => {
+                    switch_space_index((id - SPACE_MENU_BASE - 1) as usize);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+wrap_menu_button_delegate! {
+    struct RmbSpaceMenuButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 132, height: 24 }
+        }
+    }
+    impl ButtonDelegate {}
+    impl MenuButtonDelegate {
+        fn on_menu_button_pressed(
+            &self,
+            menu_button: Option<&mut MenuButton>,
+            screen_point: Option<&Point>,
+            _button_pressed_lock: Option<&mut MenuButtonPressedLock>,
+        ) {
+            open_space_menu(menu_button, screen_point);
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbRemoveSpaceTask {}
+    impl Task {
+        fn execute(&self) {
+            remove_active_space_now();
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbAddSpaceNamedTask {
+        name: String,
+        color: u32,
+    }
+    impl Task {
+        fn execute(&self) {
+            add_space_now_named(self.name.clone(), self.color);
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbSpaceDialogSaveTask {}
+    impl Task {
+        fn execute(&self) {
+            space_dialog_save();
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbSpaceDialogCloseTask {}
+    impl Task {
+        fn execute(&self) {
+            space_dialog_close_now();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbSpacePreviewLabel {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 190, height: 30 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_button_delegate! {
+    struct RmbSpaceColorButton {
+        idx: usize,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 34, height: 30 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            space_dialog_pick_color(self.idx);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbSpaceSaveButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 96, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            let mut task = RmbSpaceDialogSaveTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbSpaceCancelButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 96, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            let mut task = RmbSpaceDialogCloseTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct RmbSpaceNameDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 380, height: 34 }
+        }
+    }
+    impl TextfieldDelegate {
+        fn on_key_event(
+            &self,
+            _textfield: Option<&mut Textfield>,
+            event: Option<&KeyEvent>,
+        ) -> i32 {
+            if let Some(ev) = event {
+                let down = ev.type_ == KeyEventType::KEYDOWN || ev.type_ == KeyEventType::RAWKEYDOWN;
+                if down && ev.windows_key_code == 13 {
+                    let mut task = RmbSpaceDialogSaveTask::new();
+                    post_task(ThreadId::UI, Some(&mut task));
+                    return 1;
+                }
+            }
+            0
+        }
+    }
+}
+
+fn space_dialog_set_preview(ui: &SpaceDialogUi) {
+    let cname = SPACE_COLORS
+        .iter()
+        .find(|(c, _)| *c == ui.pending_color)
+        .map(|(_, n)| *n)
+        .unwrap_or("自定义");
+    ui.preview
+        .set_text(Some(&CefString::from(format!("● 颜色：{cname}").as_str())));
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        ui.preview.set_text_color(state, ui.pending_color);
+    }
+}
+
+fn space_dialog_pick_color(idx: usize) {
+    let Some((color, _)) = SPACE_COLORS.get(idx) else {
+        return;
+    };
+    SPACE_DIALOG.with(|cell| {
+        if let Some(ui) = cell.borrow_mut().as_mut() {
+            ui.pending_color = *color;
+            space_dialog_set_preview(ui);
+        }
+    });
+}
+
+fn open_space_dialog(mode: SpaceDialogMode) {
+    // Pre-fill values from the current state of the Spaces.
+    let (name_text, color, next_name) = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return (String::new(), SPACE_COLORS[0].0, "Space 1".to_string());
+        };
+        let next_name = format!("Space {}", ui.next_space_id + 1);
+        match mode {
+            SpaceDialogMode::New => {
+                let color = SPACE_COLORS[ui.spaces.len() % SPACE_COLORS.len()].0;
+                (next_name.clone(), color, next_name)
+            }
+            SpaceDialogMode::Rename(id) => ui
+                .spaces
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s.name.clone(), s.color, next_name.clone()))
+                .unwrap_or((next_name.clone(), SPACE_COLORS[0].0, next_name)),
+        }
+    });
+
+    let existing = SPACE_DIALOG.with(|cell| cell.borrow().as_ref().map(|u| u.window.clone()));
+    if let Some(win) = existing.flatten() {
+        if win.is_closed() == 0 {
+            SPACE_DIALOG.with(|cell| {
+                if let Some(ui) = cell.borrow_mut().as_mut() {
+                    ui.mode = mode;
+                    ui.name.set_text(Some(&CefString::from(name_text.as_str())));
+                    ui.pending_color = color;
+                    space_dialog_set_preview(ui);
+                    set_label_text(&ui.status, "");
+                }
+            });
+            let title = match mode {
+                SpaceDialogMode::New => "新建空间",
+                SpaceDialogMode::Rename(_) => "重命名空间",
+            };
+            win.set_title(Some(&CefString::from(title)));
+            win.show();
+            win.activate();
+            SPACE_DIALOG.with(|cell| {
+                if let Some(ui) = cell.borrow().as_ref() {
+                    ui.name.request_focus();
+                    ui.name.select_all(1);
+                }
+            });
+            return;
+        }
+    }
+
+    let mut name_delegate = RmbSpaceNameDelegate::new();
+    let name_field = textfield_create(Some(&mut name_delegate)).expect("space name");
+    name_field.set_placeholder_text(Some(&CefString::from(next_name.as_str())));
+    name_field.set_text(Some(&CefString::from(name_text.as_str())));
+
+    let mut preview_delegate = RmbSpacePreviewLabel::new();
+    let preview = label_button_create(Some(&mut preview_delegate), Some(&CefString::from("●")))
+        .expect("space preview");
+    preview.set_horizontal_alignment(HorizontalAlignment::LEFT);
+
+    let mut save_delegate = RmbSpaceSaveButton::new();
+    let save_button =
+        label_button_create(Some(&mut save_delegate), Some(&CefString::from("保存")))
+            .expect("space save");
+    save_button.set_tooltip_text(Some(&CefString::from("保存（回车同效）")));
+    let mut cancel_delegate = RmbSpaceCancelButton::new();
+    let cancel_button =
+        label_button_create(Some(&mut cancel_delegate), Some(&CefString::from("取消")))
+            .expect("space cancel");
+
+    let mut status_delegate = RmbBmStatusLabel::new();
+    let status = label_button_create(Some(&mut status_delegate), Some(&CefString::from("")))
+        .expect("space status");
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        status.set_text_color(state, COLOR_TEXT_INACTIVE);
+    }
+
+    // Colour swatches row
+    let colors_row = panel_create(None).expect("space colors row");
+    colors_row
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 4,
+            inside_border_horizontal_spacing: 0,
+            inside_border_vertical_spacing: 0,
+            cross_axis_alignment: AxisAlignment::CENTER,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("space colors layout");
+    let mut preview_view = View::from(&preview);
+    colors_row.add_child_view(Some(&mut preview_view));
+    for (ci, (c, _)) in SPACE_COLORS.iter().enumerate() {
+        let mut del = RmbSpaceColorButton::new(ci);
+        if let Some(b) =
+            label_button_create(Some(&mut del), Some(&CefString::from("●")))
+        {
+            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                b.set_text_color(state, *c);
+            }
+            let cname = SPACE_COLORS[ci].1;
+            b.set_tooltip_text(Some(&CefString::from(format!("{cname}（点此选用）").as_str())));
+            let mut v = View::from(&b);
+            colors_row.add_child_view(Some(&mut v));
+        }
+    }
+
+    let actions = panel_create(None).expect("space actions");
+    actions
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            inside_border_horizontal_spacing: 0,
+            inside_border_vertical_spacing: 0,
+            cross_axis_alignment: AxisAlignment::CENTER,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("space actions layout");
+    for b in [&save_button, &cancel_button] {
+        let mut v = View::from(b);
+        actions.add_child_view(Some(&mut v));
+    }
+
+    let mut hint_delegate = RmbBmStatusLabel::new();
+    let hint = label_button_create(Some(&mut hint_delegate), Some(&CefString::from("给空间起个名字。每个空间都有独立的标签页、登录状态、缓存。")))
+        .expect("space hint");
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        hint.set_text_color(state, COLOR_TEXT_INACTIVE);
+    }
+
+    let root = panel_create(None).expect("space dialog root");
+    root.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        between_child_spacing: 10,
+        inside_border_horizontal_spacing: 16,
+        inside_border_vertical_spacing: 14,
+        default_flex: 0,
+        ..Default::default()
+    }))
+    .expect("space dialog layout");
+    for v in [
+        View::from(&hint),
+        View::from(&name_field),
+        View::from(&colors_row),
+    ] {
+        let mut v = v;
+        root.add_child_view(Some(&mut v));
+    }
+    let mut actions_view = View::from(&actions);
+    root.add_child_view(Some(&mut actions_view));
+    let mut status_view = View::from(&status);
+    root.add_child_view(Some(&mut status_view));
+
+    SPACE_DIALOG.with(|cell| {
+        *cell.borrow_mut() = Some(SpaceDialogUi {
+            window: None,
+            mode,
+            name: name_field.clone(),
+            preview: preview.clone(),
+            status: status.clone(),
+            pending_color: color,
+        });
+        if let Some(ui) = cell.borrow_mut().as_mut() {
+            space_dialog_set_preview(ui);
+        }
+    });
+
+    let mut delegate = RmbSpaceDialogWindowDelegate::new(RefCell::new(Some(root)));
+    let win = window_create_top_level(Some(&mut delegate));
+    if let Some(w) = win {
+        let title = match mode {
+            SpaceDialogMode::New => "新建空间",
+            SpaceDialogMode::Rename(_) => "重命名空间",
+        };
+        w.set_title(Some(&CefString::from(title)));
+        SPACE_DIALOG.with(|cell| {
+            if let Some(ui) = cell.borrow_mut().as_mut() {
+                ui.window = Some(w.clone());
+            }
+        });
+        dbg_ui!("[rmb-space] dialog opened mode={:?}", mode);
+    }
+}
+
+fn space_dialog_close_now() {
+    let win = SPACE_DIALOG.with(|cell| cell.borrow().as_ref().and_then(|u| u.window.clone()));
+    if let Some(w) = win {
+        if w.is_closed() == 0 {
+            w.close();
+        }
+    }
+}
+
+/// Recolour the active Space (menu "🎨 空间颜色" → swatch) and persist it.
+fn set_active_space_color(ci: usize) {
+    let Some((color, cname)) = SPACE_COLORS.get(ci) else {
+        return;
+    };
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        let idx = ui.active_space.min(ui.spaces.len().saturating_sub(1));
+        let Some(space) = ui.spaces.get_mut(idx) else {
+            return;
+        };
+        space.color = *color;
+        let name = space.name.clone();
+        save_spaces(ui);
+        update_space_button(ui);
+        dbg_ui!("[rmb-space] colour {cname} for space {name}");
+    });
+}
+
+fn space_dialog_set_status(text: &str) {    SPACE_DIALOG.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            set_label_text(&ui.status, text);
+        }
+    });
+}
+
+fn space_dialog_save() {
+    let Some((mode, name, color)) = SPACE_DIALOG.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        Some((
+            ui.mode,
+            CefString::from(&ui.name.text()).to_string(),
+            ui.pending_color,
+        ))
+    }) else {
+        return;
+    };
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        space_dialog_set_status("⚠ 请输入空间名称");
+        return;
+    }
+    if name.chars().count() > 24 {
+        space_dialog_set_status("⚠ 名称太长了，最多 24 个字");
+        return;
+    }
+    match mode {
+        SpaceDialogMode::New => {
+            let mut task = RmbAddSpaceNamedTask::new(name, color);
+            post_task(ThreadId::UI, Some(&mut task));
+            space_dialog_close_now();
+        }
+        SpaceDialogMode::Rename(id) => {
+            let ok = UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(ui) = borrow.as_mut() else {
+                    return false;
+                };
+                let Some(space) = ui.spaces.iter_mut().find(|s| s.id == id) else {
+                    return false;
+                };
+                space.name = name;
+                space.color = color;
+                save_spaces(ui);
+                update_space_button(ui);
+                true
+            });
+            if ok {
+                dbg_ui!("[rmb-space] renamed space id={id}");
+                space_dialog_close_now();
+            } else {
+                space_dialog_set_status("⚠ 空间不存在（可能已被删除）");
+            }
+        }
+    }
+}
+
+wrap_window_delegate! {
+    struct RmbSpaceDialogWindowDelegate {
+        root: RefCell<Option<Panel>>,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 460, height: 250 }
+        }
+    }
+    impl PanelDelegate {}
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(window) = window else {
+                return;
+            };
+            {
+                let root = self.root.borrow();
+                if let Some(root) = root.as_ref() {
+                    let mut view = View::from(root);
+                    window.add_child_view(Some(&mut view));
+                }
+            }
+            window.show();
+            window.center_window(Some(&Size { width: 460, height: 250 }));
+            SPACE_DIALOG.with(|cell| {
+                if let Some(ui) = cell.borrow().as_ref() {
+                    ui.name.request_focus();
+                    ui.name.select_all(1);
+                }
+            });
+        }
+        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            SPACE_DIALOG.with(|cell| {
+                cell.borrow_mut().take();
+            });
+            self.root.borrow_mut().take();
+            dbg_ui!("[rmb-space] dialog destroyed");
+        }
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+    }
+}
+
+fn close_space_dialog() {
+    let win = SPACE_DIALOG.with(|cell| cell.borrow().as_ref().and_then(|u| u.window.clone()));
+    if let Some(w) = win {
+        if w.is_closed() == 0 {
+            w.close();
+        }
+    }
 }
 
 /// Debug-only geometry dump of main-window hit targets (consumed by UI tests).
@@ -1040,16 +2760,19 @@ fn schedule_bookmarks_refresh() {
 }
 
 fn toggle_bookmark_active() {
+    dbg_ui!("[rmb-bm] toggle_bookmark_active");
     let changed = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ui) = borrow.as_mut() else {
             return false;
         };
         let Some(tab) = ui.active_tab() else {
+            dbg_ui!("[rmb-bm] toggle: no active tab");
             return false;
         };
         let (url, title) = (tab.url.clone(), tab.title.clone());
         if !bookmarks::is_bookmarkable(&url) {
+            dbg_ui!("[rmb-bm] toggle: not bookmarkable url={url}");
             return false;
         }
         bookmarks::toggle(&mut ui.bookmarks, &title, &url);
@@ -1072,10 +2795,17 @@ fn remove_bookmark(url: &str) {
         let Some(ui) = borrow.as_mut() else {
             return;
         };
-        if bookmarks::remove(&mut ui.bookmarks, url) {
-            bookmarks::save(&ui.profile_dir, &ui.bookmarks);
-            update_star(ui);
-            dbg_ui!("[rmb-bm] removed url={url} count={}", ui.bookmarks.len());
+        let idx = bookmarks::local_position(&ui.bookmarks, url)
+            .or_else(|| bookmarks::position(&ui.bookmarks, url));
+        if let Some(idx) = idx {
+            let mut meta = ui.bookmarks_meta.clone();
+            if bookmarks::remove_at(&mut ui.bookmarks, &mut meta, idx).is_some() {
+                ui.bookmarks_meta = meta;
+                bookmarks::save(&ui.profile_dir, &ui.bookmarks);
+                bookmarks::save_meta(&ui.profile_dir, &ui.bookmarks_meta);
+                update_star(ui);
+                dbg_ui!("[rmb-bm] removed url={url} count={}", ui.bookmarks.len());
+            }
         }
     });
     schedule_bookmarks_refresh();
@@ -1155,6 +2885,7 @@ wrap_menu_button_delegate! {
 wrap_menu_model_delegate! {
     struct RmbBookmarkMenuDelegate {
         urls: Rc<RefCell<Vec<String>>>,
+        folder: String,
     }
     impl MenuModelDelegate {
         fn execute_command(
@@ -1163,6 +2894,25 @@ wrap_menu_model_delegate! {
             command_id: i32,
             _event_flags: EventFlags,
         ) {
+            match command_id {
+                BM_CMD_NEW_BOOKMARK => {
+                    open_bookmark_manager(BmPreset::NewBookmark {
+                        folder: self.folder.clone(),
+                    });
+                    return;
+                }
+                BM_CMD_NEW_FOLDER => {
+                    open_bookmark_manager(BmPreset::NewFolder {
+                        parent: self.folder.clone(),
+                    });
+                    return;
+                }
+                BM_CMD_MANAGE => {
+                    open_bookmark_manager(BmPreset::SelectFolder(self.folder.clone()));
+                    return;
+                }
+                _ => {}
+            }
             if command_id <= 0 {
                 return;
             }
@@ -1201,6 +2951,7 @@ wrap_button_delegate! {
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            dbg_ui!("[rmb-bm] star pressed");
             toggle_bookmark_active();
         }
     }
@@ -1431,6 +3182,7 @@ fn show_tab_in_content(ui: &mut UiHandles, id: Option<u64>) {
         .unwrap_or(stored_url);
     ui.address
         .set_text(Some(&CefString::from(visible_url(&shown_url))));
+    update_star(ui);
     if let Some(window) = ui.any_window() {
         if !title.is_empty() {
             window.set_title(Some(&CefString::from(title.as_str())));
@@ -1494,6 +3246,22 @@ fn switch_space_now(id: u64) {
 }
 
 fn add_space_now() {
+    let (name, color) = UI.with(|cell| {
+        let borrow = cell.borrow();
+        borrow
+            .as_ref()
+            .map(|ui| {
+                (
+                    format!("Space {}", ui.next_space_id + 1),
+                    SPACE_COLORS[ui.spaces.len() % SPACE_COLORS.len()].0,
+                )
+            })
+            .unwrap_or_else(|| ("Space 1".to_string(), SPACE_COLORS[0].0))
+    });
+    add_space_now_named(name, color);
+}
+
+fn add_space_now_named(name: String, color: u32) {
     let created = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ui) = borrow.as_mut() else {
@@ -1501,32 +3269,84 @@ fn add_space_now() {
         };
         ui.next_space_id += 1;
         let id = ui.next_space_id;
-        let name = format!("Space {id}");
-        let mut delegate = RmbSpaceChipButton::new(id);
-        let Some(chip) =
-            label_button_create(Some(&mut delegate), Some(&CefString::from(name.as_str())))
-        else {
-            return false;
-        };
-        let tip = format!("{name}: isolated cookies, storage and cache");
-        chip.set_tooltip_text(Some(&CefString::from(tip.as_str())));
         let context = create_space_context(&ui.profile_dir, id);
+        dbg_ui!("[rmb-space] add space id={id} name={name} color={color:08x}");
         ui.spaces.push(SpaceState {
             id,
-            chip,
+            name,
+            color,
             tabs: Vec::new(),
             active_id: None,
             context,
         });
-        rebuild_space_bar(ui);
         ui.active_space = ui.spaces.len() - 1;
+        save_spaces(ui);
         rebuild_tab_bar(ui);
         update_tab_styles(ui);
         true
     });
-    dbg_ui!("[rmb-space] add space created={created}");
     if created {
         open_new_tab("about:blank");
+    }
+}
+
+/// Close every browser of the active Space and drop the Space (menu "🗑 删除当前空间").
+fn remove_active_space_now() {
+    struct Closing {
+        browsers: Vec<(Option<Browser>, BrowserView)>,
+    }
+    let outcome: Option<(Closing, String, bool)> = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return None;
+        };
+        if ui.spaces.len() <= 1 {
+            dbg_ui!("[rmb-space] delete refused: only one space");
+            return None;
+        }
+        let idx = ui.active_space.min(ui.spaces.len() - 1);
+        let removed = ui.spaces.remove(idx);
+        let new_idx = idx.min(ui.spaces.len() - 1);
+        ui.active_space = new_idx;
+        // Detach the shown browser view if it belonged to the removed Space.
+        if let Some(shown) = ui.shown_tab {
+            if let Some(t) = removed.tabs.iter().find(|t| t.id == shown) {
+                let mut bv = View::from(&t.browser_view);
+                ui.content.remove_child_view(Some(&mut bv));
+            }
+            ui.shown_tab = None;
+        }
+        let mut browsers = Vec::new();
+        for t in removed.tabs.iter() {
+            browsers.push((t.browser_view.browser(), t.browser_view.clone()));
+        }
+        let name = ui.active_space_ref().map(|s| s.name.clone()).unwrap_or_default();
+        rebuild_tab_bar(ui);
+        update_tab_styles(ui);
+        save_spaces(ui);
+        let active = ui.active_space_ref().and_then(|s| s.active_id);
+        show_tab_in_content(ui, active);
+        let need_tab = active.is_none();
+        dbg_ui!(
+            "[rmb-space] removed space idx={idx} closed_tabs={} now={name} need_tab={need_tab}",
+            browsers.len()
+        );
+        Some((Closing { browsers }, name, need_tab))
+    });
+    if let Some((closing, _name, need_tab)) = outcome {
+        // Close browsers only after the UI borrow is released (close callbacks re-enter UI).
+        for (browser, _view) in closing.browsers.iter() {
+            let Some(host) = browser.as_ref().and_then(|b| b.host()) else {
+                continue;
+            };
+            if host.try_close_browser() == 0 {
+                host.close_browser(1);
+            }
+        }
+        drop(closing);
+        if need_tab {
+            open_new_tab("about:blank");
+        }
     }
 }
 
@@ -1897,22 +3717,6 @@ wrap_button_delegate! {
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             open_new_tab("about:blank");
-        }
-    }
-}
-
-wrap_button_delegate! {
-    struct RmbSpaceChipButton {
-        space_id: u64,
-    }
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 80, height: 24 }
-        }
-    }
-    impl ButtonDelegate {
-        fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            switch_space(self.space_id);
         }
     }
 }
@@ -2969,9 +4773,11 @@ wrap_window_delegate! {
 
         fn on_window_closing(&self, _window: Option<&mut Window>) {
             if self.root.borrow().is_some() {
-                // Main window is going away; close the vault window and stop tab bookkeeping
+                // Main window is going away; close helper windows and stop tab bookkeeping
                 // before CEF tears browsers down.
                 close_vault_window();
+                close_bookmark_manager();
+                close_space_dialog();
                 UI.with(|ui| {
                     ui.borrow_mut().take();
                 });
@@ -3437,17 +5243,24 @@ wrap_browser_process_handler! {
                     ..Default::default()
                 }))
                 .expect("toolbar box layout");
+            toolbar.set_background_color(COLOR_TOOLBAR);
             for button in [&back, &forward, &reload] {
-                let mut v = View::from(button);
-                toolbar.add_child_view(Some(&mut v));
+                if let Some(chip) = make_tool_chip(View::from(button)) {
+                    let mut cv = View::from(&chip);
+                    toolbar.add_child_view(Some(&mut cv));
+                }
             }
             let mut address_view = View::from(&address);
             toolbar.add_child_view(Some(&mut address_view));
             toolbar_layout.set_flex_for_view(Some(&mut address_view), 1);
-            let mut star_view = View::from(&star_button);
-            toolbar.add_child_view(Some(&mut star_view));
-            let mut key_view = View::from(&key_button);
-            toolbar.add_child_view(Some(&mut key_view));
+            if let Some(chip) = make_tool_chip(View::from(&star_button)) {
+                let mut cv = View::from(&chip);
+                toolbar.add_child_view(Some(&mut cv));
+            }
+            if let Some(chip) = make_tool_chip(View::from(&key_button)) {
+                let mut cv = View::from(&chip);
+                toolbar.add_child_view(Some(&mut cv));
+            }
 
             let profile_dir = {
                 let exe_dir = std::env::current_exe()
@@ -3459,14 +5272,14 @@ wrap_browser_process_handler! {
                     .unwrap_or_else(|_| exe_dir.join("rmb-shell-data"))
             };
 
-            // --- space bar: one chip per isolated Space + "+" ---
+            // --- space bar: ego-style active Space button ("● Space 1 ▾") + quick "+" ---
             let space_bar = panel_create(None).expect("create space bar panel");
             space_bar.set_background_color(COLOR_SPACE_BAR);
             space_bar
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
-                    between_child_spacing: 2,
-                    inside_border_horizontal_spacing: 6,
+                    between_child_spacing: 6,
+                    inside_border_horizontal_spacing: 8,
                     inside_border_vertical_spacing: 3,
                     cross_axis_alignment: AxisAlignment::CENTER,
                     default_flex: 0,
@@ -3480,19 +5293,14 @@ wrap_browser_process_handler! {
             )
             .expect("create new space button");
             space_plus_button
-                .set_tooltip_text(Some(&CefString::from("New Space (Ctrl+Shift+N)")));
+                .set_tooltip_text(Some(&CefString::from("新建空间 (Ctrl+Shift+N)")));
 
-            // First space (Space 1) with its own isolated request context.
-            let mut first_chip_delegate = RmbSpaceChipButton::new(1);
-            let first_chip = label_button_create(
-                Some(&mut first_chip_delegate),
-                Some(&CefString::from("Space 1")),
+            let mut space_button_delegate = RmbSpaceMenuButton::new();
+            let space_button = menu_button_create(
+                Some(&mut space_button_delegate),
+                Some(&CefString::from("● Space 1  ▾")),
             )
-            .expect("create space chip");
-            first_chip.set_tooltip_text(Some(&CefString::from(
-                "Space 1: isolated cookies, storage and cache",
-            )));
-            let first_context = create_space_context(&profile_dir, 1);
+            .expect("create space menu button");
 
             // --- tab bar ---
             let tab_bar = panel_create(None).expect("create tab bar panel");
@@ -3533,9 +5341,14 @@ wrap_browser_process_handler! {
             bookmarks_bar.set_visible(0);
             let saved_bookmarks = bookmarks::load(&profile_dir);
             let mut initial_bookmarks = saved_bookmarks.clone();
-            if let Some(n) = bookmarks::sync_from_edge(&mut initial_bookmarks) {
+            let mut initial_meta = bookmarks::load_meta(&profile_dir);
+            let meta_before = initial_meta.clone();
+            if let Some(n) = bookmarks::sync_from_edge(&mut initial_bookmarks, &mut initial_meta) {
                 if initial_bookmarks != saved_bookmarks {
                     bookmarks::save(&profile_dir, &initial_bookmarks);
+                }
+                if initial_meta != meta_before {
+                    bookmarks::save_meta(&profile_dir, &initial_meta);
                 }
                 dbg_ui!(
                     "[rmb-bm] startup edge sync entries={n} total={}",
@@ -3554,10 +5367,28 @@ wrap_browser_process_handler! {
                 }))
                 .expect("content box layout");
 
+            // --- spaces: restore saved names/colours (or start with Space 1) ---
+            let saved_spaces = load_saved_spaces(&profile_dir);
+            let mut spaces: Vec<SpaceState> = Vec::new();
+            let mut next_space_id = 1u64;
+            for s in &saved_spaces {
+                next_space_id = next_space_id.max(s.id);
+                let context = create_space_context(&profile_dir, s.id);
+                spaces.push(SpaceState {
+                    id: s.id,
+                    name: s.name.clone(),
+                    color: s.color,
+                    tabs: Vec::new(),
+                    active_id: None,
+                    context,
+                });
+            }
+
             // Publish handles before the first tab is created.
             UI.with(|cell| {
                 *cell.borrow_mut() = Some(UiHandles {
                     space_bar: space_bar.clone(),
+                    space_button: space_button.clone(),
                     tab_bar: tab_bar.clone(),
                     content: content.clone(),
                     content_layout,
@@ -3566,19 +5397,14 @@ wrap_browser_process_handler! {
                     key_button: key_button.clone(),
                     bookmarks_bar: bookmarks_bar.clone(),
                     bookmarks: initial_bookmarks,
+                    bookmarks_meta: initial_meta,
                     plus_button: new_tab_button.clone(),
                     space_plus_button: space_plus_button.clone(),
-                    spaces: vec![SpaceState {
-                        id: 1,
-                        chip: first_chip.clone(),
-                        tabs: Vec::new(),
-                        active_id: None,
-                        context: first_context,
-                    }],
+                    spaces,
                     active_space: 0,
                     shown_tab: None,
                     next_tab_id: 0,
-                    next_space_id: 1,
+                    next_space_id,
                     profile_dir,
                 });
             });
@@ -3703,6 +5529,7 @@ fn main() {
         start_control_server(control_port);
         start_control_poller();
     }
+    start_hover_poller();
 
     run_message_loop();
     // Drop UI-thread CEF handles before shutting CEF down.

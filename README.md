@@ -2,7 +2,7 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。**P2** 已落地书签（星标 + 书签栏）与加密密码库（独立管理窗口 + 登录页自动填充）。**P3** 已补齐 MCP 工具：键盘按键、Cookie 读写、JS 对话框（alert/confirm/prompt）处理、文件下载等待与列出，以及 `target=_blank` / `window.open` 弹窗标签的自动发现与关闭。**P4** 已落地文件上传（`browser_upload` + `browser_act` 的 `upload` 步骤）与网络控制（`browser_network`：屏蔽、mock、附加请求头、离线、请求日志）。**P5** 已落地「用户接手」：`rmb-shell` 被 MCP 驱动时，窗口右下角出现 `AI 正在控制浏览器 · 接手` 浮层，用户点「接手」后 AI 的工具调用立即被拒绝（`user_takeover`），再点「交还 AI」恢复。扩展能力 CEF 暂不支持，留作后续。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 ✓ / 密码库 ✓ → P3 按键 ✓ / Cookie ✓ / 对话框 ✓ / 下载 ✓ → P4 上传 ✓ / 网络控制 ✓ → P5 用户接手 ✓ → 扩展（待评估）。
+> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。**P2** 已落地书签（星标 + 书签栏）与加密密码库（独立管理窗口 + 登录页自动填充）。**P3** 已补齐 MCP 工具：键盘按键、Cookie 读写、JS 对话框（alert/confirm/prompt）处理、文件下载等待与列出，以及 `target=_blank` / `window.open` 弹窗标签的自动发现与关闭。**P4** 已落地文件上传（`browser_upload` + `browser_act` 的 `upload` 步骤）与网络控制（`browser_network`：屏蔽、mock、附加请求头、离线、请求日志）。**P5** 已落地「用户接手」：`rmb-shell` 被 MCP 驱动时，窗口右下角出现原生 Win32 胶囊 `AI 正在控制浏览器 · 接手`，用户点「接手」后 AI 的工具调用立即被拒绝（`user_takeover`），再点「交还 AI」恢复。**UI 体验**：Space 栏改为 ego 风格（左上只显示当前空间的 `● 名称 ▾`，点开菜单可切换 / 新建 / 重命名 / 换色 / 删除空间，名称与颜色持久化到 `spaces.json`）；书签栏与工具栏按钮有悬停 / 按下反馈、文件夹菜单与芯片左对齐；新增 360 风格的「收藏夹管理」窗口（新建书签、新建文件夹、重命名、改网址、移动到文件夹、删除；改过的条目与删除标记在 Edge 同步后保留）。扩展能力 CEF 暂不支持，留作后续。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 ✓ / 密码库 ✓ → P3 按键 ✓ / Cookie ✓ / 对话框 ✓ / 下载 ✓ → P4 上传 ✓ / 网络控制 ✓ → P5 用户接手 ✓ → 扩展（待评估）。
 >
 > 仓库：<https://github.com/landline909/rust-mcp-browser>
 
@@ -42,7 +42,7 @@
 
 ### 用户接手（P5）
 
-- **浮层**：`rmb-shell` 主窗口右下角有一枚浮层（CEF `add_overlay_view`，`DOCKING_MODE_BOTTOM_RIGHT`）：AI 正在驱动浏览器时显示 `AI 正在控制浏览器 [接手]`；用户点「接手」后变为 `你已接手 · AI 已暂停 [交还 AI]`，整个浮层保持显示直到用户点「交还 AI」。空闲（10 秒无 AI 活动）后自动隐藏。
+- **胶囊**：`rmb-shell` 主窗口右下角有一枚原生 Win32 子窗口胶囊（`shell/src/pill.rs`，GDI 绘制，不再用 CEF overlay——overlay 会挡住地址栏等页面上的鼠标事件）：AI 正在驱动浏览器时显示 `AI 正在控制浏览器 [接手]`；用户点「接手」后变为 `你已接手 · AI 已暂停 [交还 AI]`，保持显示直到用户点「交还 AI」。空闲（10 秒无 AI 活动）后自动隐藏。
 - **控制端点**：`rmb-shell` 在 `127.0.0.1:9223` 起一个本地 HTTP 控制口（`RMB_CONTROL_PORT` 可改，设 `0` 关闭）：`GET /control/state` → `{busy,takenOver,tool}`、`POST /control/activity?tool=<name>`（AI 活跃租约 10s）、`POST /control/takeover`、`POST /control/resume`。
 - **MCP 侧**：每次工具调用先向控制口 `POST /control/activity` 续租并取回 `takenOver`；若为 `true`，工具直接返回 JSON-RPC 错误 `-32600 user_takeover: 用户已手动接手浏览器…`（不执行、不重试）。`browser_act` 在每一步执行前还会再 `GET /control/state` 检查一次，中途被接手会停在下一步之前。
 - **作用域**：仅附着模式（`RMB_CDP_PORT`/`RMB_CDP_WS` 指向 `rmb-shell`）有浮层；launch 模式（MCP 自己拉起 Edge/Chrome）没有控制口，调用直接放行。旧版壳没有控制口时同样放行（连接失败即忽略）。
@@ -61,11 +61,11 @@
 
 ## P1–P3：CEF 自研浏览器外壳（`shell/`）
 
-`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800），带后退 / 前进 / 刷新按钮和地址栏（回车导航，裸域名自动补 `https://`，无协议内容走搜索，Esc 恢复当前网址，地址栏跟随页面导航自动更新）；顶部是 Space 栏（每个 Space 一个标签芯片 + `+` 新建）和标签栏，支持 `+` 新建标签、点击标题切换、点 `×` 关闭（关闭当前标签自动切到相邻标签，关掉某个 Space 的最后一个标签会跳到其他还有页面的 Space，全部关完才退出），快捷键 Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+L / Ctrl+R / Ctrl+Shift+N（新 Space）/ Ctrl+1..9（切 Space），页面里 `target=_blank` / `window.open` 直接在标签栏新开标签（DevTools 才用独立窗口）；每个 Space 用独立的 CEF RequestContext，Cookie / localStorage / 缓存互不可见（落在 `<数据目录>/space-<id>` 独立 profile 里，重启后保留）。同时同步页面标题，并在 `127.0.0.1:9222` 暴露标准 CDP 接口。
+`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800），带后退 / 前进 / 刷新按钮和地址栏（回车导航，裸域名自动补 `https://`，无协议内容走搜索，Esc 恢复当前网址，地址栏跟随页面导航自动更新）；顶部是 Space 栏（ego 风格：左上只显示当前空间的 `● 名称 ▾` 彩色按钮 + `+` 快捷新建；点按钮弹出菜单：全部空间列表（当前项带 ✓）、`＋ 新建空间…`（可填名称并选 6 种颜色）、`✎ 重命名当前空间…`、`🎨 空间颜色`、`🗑 删除当前空间`；空间名称与颜色存 `<数据目录>/spaces.json`，重启恢复）和标签栏，支持 `+` 新建标签、点击标题切换、点 `×` 关闭（关闭当前标签自动切到相邻标签，关掉某个 Space 的最后一个标签会跳到其他还有页面的 Space，全部关完才退出），快捷键 Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+L / Ctrl+R / Ctrl+Shift+N（新 Space）/ Ctrl+1..9（切 Space），页面里 `target=_blank` / `window.open` 直接在标签栏新开标签（DevTools 才用独立窗口）；每个 Space 用独立的 CEF RequestContext，Cookie / localStorage / 缓存互不可见（落在 `<数据目录>/space-<id>` 独立 profile 里，重启后保留）。同时同步页面标题，并在 `127.0.0.1:9222` 暴露标准 CDP 接口。
 
 P2 能力：
 
-- **书签**：工具栏星标 `☆/★`（或 Ctrl+D）切换当前页书签——只增删本浏览器添加的书签芯片（点标题在当前标签打开、点 `×` 删除），存入 `<数据目录>/bookmarks.json`，所有 Space 共享、重启保留。**Edge 收藏夹同步**：启动时（以及点书签栏末尾 `⟳ 同步收藏夹` 时）读取 `%LOCALAPPDATA%\Microsoft\Edge\User Data\Default\Bookmarks` 的「收藏夹栏 / 其他收藏夹 / 移动收藏夹」，把目录树按 `folder = "360收藏夹/易分钱"` 拍平写入（`folder` 为空或缺失的是本浏览器本地书签）；每次同步用 Edge 当前内容整体替换带 `folder` 的条目、本地书签保留，按 文件夹+URL 去重，URL 仅保留 `http/https/ftp/file`。书签栏前部按顶层文件夹显示下拉芯片（当前：`▾ 360收藏夹`、`▾ 观客来`；共 198 条 / 18 个文件夹），点开为原生菜单：直接书签列在前面、子文件夹为子菜单（最多 3 层），点任意条目在当前标签打开。
+- **书签**：工具栏星标 `☆/★`（或 Ctrl+D）切换当前页书签——只增删本浏览器添加的书签芯片（点标题在当前标签打开、点 `×` 删除），存入 `<数据目录>/bookmarks.json`，所有 Space 共享、重启保留。**Edge 收藏夹同步**：启动时（以及点书签栏末尾 `⟳ 同步收藏夹` 时）读取 `%LOCALAPPDATA%\Microsoft\Edge\User Data\Default\Bookmarks` 的「收藏夹栏 / 其他收藏夹 / 移动收藏夹」，把目录树按 `folder = "360收藏夹/易分钱"` 拍平写入（`folder` 为空或缺失的是本浏览器本地书签）；每次同步用 Edge 当前内容刷新未改动的同步条目、本地书签保留，按 文件夹+URL 去重，URL 仅保留 `http/https/ftp/file`。书签栏前部按顶层文件夹显示下拉芯片（当前：`▾ 360收藏夹`、`▾ 观客来`；共 198 条 / 18 个文件夹），点开为原生菜单（与芯片左缘对齐）：顶部是 `＋ 在此文件夹新建书签…` / `＋ 新建子文件夹…` / `✎ 管理收藏夹…`，随后是直接书签与子文件夹子菜单（最多 3 层），点任意条目在当前标签打开。**收藏夹管理（360 风格）**：点书签栏末尾 `✎ 管理收藏夹` 打开独立窗口——左侧是可搜索的文件夹树（缩进、带数量）与书签列表（标题·文件夹·网址），右侧表单统一覆盖全部编辑：新建书签、新建文件夹（可嵌套）、重命名书签/文件夹、改网址、改「文件夹」即移动、删除书签/文件夹（连同其中书签）；点「保存」或在输入框按回车生效。改过/新建到文件夹的条目带 `edited: true`、删除的同步条目记入 `<数据目录>/bookmarks-meta.json` 的墓碑，Edge 再次同步时不会覆盖修改或让删除的条目复活；空文件夹也记在该文件里，重启后保留。
 - **密码库**：工具栏 `🔑` 打开独立密码库窗口：按站点/用户名过滤、点行载入表单、`Fill` 填入当前标签、`Del` 删除、`Save` 新增或更新。凭据整体用 AES-256-GCM 加密存于 `<数据目录>/vault.json`；随机 256 位主密钥用 Windows DPAPI（当前用户范围）包裹后存 `<数据目录>/vault.key`，换 Windows 用户或换机器无法解密，启动时静默解锁。
 - **自动填充**：http/https 页面加载完成时按域名匹配凭据（精确主机优先，其次父子域），注入脚本填用户名与密码并派发 `input`/`change` 事件，不覆盖用户已输入的密码；也可随时在密码库点 `Fill` 手动填入当前标签。
 
