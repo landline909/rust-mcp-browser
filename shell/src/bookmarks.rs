@@ -486,20 +486,75 @@ fn collect_edge_children(node: &serde_json::Value, path: &str, out: &mut Vec<Boo
     }
 }
 
+/// Parse a Chromium-style `Bookmarks` file (Edge / Chrome / 360 / Quark / Brave / …). Each
+/// returned bookmark carries the folder path inside that browser (`Some("")` = bar root).
+pub fn parse_chromium_bookmarks(json: &str) -> Option<Vec<Bookmark>> {
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
+    let roots = root.get("roots")?;
+    let mut out: Vec<Bookmark> = Vec::new();
+    // `bookmark_bar` is the favourites bar; `other` / `synced` hold "other favourites" and
+    // mobile favourites. `workspaces_v2` is not a bookmark tree.
+    for key in ["bookmark_bar", "other", "synced", "mobile"] {
+        if let Some(node) = roots.get(key) {
+            collect_edge_children(node, "", &mut out);
+        }
+    }
+    Some(out)
+}
+
+/// Import another browser's `Bookmarks` JSON into `list` under a top-level folder `<label>`
+/// (the browser's own folders are kept below it). URLs already present anywhere in the list are
+/// skipped, as are entries the user previously deleted (tombstones). Imported entries are
+/// marked `edited` so Edge's sync keeps them. Returns `(added, skipped)`.
+pub fn import_from_browser(
+    list: &mut Vec<Bookmark>,
+    meta: &mut Meta,
+    label: &str,
+    json: &str,
+) -> Option<(usize, usize)> {
+    let parsed = parse_chromium_bookmarks(json)?;
+    let label = label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    let mut known: HashSet<String> = list.iter().map(|b| normalize(&b.url).to_string()).collect();
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    for b in parsed {
+        if !known.insert(normalize(&b.url).to_string()) {
+            skipped += 1;
+            continue;
+        }
+        let sub = b.folder.as_deref().unwrap_or("");
+        let folder = if sub.is_empty() {
+            label.to_string()
+        } else {
+            format!("{label}/{sub}")
+        };
+        let Some(folder) = clean_folder(&folder) else {
+            skipped += 1;
+            continue;
+        };
+        if meta.deleted.contains(&norm_key(Some(&folder), &b.url)) {
+            skipped += 1;
+            continue;
+        }
+        list.push(Bookmark {
+            title: b.title,
+            url: b.url,
+            folder: Some(folder),
+            edited: true,
+        });
+        added += 1;
+    }
+    Some((added, skipped))
+}
+
 /// Parse Edge's `Bookmarks` JSON and refresh the Edge-synced part of `list`:
 /// untouched synced entries are replaced by Edge's current data (minus user-deleted tombstones);
 /// user-modified folder entries and local bookmarks are kept untouched.
 pub fn sync_from_edge_meta(list: &mut Vec<Bookmark>, meta: &mut Meta, json: &str) -> Option<usize> {
-    let root: serde_json::Value = serde_json::from_str(json).ok()?;
-    let roots = root.get("roots")?;
-    let mut synced: Vec<Bookmark> = Vec::new();
-    // Edge keeps favourites bar items in `bookmark_bar`; `other` and `synced` hold "other
-    // favourites" and mobile favourites. `workspaces_v2` is not a bookmark tree.
-    for key in ["bookmark_bar", "other", "synced"] {
-        if let Some(node) = roots.get(key) {
-            collect_edge_children(node, "", &mut synced);
-        }
-    }
+    let mut synced: Vec<Bookmark> = parse_chromium_bookmarks(json)?;
     // Drop exact duplicates (same folder + same URL) while keeping first occurrence order.
     let mut seen: HashSet<String> = HashSet::new();
     synced.retain(|b| {
@@ -743,5 +798,35 @@ mod tests {
         assert!(loaded.iter().any(|b| b.url == "https://docs.example/"));
         assert!(loaded.iter().any(|b| b.url == "https://local.example/"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_other_browser_under_its_own_folder() {
+        let mut list = vec![bm("Top", "https://top.example/", Some(""))];
+        let mut meta = Meta::default();
+        // "Top" already exists -> skipped; Docs + Sub are imported below the browser label.
+        let (added, skipped) = import_from_browser(&mut list, &mut meta, "360极速浏览器", EDGE).unwrap();
+        assert_eq!((added, skipped), (2, 1));
+        let imported: Vec<(&str, Option<&str>)> = list[1..]
+            .iter()
+            .map(|b| (b.title.as_str(), b.folder.as_deref()))
+            .collect();
+        assert_eq!(
+            imported,
+            vec![
+                ("Docs", Some("360极速浏览器/工作")),
+                ("Sub", Some("360极速浏览器/工作/子")),
+            ]
+        );
+        assert!(list[1].edited && list[2].edited);
+        // Re-importing is a no-op.
+        assert_eq!(import_from_browser(&mut list, &mut meta, "360极速浏览器", EDGE), Some((0, 3)));
+        // Deleting an imported entry leaves a tombstone, so it does not come back.
+        let idx = list.iter().position(|b| b.title == "Docs").unwrap();
+        assert!(remove_at(&mut list, &mut meta, idx).is_some());
+        assert_eq!(import_from_browser(&mut list, &mut meta, "360极速浏览器", EDGE).unwrap().0, 0);
+        assert!(!list.iter().any(|b| b.title == "Docs"));
+        // Not a Bookmarks file -> None.
+        assert!(import_from_browser(&mut list, &mut meta, "X", "not json").is_none());
     }
 }

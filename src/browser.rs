@@ -79,6 +79,35 @@ pub fn control_taken_over() -> bool {
         .unwrap_or(false)
 }
 
+/// Ask `rmb-shell` to import bookmarks / passwords from the other browsers on this PC.
+/// `what` is `all` (default), `bookmarks` or `passwords`. The shell does the work locally on
+/// its UI thread and answers with `{ ok, report }`; long read timeout because the first pass
+/// reads other browsers' databases and decrypts their saved passwords.
+pub fn control_import(what: &str) -> Result<Value, String> {
+    use std::io::{Read, Write};
+    let Some(port) = control_port() else {
+        return Err("RMB browser control port is disabled (RMB_CONTROL_PORT=0)".to_string());
+    };
+    let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+        .map_err(|_| format!("RMB browser control port 127.0.0.1:{port} is not reachable — start RMB Browser first"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(25))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+    let req = format!(
+        "POST /control/import?what={what} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| format!("send import request: {e}"))?;
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).map_err(|e| format!("read import response: {e}"))?;
+    let (head, body) = buf.split_once("\r\n\r\n").ok_or_else(|| "malformed import response".to_string())?;
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("bad import response json: {e}"))?;
+    if head.starts_with("HTTP/1.1 200") {
+        Ok(v)
+    } else {
+        Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("import failed").to_string())
+    }
+}
+
 struct State {
     /// Set when we launched our own Chromium.
     browser: Option<Browser>,

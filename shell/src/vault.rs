@@ -252,6 +252,13 @@ pub fn autofill_script(username: &str, password: &str) -> String {
 
 // ---------------------------------------------------------------- key protection
 
+/// Unwrap a Windows DPAPI blob with the current user's key (None on failure / non-Windows
+/// returns the input unchanged). Used by `import` to read other Chromium browsers' `v10` keys
+/// (they are protected with the same per-user DPAPI scope).
+pub fn dpapi_unprotect(raw: &[u8]) -> Option<Vec<u8>> {
+    unprotect(raw)
+}
+
 #[cfg(windows)]
 fn protect(raw: &[u8]) -> Option<Vec<u8>> {
     dpapi::protect(raw)

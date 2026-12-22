@@ -2,7 +2,7 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。**P2** 已落地书签（星标 + 书签栏）与加密密码库（独立管理窗口 + 登录页自动填充）。**P3** 已补齐 MCP 工具：键盘按键、Cookie 读写、JS 对话框（alert/confirm/prompt）处理、文件下载等待与列出，以及 `target=_blank` / `window.open` 弹窗标签的自动发现与关闭。**P4** 已落地文件上传（`browser_upload` + `browser_act` 的 `upload` 步骤）与网络控制（`browser_network`：屏蔽、mock、附加请求头、离线、请求日志）。**P5** 已落地「用户接手」：`rmb-shell` 被 MCP 驱动时，窗口右下角出现原生 Win32 胶囊 `AI 正在控制浏览器 · 接手`，用户点「接手」后 AI 的工具调用立即被拒绝（`user_takeover`），再点「交还 AI」恢复。**UI 体验**：Space 管理收成标签栏左端的一个彩色 `● ▾` 图标（不再单独占一行），旁边是 `▾ / ▴ / ✕` 三态模式按钮（正常 → 点开历史记录+搜索面板 → 再点切无痕浏览 → 再点回正常），历史面板支持搜索标签页/历史/最近关闭、回车打开；无痕标签用内存 RequestContext、不写历史（`history.json`）；程序为 GUI 子系统（彻底无黑框控制台），自带手绘图标（`shell/icon/rmb.ico` + `rmb.rc`）和 NSIS 安装包（`installer/rmb-browser.nsi`，装到 `%LOCALAPPDATA%\Programs\RMB Browser`，桌面/开始菜单快捷方式 + 卸载项）；书签栏与工具栏按钮有悬停 / 按下反馈、文件夹菜单与芯片左对齐；新增 360 风格的「收藏夹管理」窗口（新建书签、新建文件夹、重命名、改网址、移动到文件夹、删除；改过的条目与删除标记在 Edge 同步后保留）。扩展能力 CEF 暂不支持，留作后续。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 ✓ / 密码库 ✓ → P3 按键 ✓ / Cookie ✓ / 对话框 ✓ / 下载 ✓ → P4 上传 ✓ / 网络控制 ✓ → P5 用户接手 ✓ → 扩展（待评估）。
+> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。**P2** 已落地书签（星标 + 书签栏）与加密密码库（独立管理窗口 + 登录页自动填充）。**P3** 已补齐 MCP 工具：键盘按键、Cookie 读写、JS 对话框（alert/confirm/prompt）处理、文件下载等待与列出，以及 `target=_blank` / `window.open` 弹窗标签的自动发现与关闭。**P4** 已落地文件上传（`browser_upload` + `browser_act` 的 `upload` 步骤）与网络控制（`browser_network`：屏蔽、mock、附加请求头、离线、请求日志）。**P5** 已落地「用户接手」：`rmb-shell` 被 MCP 驱动时，窗口右下角出现原生 Win32 胶囊 `AI 正在控制浏览器 · 接手`，用户点「接手」后 AI 的工具调用立即被拒绝（`user_takeover`），再点「交还 AI」恢复。**内置导入（0.3.0）**：启动时自动从本机其它浏览器（Edge / Chrome / 360 极速·安全 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera）导入收藏夹与已保存密码，收藏夹管理窗口有 `⇣ 导入其它浏览器` 按钮、密码库窗口有 `Import` 按钮，MCP 侧有 `browser_import` 工具，纯本地、幂等；`v20` 加密密码通过浏览器导出的 CSV 补充导入。**UI 体验**：Space 管理收成标签栏左端的一个彩色 `● ▾` 图标（不再单独占一行），旁边是 `▾ / ▴ / ✕` 三态模式按钮（正常 → 点开历史记录+搜索面板 → 再点切无痕浏览 → 再点回正常），历史面板支持搜索标签页/历史/最近关闭、回车打开；无痕标签用内存 RequestContext、不写历史（`history.json`）；程序为 GUI 子系统（彻底无黑框控制台），自带手绘图标（`shell/icon/rmb.ico` + `rmb.rc`）和 NSIS 安装包（`installer/rmb-browser.nsi`，装到 `%LOCALAPPDATA%\Programs\RMB Browser`，桌面/开始菜单快捷方式 + 卸载项）；书签栏与工具栏按钮有悬停 / 按下反馈、文件夹菜单与芯片左对齐；新增 360 风格的「收藏夹管理」窗口（新建书签、新建文件夹、重命名、改网址、移动到文件夹、删除；改过的条目与删除标记在 Edge 同步后保留）。扩展能力 CEF 暂不支持，留作后续。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 ✓ / 密码库 ✓ → P3 按键 ✓ / Cookie ✓ / 对话框 ✓ / 下载 ✓ → P4 上传 ✓ / 网络控制 ✓ → P5 用户接手 ✓ → 扩展（待评估）。
 >
 > 仓库：<https://github.com/landline909/rust-mcp-browser>
 
@@ -10,9 +10,9 @@
 
 > **无广告 · 无套路 · 纯本地**：没有广告位、没有捆绑推荐、没有账号绑定；书签、空间、历史记录、密码库只存在你自己的电脑上。
 
-1. **安装**：双击 `RMB-Browser-Setup-0.2.0.exe`（或更新版本），下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会自动出现 RMB Browser。旧版本直接在应用内点升级，书签 / 空间 / 历史 / 密码都保留。
+1. **安装**：双击 `RMB-Browser-Setup-0.3.0.exe`（或更新版本），下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会自动出现 RMB Browser。旧版本直接在应用内点升级，书签 / 空间 / 历史 / 密码都保留。
 2. **接入 WorkBuddy**：完全退出并重新启动 WorkBuddy → 打开「连接器」→「自定义连接器」→ 在 `rmb-browser` 旁点「信任」即可。对应 `~/.workbuddy/mcp.json` 里的 `"rmb-browser": {"command": "…\\rust-mcp-browser.exe"}`（见下方「接入 MCP 客户端」）。
-3. **让 AI 迁移数据**：直接对 AI 说「把其他浏览器的收藏和账号密码全部导进 RMB 浏览器」。AI 在本机读取 Edge / Chrome / 360 等浏览器的收藏夹和已保存密码，写入 RMB 浏览器的书签栏（`bookmarks.json`）与加密密码库（`vault.json`），全程只在本机完成、不上传。
+3. **自动导入收藏和账号密码（内置，0.3.0 起）**：装好第一次打开 RMB 浏览器时，会自动在本机读取 Edge / Chrome / 360 极速 / 360 安全 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹和已保存密码：收藏夹按来源浏览器名归到独立文件夹（如 `360极速浏览器`）出现在书签栏（Edge 的仍按原目录结构同步为 `360收藏夹` / `观客来` 等），密码进加密密码库。也可以手动触发：① 点书签栏 `✎ 管理收藏夹` → 窗口顶部 `⇣ 导入其它浏览器`；② 点工具栏 `🔑` 打开密码库 → 顶部 `Import`；③ 在 WorkBuddy 里直接让 AI 调 `browser_import`。全程只在本机完成、不上传。Edge / Chrome 的 `v20`（App-Bound）加密密码第三方无法离线解密，导入报告会提示数量——在浏览器「设置 → 密码 → 导出密码」存成 CSV 放进下载目录（`%USERPROFILE%\Downloads`）后再点一次导入即可自动读入。
 4. **日常使用**：地址栏输入网址或搜索词回车；`Ctrl+L` 地址栏、`Ctrl+T` 新标签、`Ctrl+D` / `☆` 收藏、`🔑` 打开密码库、`Ctrl+Shift+A` 打开历史与搜索面板。
 
 ## 工具
@@ -30,6 +30,7 @@
 | `browser_dialog` | 处理 alert / confirm / prompt：`info`（查看当前对话框，可 `wait_ms` 等待它出现）、`accept`（可带 `prompt_text`）、`dismiss` |
 | `browser_downloads` | 下载：`wait`（轮询下载目录直到出现新完成文件，可按 `filename` 子串过滤，`timeout_ms` 默认超时保护）、`list`（按修改时间倒序列出目录文件）；可选 `dir` 覆盖下载目录 |
 | `browser_upload` | 给 `<input type=file>` 附加本地文件：`target`（快照 ref 或 CSS 选择器）+ `files`（绝对路径或相对服务 cwd 的路径，文件须存在）；走 CDP `DOM.setFileInputFiles`，触发原生 `input`/`change` 事件；`browser_act` 也支持 `{op:"upload", target, files}` 步骤 |
+| `browser_import` | 让 `rmb-shell` 把本机其它浏览器的收藏夹与已保存密码导入 RMB 浏览器（等同于界面里的导入按钮 / 启动自动导入）。`what` 可选 `all`（默认）/ `bookmarks` / `passwords`；返回 `{ok, report:{bookmarks_added, bookmarks_skipped, passwords_added, passwords_existing, passwords_app_bound, passwords_failed, notes}}` |
 | `browser_network` | 网络控制与观测：`block`/`unblock`（URL 模式，`*`/`?` 通配，纯文本按子串匹配；`unblock` 省略 `urls` 清空全部）、`headers`/`clear_headers`（附加请求头）、`offline`/`online`（离线，所有请求失败）、`mock`/`unmock`（按 URL 模式本地回包：`pattern`/`status`/`body`/`content_type`/`response_headers`，自动补 CORS 头，并对 `OPTIONS` 预检回 204）、`log`/`clear_log`（最近请求/响应/失败/mock/blocked 事件，可按 `filter` 过滤、`limit` 截取）、`reset`、`info` |
 
 典型循环：`browser_open` → `browser_snapshot` → `browser_act`（用快照里的 ref）→ `browser_snapshot`。
@@ -52,9 +53,19 @@
 ### 用户接手（P5）
 
 - **胶囊**：`rmb-shell` 主窗口右下角有一枚原生 Win32 子窗口胶囊（`shell/src/pill.rs`，GDI 绘制，不再用 CEF overlay——overlay 会挡住地址栏等页面上的鼠标事件）：AI 正在驱动浏览器时显示 `AI 正在控制浏览器 [接手]`；用户点「接手」后变为 `你已接手 · AI 已暂停 [交还 AI]`，保持显示直到用户点「交还 AI」。空闲（10 秒无 AI 活动）后自动隐藏。
-- **控制端点**：`rmb-shell` 在 `127.0.0.1:9223` 起一个本地 HTTP 控制口（`RMB_CONTROL_PORT` 可改，设 `0` 关闭）：`GET /control/state` → `{busy,takenOver,tool}`、`POST /control/activity?tool=<name>`（AI 活跃租约 10s）、`POST /control/takeover`、`POST /control/resume`。
+- **控制端点**：`rmb-shell` 在 `127.0.0.1:9223` 起一个本地 HTTP 控制口（`RMB_CONTROL_PORT` 可改，设 `0` 关闭）：`GET /control/state` → `{busy,takenOver,tool}`、`POST /control/activity?tool=<name>`（AI 活跃租约 10s）、`POST /control/takeover`、`POST /control/resume`、`POST /control/import?what=all|bookmarks|passwords` → `{ok, report}`（20 秒内未完成返回 504）。
 - **MCP 侧**：每次工具调用先向控制口 `POST /control/activity` 续租并取回 `takenOver`；若为 `true`，工具直接返回 JSON-RPC 错误 `-32600 user_takeover: 用户已手动接手浏览器…`（不执行、不重试）。`browser_act` 在每一步执行前还会再 `GET /control/state` 检查一次，中途被接手会停在下一步之前。
 - **作用域**：仅附着模式（`RMB_CDP_PORT`/`RMB_CDP_WS` 指向 `rmb-shell`）有浮层；launch 模式（MCP 自己拉起 Edge/Chrome）没有控制口，调用直接放行。旧版壳没有控制口时同样放行（连接失败即忽略）。
+
+### 内置导入：从其它浏览器迁移书签与密码（0.3.0）
+
+- **触发时机**：① 启动自动导入（`on_context_initialized` 里 `start_import_check` → `RmbImportTask`，trigger=`startup`）；② 收藏夹管理窗口 `⇣ 导入其它浏览器`（trigger=`bookmark-manager`）；③ 密码库窗口 `Import`（trigger=`vault-button`）；④ MCP 工具 `browser_import` / 控制口 `POST /control/import?what=all|bookmarks|passwords`（经 `RmbImportTask` 投递到 UI 线程同步执行并回传 JSON，trigger=`control-api`）。日志 `[rmb-import] trigger=… 书签 +A（跳过 B）；密码 +C（已存在 D，v20 跳过 E，失败 F）；…`。
+- **扫描范围**（`shell/src/import.rs`）：`%LOCALAPPDATA%` 下的 `Microsoft\Edge\User Data`、`Google\Chrome\User Data`、`360ChromeX\Chrome\User Data`（360 极速）、`360Chrome\Chrome\User Data`、`Quark\User Data`（夸克）、`Tencent\QQBrowser\User Data`、`BraveSoftware\Brave-Browser\User Data`、`Vivaldi\User Data`、`Chromium\User Data`，以及 `%APPDATA%\Opera Software\Opera Stable`。每个浏览器的 `Default` 及额外 profile（跳过 `Guest Profile` / `System Profile`）只要含 `Bookmarks` 或 `Login Data` 就读取；文件被浏览器占用时 `Login Data` 先复制到 `%TEMP%` 再用系统自带的 `winsqlite3.dll`（`LoadLibraryW` + `GetProcAddress` 动态调用，无编译期依赖）只读打开，读完即删。
+- **书签**：解析 Chromium `Bookmarks` JSON（`bookmark_bar` / `other` / `synced` / `mobile` 四个根），逐条按原文件夹层级归到以来源浏览器命名的顶层文件夹（如 `360极速浏览器/工作`），用与 Edge 同步相同的 URL 归一化去重；已存在或已删除（墓碑）的跳过，导入条目带 `edited: true`、`folder: "<来源>/<原路径>"`；结束后走现有保存 + 书签栏刷新。Edge 自身仍由原有 `sync_from_edge` 负责（按原目录结构）。
+- **密码**：读 `Login Data` 的 `SELECT origin_url, username_value, password_value FROM logins`。`v10`/`v11` 为 AES-256-GCM（12 字节 nonce，密钥 = `Local State.os_crypt.encrypted_key` 去 `DPAPI` 前缀后经 Windows DPAPI `CryptUnprotectData` 解出的 32 字节）；更早的格式按纯 DPAPI blob 解；解出的密码用密码库主密钥重新 AES-256-GCM 加密写回 `vault.json`（note 记 `导入自 <浏览器>`）。去重键 `host|username`（`host_of` 去 `www`），同一凭据不会重复导入。
+- **`v20`（App-Bound Encryption）**：Chromium 新版本（Edge / Chrome）把密钥交给以 SYSTEM 运行的提权服务保管，第三方离线进程无法解密。这类条目计入 `passwords_app_bound` 并在界面提示 `N v20 need CSV export`；在浏览器「设置 → 密码 → 导出密码」得到 `Edge Passwords.csv` 等文件后放进下载目录（`RMB_DOWNLOAD_DIR` 或 `%USERPROFILE%\Downloads`），再次导入（或下次启动）会自动扫描文件名含 `password` / `passwd` / `密码` 的 CSV：按表头（`url`/`网址`/`链接`、`username`/`用户名`/`账号`/`login`、`password`/`密码`/`pwd`，支持带引号、逗号、换行的 RFC 4180）解析并导入新条目。
+- **状态与去重**：`<数据目录>/import-state.json` 记录 `seen_creds`（`<浏览器>|<host>|<username>`）与 `seen_csv`（`<文件名>|<字节数>|<mtime>` 指纹）；同一个 CSV 不重复扫，改动或换文件才会再读。`report` 字段：`bookmarks_added / bookmarks_skipped / passwords_added / passwords_existing / passwords_app_bound / passwords_failed / notes`；`Report::summary()` 生成界面状态栏短句 `Import: +N bookmarks, +M passwords, X saved, Y v20 need CSV export, Z failed`。
+- **纯本地**：只读本机文件、只写本机 `<数据目录>`，不发起任何网络请求。
 
 ## 环境变量
 
@@ -65,7 +76,7 @@
 | `RMB_HEADLESS` | `1`/`true` 无头运行；默认有头（可见窗口） |
 | `RMB_CDP_PORT` | 附着到已运行的浏览器/`rmb-shell` 的 CDP 端口（如 `9222`），不再自己启动浏览器 |
 | `RMB_CDP_WS` | 直接给出浏览器级 CDP WebSocket 地址（优先于 `RMB_CDP_PORT`） |
-| `RMB_DOWNLOAD_DIR` | 下载保存目录（MCP 服务与 `rmb-shell` 共用），默认 `%USERPROFILE%\Downloads` |
+| `RMB_DOWNLOAD_DIR` | 下载保存目录（MCP 服务与 `rmb-shell` 共用），默认 `%USERPROFILE%\Downloads`；内置导入也从这里扫描浏览器导出的 `*Passwords*.csv` / `*密码*.csv` |
 | `RMB_CONTROL_PORT` | `rmb-shell` 的本地 AI 控制/接手端口，默认 `9223`；`0` 关闭浮层与控制口（MCP 侧不设时默认连 9223，连不上则跳过） |
 | `RMB_UPDATE_URL` | 覆盖 `rmb-shell` 启动时检查更新的 `update.json` 地址（分号分隔多个；空串 = 关闭检查），用于自建镜像或测试 |
 
@@ -76,7 +87,8 @@
 P2 能力：
 
 - **书签**：工具栏星标 `☆/★`（或 Ctrl+D）切换当前页书签——只增删本浏览器添加的书签芯片（点标题在当前标签打开、点 `×` 删除），存入 `<数据目录>/bookmarks.json`，所有 Space 共享、重启保留。**Edge 收藏夹同步**：启动时（以及点书签栏末尾 `⟳ 同步收藏夹` 时）读取 `%LOCALAPPDATA%\Microsoft\Edge\User Data\Default\Bookmarks` 的「收藏夹栏 / 其他收藏夹 / 移动收藏夹」，把目录树按 `folder = "360收藏夹/易分钱"` 拍平写入（`folder` 为空或缺失的是本浏览器本地书签）；每次同步用 Edge 当前内容刷新未改动的同步条目、本地书签保留，按 文件夹+URL 去重，URL 仅保留 `http/https/ftp/file`。书签栏前部按顶层文件夹显示下拉芯片（当前：`▾ 360收藏夹`、`▾ 观客来`；共 198 条 / 18 个文件夹），点开为原生菜单（与芯片左缘对齐）：顶部是 `＋ 在此文件夹新建书签…` / `＋ 新建子文件夹…` / `✎ 管理收藏夹…`，随后是直接书签与子文件夹子菜单（最多 3 层），点任意条目在当前标签打开。**收藏夹管理（360 风格）**：点书签栏末尾 `✎ 管理收藏夹` 打开独立窗口——左侧是可搜索的文件夹树（缩进、带数量）与书签列表（标题·文件夹·网址），右侧表单统一覆盖全部编辑：新建书签、新建文件夹（可嵌套）、重命名书签/文件夹、改网址、改「文件夹」即移动、删除书签/文件夹（连同其中书签）；点「保存」或在输入框按回车生效。改过/新建到文件夹的条目带 `edited: true`、删除的同步条目记入 `<数据目录>/bookmarks-meta.json` 的墓碑，Edge 再次同步时不会覆盖修改或让删除的条目复活；空文件夹也记在该文件里，重启后保留。
-- **密码库**：工具栏 `🔑` 打开独立密码库窗口：按站点/用户名过滤、点行载入表单、`Fill` 填入当前标签、`Del` 删除、`Save` 新增或更新。凭据整体用 AES-256-GCM 加密存于 `<数据目录>/vault.json`；随机 256 位主密钥用 Windows DPAPI（当前用户范围）包裹后存 `<数据目录>/vault.key`，换 Windows 用户或换机器无法解密，启动时静默解锁。
+- **密码库**：工具栏 `🔑` 打开独立密码库窗口：按站点/用户名过滤、点行载入表单、`Fill` 填入当前标签、`Del` 删除、`Save` 新增或更新，表头 `Import` 一键从其它浏览器导入（0.3.0）。凭据整体用 AES-256-GCM 加密存于 `<数据目录>/vault.json`；随机 256 位主密钥用 Windows DPAPI（当前用户范围）包裹后存 `<数据目录>/vault.key`，换 Windows 用户或换机器无法解密，启动时静默解锁。
+- **导入其它浏览器（0.3.0）**：启动时自动把其它浏览器的书签与密码并入（详见上文「内置导入」小节）；收藏夹管理窗口顶部 `⇣ 导入其它浏览器`、密码库 `Import` 按钮可随时手动再导一次（幂等，只补新增），状态栏显示 `Import: +N bookmarks, +M passwords, …`。
 - **自动填充**：http/https 页面加载完成时按域名匹配凭据（精确主机优先，其次父子域），注入脚本填用户名与密码并派发 `input`/`change` 事件，不覆盖用户已输入的密码；也可随时在密码库点 `Fill` 手动填入当前标签。
 
 P3 能力（外壳侧）：
@@ -84,7 +96,7 @@ P3 能力（外壳侧）：
 - **下载**：注册 CEF `DownloadHandler`，`on_before_download` 把文件保存到下载目录（`RMB_DOWNLOAD_DIR` 或 `%USERPROFILE%\Downloads`，文件名清理非法字符，Windows 路径统一反斜杠），`RMB_DEBUG_UI=1` 时可看到 `[rmb-download] updated …` 进度日志。
 - **配色统一（0.2.0）**：不管 Windows 的应用是浅色还是深色主题，启动时（`on_before_command_line_processing`）都给 Chromium 追加 `force-light-mode`，原生控件（菜单、输入框、滚动条、错误页、书签栏/工具栏底色）与手绘部分保持同一套浅色调色板，不会出现「一半深一半浅 / 白底方块按钮」。
 - **内网地址与自签名证书（0.2.0）**：`normalize_address` 对 IPv4 / IPv6 / `localhost` / 单标签主机名 / `.local`、`.lan`、`.internal` 等内网后缀默认补 `http://`（公网域名仍 `https://`）；很多路由器、NAS 会把 http 再 307 到 https 且用自签名证书，`RmbRequestHandler::on_certificate_error` 对本地主机的证书错误直接放行并加载页面（日志 `[rmb-cert] allow local self-signed cert`），公网域名的证书错误仍按默认拦截，不再卡在「Your connection is not private」。
-- **启动自动检查更新（0.2.0）**：窗口出现约 2.5 秒后后台线程用 WinINet 依次拉取 `update.json`（OEC `http://10.126.126.2/update.json` → GitHub raw → jsDelivr；`RMB_UPDATE_URL` 可覆盖为分号分隔的地址列表，设为空关闭检查），`version` 比当前 `APP_VERSION` 新时在 UI 线程弹原生对话框：显示新版本号、更新说明，问「是否现在下载安装包？」。点「是」：① 清单 `file` 指向的本地安装包（如共享盘/映射盘路径）存在 → 复制到 `%TEMP%` 并运行；② 否则 `url` 是 `.exe` 直链 → 后台流式下载到 `%TEMP%`，完成后自动启动安装程序（NSIS 会先结束正在运行的 `rmb-shell.exe` 再覆盖安装，书签 / 空间 / 历史保留）；③ `url` 是网页 → 新标签打开；④ 都没有则弹框提示手动运行安装包。同一版本 24 小时内只提示一次（`<数据目录>/update-state.json`）。清单格式：`{"version":"0.2.0","url":"http://…/RMB-Browser-Setup-0.2.0.exe","file":"可选本地安装包路径","notes":"更新说明"}`；发布新版本时同步仓库根目录的 `update.json` 与 OEC 的 `/opt/portal/update.json`。
+- **启动自动检查更新（0.2.0）**：窗口出现约 2.5 秒后后台线程用 WinINet 依次拉取 `update.json`（OEC `http://10.126.126.2/update.json` → GitHub raw → jsDelivr；`RMB_UPDATE_URL` 可覆盖为分号分隔的地址列表，设为空关闭检查），`version` 比当前 `APP_VERSION` 新时在 UI 线程弹原生对话框：显示新版本号、更新说明，问「是否现在下载安装包？」。点「是」：① 清单 `file` 指向的本地安装包（如共享盘/映射盘路径）存在 → 复制到 `%TEMP%` 并运行；② 否则 `url` 是 `.exe` 直链 → 后台流式下载到 `%TEMP%`，完成后自动启动安装程序（NSIS 会先结束正在运行的 `rmb-shell.exe` 再覆盖安装，书签 / 空间 / 历史保留）；③ `url` 是网页 → 新标签打开；④ 都没有则弹框提示手动运行安装包。同一版本 24 小时内只提示一次（`<数据目录>/update-state.json`）。清单格式：`{"version":"0.3.0","url":"http://…/RMB-Browser-Setup-0.3.0.exe","file":"可选本地安装包路径","notes":"更新说明"}`；发布新版本时同步仓库根目录的 `update.json` 与 OEC 的 `/opt/portal/update.json`。
 - **弹窗/外部关闭**：`target=_blank` / `window.open` 已在标签栏开新标签；`do_close` 被外部（CDP `Target.closeTarget` / `Page.close`）触发时调度 `RmbExternalCloseTask` 在 UI 线程移除标签并销毁 target，避免残留空白标签。
 - **对话框**：`Page.javascriptDialogOpening/Closed` 事件被 CEF CDP 透传，配合 `browser_dialog` 工具可 accept/dismiss/prompt。
 
@@ -153,7 +165,8 @@ RMB_CDP_PORT=9222 python tests/smoke.py target/release/rust-mcp-browser.exe
 - Chrome 扩展（`--load-extension` / Chrome Web Store）在 CEF 合金运行时下不受支持——扩展能力暂未实现（P2 仅评估）。
 - 单进程单会话模型，工具调用在进程内串行执行；还没做多 Space 隔离的 MCP 侧感知和 MCP 端口鉴权（stdio 本地通信）。
 - 用户接手浮层只在附着到 `rmb-shell` 时存在（launch 模式无壳窗口、无浮层，也不拦截）；控制口仅监听 127.0.0.1 且无鉴权，只适合本机使用。
-- 密码库目前为自动解锁模式（DPAPI 绑定当前 Windows 用户），尚未提供主密码二次校验与导入/导出界面。
+- 密码库目前为自动解锁模式（DPAPI 绑定当前 Windows 用户），尚未提供主密码二次校验与导出界面；已提供从其它浏览器导入（启动自动 + 界面按钮 + CSV）。
+- Edge / Chrome 的 `v20`（App-Bound）加密密码无法离线解密（密钥由 SYSTEM 提权服务保管），只能由用户在浏览器里导出 CSV 后放进下载目录再导入；导入的 CSV 会留在原处，用完请自行删除。
 
 ## 参考与致谢
 

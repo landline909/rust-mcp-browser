@@ -17,6 +17,7 @@
 
 mod bookmarks;
 mod history;
+mod import;
 mod pill;
 mod update;
 mod vault;
@@ -637,6 +638,26 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
                 st.last_activity_ms = None;
             }
             ("200 OK", control_state_json())
+        }
+        // Import bookmarks / passwords from the other browsers on this PC (runs on the UI
+        // thread so it can update the live bookmarks list and the open vault window).
+        ("POST", "/control/import") => {
+            let what = query_param(query, "what").unwrap_or_else(|| "all".to_string());
+            let (want_bookmarks, want_passwords) = match what.as_str() {
+                "bookmarks" => (true, false),
+                "passwords" => (false, true),
+                _ => (true, true),
+            };
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+            let mut task = RmbImportTask::new("control-api".to_string(), want_bookmarks, want_passwords, Some(tx));
+            post_task(ThreadId::UI, Some(&mut task));
+            match rx.recv_timeout(Duration::from_secs(20)) {
+                Ok(json) => ("200 OK", json),
+                Err(_) => (
+                    "504 Gateway Timeout",
+                    "{\"ok\":false,\"error\":\"import did not finish in time\"}".to_string(),
+                ),
+            }
         }
         // Debug-only: trigger the N-th bookmark folder dropdown as if it were clicked.
         ("POST", "/control/dev/menu") if debug_ui() => {
@@ -1971,6 +1992,16 @@ fn open_bookmark_manager(preset: BmPreset) {
     .expect("bm new folder");
     new_folder_button.set_tooltip_text(Some(&CefString::from("新建一个文件夹")));
 
+    let mut import_delegate = RmbBmImportButton::new();
+    let import_button = label_button_create(
+        Some(&mut import_delegate),
+        Some(&CefString::from("⇣ 导入其它浏览器")),
+    )
+    .expect("bm import");
+    import_button.set_tooltip_text(Some(&CefString::from(
+        "把 Edge / Chrome / 360 / 夸克等浏览器的收藏和已存密码导入 RMB（纯本地）",
+    )));
+
     let list = panel_create(None).expect("bm list");
     list.set_background_color(0xFF_F7F8FA);
     list.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -2037,6 +2068,8 @@ fn open_bookmark_manager(preset: BmPreset) {
     let mut filter_view = View::from(&filter);
     header.add_child_view(Some(&mut filter_view));
     header_layout.set_flex_for_view(Some(&mut filter_view), 1);
+    let mut ib_view = View::from(&import_button);
+    header.add_child_view(Some(&mut ib_view));
     let mut nb_view = View::from(&new_bookmark_button);
     header.add_child_view(Some(&mut nb_view));
     let mut nf_view = View::from(&new_folder_button);
@@ -2229,6 +2262,20 @@ wrap_button_delegate! {
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             bm_delete();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBmImportButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 150, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            bm_import_now();
         }
     }
 }
@@ -5363,6 +5410,14 @@ fn open_vault_window() {
         .expect("vault new button");
     new_button.set_tooltip_text(Some(&CefString::from("Add a new login")));
 
+    let mut import_delegate = RmbVaultImportButton::new();
+    let import_button =
+        label_button_create(Some(&mut import_delegate), Some(&CefString::from("Import")))
+            .expect("vault import button");
+    import_button.set_tooltip_text(Some(&CefString::from(
+        "Import bookmarks & saved passwords from Edge / Chrome / 360 / Quark / other browsers on this PC (local only)",
+    )));
+
     let list = panel_create(None).expect("vault list panel");
     list.set_background_color(0xFF_F1F3_F4);
     list.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -5420,6 +5475,8 @@ fn open_vault_window() {
     let mut filter_view = View::from(&filter);
     header.add_child_view(Some(&mut filter_view));
     header_layout.set_flex_for_view(Some(&mut filter_view), 1);
+    let mut import_view = View::from(&import_button);
+    header.add_child_view(Some(&mut import_view));
     let mut new_view = View::from(&new_button);
     header.add_child_view(Some(&mut new_view));
 
@@ -5724,6 +5781,20 @@ wrap_button_delegate! {
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             vault_new_form();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbVaultImportButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 84, height: 30 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            vault_import_now();
         }
     }
 }
@@ -6660,6 +6731,7 @@ wrap_browser_process_handler! {
             );
             window_create_top_level(Some(&mut window_delegate));
             start_update_check();
+            start_import_check();
         }
     }
 }
@@ -6976,6 +7048,146 @@ fn start_update_check() {
         }
         rmb_log!("[rmb-update] check failed (no reachable manifest)");
     });
+}
+
+// ---------------------------------------------------------------- import from other browsers
+
+wrap_task! {
+    struct RmbImportTask {
+        trigger: String,
+        want_bookmarks: bool,
+        want_passwords: bool,
+        reply: Option<std::sync::mpsc::SyncSender<String>>,
+    }
+    impl Task {
+        fn execute(&self) {
+            let report = run_import_now(&self.trigger, self.want_bookmarks, self.want_passwords);
+            if let Some(tx) = &self.reply {
+                let payload = serde_json::json!({ "ok": true, "report": report });
+                let _ = tx.send(payload.to_string());
+            }
+        }
+    }
+}
+
+/// Runs right after startup (posted from `on_context_initialized`): imports bookmarks and saved
+/// passwords from the other browsers on this PC into the profile. Repeated runs only pick up
+/// what is new (URL / host+username de-duplication, tombstones for deleted entries).
+fn start_import_check() {
+    let mut task = RmbImportTask::new("startup".to_string(), true, true, None);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+/// Pull bookmarks (Edge sync + other Chromium browsers) and passwords (v10 / legacy DPAPI
+/// logins + exported password CSV files in the download folder) into this profile. Persists and
+/// refreshes the UI. Must be called on the UI thread.
+fn run_import_now(trigger: &str, want_bookmarks: bool, want_passwords: bool) -> import::Report {
+    let mut report = import::Report::default();
+    let profile_dir = UI.with(|ui| ui.borrow().as_ref().map(|h| h.profile_dir.clone()));
+    let Some(profile_dir) = profile_dir else {
+        return report;
+    };
+
+    if want_bookmarks {
+        let mut changed = false;
+        let mut skipped = 0usize;
+        UI.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(ui) = borrow.as_mut() else {
+                return;
+            };
+            let before = ui.bookmarks.clone();
+            let mut meta = ui.bookmarks_meta.clone();
+            // Edge keeps its own live-synced folders; other browsers go under their own label.
+            if let Some(n) = bookmarks::sync_from_edge(&mut ui.bookmarks, &mut meta) {
+                dbg_ui!(
+                    "[rmb-import] edge sync entries={n} total={}",
+                    ui.bookmarks.len()
+                );
+            }
+            let (added, skipped_n, notes) = import::import_bookmarks(&mut ui.bookmarks, &mut meta);
+            report.bookmarks_added = added;
+            skipped = skipped_n;
+            report.notes.extend(notes);
+            let meta_changed = meta != ui.bookmarks_meta;
+            ui.bookmarks_meta = meta;
+            if ui.bookmarks != before {
+                bookmarks::save(&ui.profile_dir, &ui.bookmarks);
+                changed = true;
+            }
+            if meta_changed {
+                bookmarks::save_meta(&ui.profile_dir, &ui.bookmarks_meta);
+                changed = true;
+            }
+            if changed {
+                update_star(ui);
+            }
+        });
+        report.bookmarks_skipped = skipped;
+        if changed {
+            schedule_bookmarks_refresh();
+        }
+    }
+
+    if want_passwords && ensure_vault_data() {
+        let mut state = import::load_state(&profile_dir);
+        let mut added = 0usize;
+        let mut existing_n = 0usize;
+        let mut app_bound = 0usize;
+        let mut failed = 0usize;
+        let mut notes: Vec<String> = Vec::new();
+        let mut vault_changed = false;
+        VAULT_DATA.with(|d| {
+            let mut borrow = d.borrow_mut();
+            if let Some(v) = borrow.as_mut() {
+                let (new_creds, summary) = import::import_passwords(&v.entries, &mut state);
+                added = summary.added;
+                existing_n = summary.existing;
+                app_bound = summary.app_bound;
+                failed = summary.failed;
+                notes = summary.notes;
+                if !new_creds.is_empty() {
+                    v.entries.extend(new_creds);
+                    vault_changed = true;
+                }
+            }
+        });
+        if vault_changed {
+            persist_vault();
+        }
+        import::save_state(&profile_dir, &state);
+        report.passwords_added = added;
+        report.passwords_existing = existing_n;
+        report.passwords_app_bound = app_bound;
+        report.passwords_failed = failed;
+        report.notes.extend(notes);
+        if vault_changed {
+            // Keep an open vault window in sync (the list is rebuilt from VAULT_DATA).
+            let vault_open = VAULT_UI.with(|c| c.borrow().is_some());
+            if vault_open {
+                vault_refresh_list();
+            }
+        }
+    }
+
+    rmb_log!("[rmb-import] trigger={trigger} {}", report.describe());
+    report
+}
+
+/// "Import" button in the vault window: import now and show the result in the status line.
+fn vault_import_now() {
+    let report = run_import_now("vault-button", true, true);
+    vault_refresh_list();
+    set_vault_status(&report.summary());
+    dbg_ui!("[rmb-import] vault button {}", report.describe());
+}
+
+/// "⇣ 导入其它浏览器" button in the bookmark manager.
+fn bm_import_now() {
+    let report = run_import_now("bookmark-manager", true, true);
+    bm_rebuild_rows();
+    bm_status(&report.summary());
+    dbg_ui!("[rmb-import] bookmark manager {}", report.describe());
 }
 
 fn main() {

@@ -29,6 +29,12 @@ struct OpenParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ImportParams {
+    /// What to import: `all` (default), `bookmarks` or `passwords`.
+    what: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SnapshotParams {
     /// Maximum number of interactive elements to return (default 80, max 300).
     max_elements: Option<u32>,
@@ -234,6 +240,17 @@ impl BrowserServer {
             tool_router: Self::tool_router(),
             session: Arc::new(BrowserSession::new(browser::default_profile_dir())),
         }
+    }
+
+    #[tool(
+        description = "Import bookmarks and saved passwords from the other browsers installed on this PC (Edge, Chrome, 360 极速/安全, 夸克, QQ, Brave, Vivaldi, Opera) into RMB Browser. Runs locally on this machine and never uploads anything. Bookmarks from non-Edge browsers land under a folder named after that browser (duplicates and deleted entries are skipped); passwords are read from each browser's Login Data when they use the classic v10/DPAPI encryption, and from password CSV files exported by Edge/Chrome (`*Passwords*.csv` / `*密码*.csv`) placed in the Downloads folder — the supported route for App-Bound (v20) entries, which are counted in `passwords_app_bound`. Safe to call repeatedly: only new items are added. what = all (default) | bookmarks | passwords. Returns { ok, report: { bookmarks_added, passwords_added, passwords_existing, passwords_app_bound, passwords_failed, notes } }. Also runs automatically when RMB Browser starts."
+    )]
+    async fn browser_import(&self, Parameters(p): Parameters<ImportParams>) -> Result<String, ErrorData> {
+        guard_takeover("browser_import")?;
+        let what = p.what.unwrap_or_else(|| "all".to_string());
+        let v = browser::control_import(&what)
+            .map_err(|e| ErrorData::internal_error(e, None))?;
+        pretty(v)
     }
 
     #[tool(
@@ -470,7 +487,7 @@ impl BrowserServer {
 impl ServerHandler for BrowserServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Local Chromium browser driven over CDP from Rust. Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_upload for file inputs, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_network for request blocking/mocking/headers/offline/logging, browser_eval for custom JS and browser_screenshot for visuals.",
+            "Local Chromium browser driven over CDP from Rust. Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_upload for file inputs, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_network for request blocking/mocking/headers/offline/logging, browser_import to pull bookmarks and saved passwords from other browsers installed on this PC, browser_eval for custom JS and browser_screenshot for visuals.",
         )
     }
 }
