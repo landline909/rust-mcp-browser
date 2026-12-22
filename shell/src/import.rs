@@ -466,7 +466,7 @@ fn scan_csv_dir(
 }
 
 /// Minimal RFC-4180-style CSV parser: quoted fields, `""` escapes, embedded newlines / commas.
-fn parse_csv(text: &str) -> Vec<Vec<String>> {
+pub(crate) fn parse_csv(text: &str) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();

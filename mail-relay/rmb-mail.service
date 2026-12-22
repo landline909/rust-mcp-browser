@@ -1,0 +1,16 @@
+[Unit]
+Description=RMB Mail relay (email verification + account backup)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/rmb-mail.env
+ExecStart=/usr/bin/python3 /opt/rmb-mail/server.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

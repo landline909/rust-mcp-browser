@@ -178,6 +178,15 @@ fn match_score(cred: &Credential, host: &str) -> u8 {
     0
 }
 
+/// Match score of a credential against a URL: 2 = exact host, 1 = parent/child domain, 0 = no.
+/// Used by `backup` to join bookmarked sites with saved logins.
+pub fn score_for_url(cred: &Credential, url: &str) -> u8 {
+    match host_of(url) {
+        Some(h) => match_score(cred, &h),
+        None => 0,
+    }
+}
+
 /// Best credential for a page URL (exact host wins over subdomain matches; first wins ties).
 pub fn find_for_url<'a>(entries: &'a [Credential], url: &str) -> Option<&'a Credential> {
     let host = host_of(url)?;

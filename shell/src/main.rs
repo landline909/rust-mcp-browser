@@ -15,6 +15,8 @@
 // `not(test)` keeps the unit-test harness attached to the console so `cargo test` can print.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod backup;
+mod backup_ui;
 mod bookmarks;
 mod history;
 mod import;
@@ -54,6 +56,7 @@ fn log_write(text: &str) {
     let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
+#[macro_export]
 macro_rules! dbg_ui {
     ($($arg:tt)*) => {
         if debug_ui() {
@@ -62,6 +65,7 @@ macro_rules! dbg_ui {
     };
 }
 
+#[macro_export]
 macro_rules! rmb_log {
     ($($arg:tt)*) => {
         log_write(&format!("{}\n", format_args!($($arg)*)));
@@ -2001,6 +2005,7 @@ fn open_bookmark_manager(preset: BmPreset) {
     import_button.set_tooltip_text(Some(&CefString::from(
         "把 Edge / Chrome / 360 / 夸克等浏览器的收藏和已存密码导入 RMB（纯本地）",
     )));
+    let backup_button = backup_ui::make_bm_backup_button().expect("bm backup button");
 
     let list = panel_create(None).expect("bm list");
     list.set_background_color(0xFF_F7F8FA);
@@ -2068,6 +2073,8 @@ fn open_bookmark_manager(preset: BmPreset) {
     let mut filter_view = View::from(&filter);
     header.add_child_view(Some(&mut filter_view));
     header_layout.set_flex_for_view(Some(&mut filter_view), 1);
+    let mut bk_view = View::from(&backup_button);
+    header.add_child_view(Some(&mut bk_view));
     let mut ib_view = View::from(&import_button);
     header.add_child_view(Some(&mut ib_view));
     let mut nb_view = View::from(&new_bookmark_button);
@@ -2324,7 +2331,7 @@ wrap_window_delegate! {
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 760, height: 660 }
+            Size { width: 840, height: 660 }
         }
     }
     impl PanelDelegate {}
@@ -2342,7 +2349,7 @@ wrap_window_delegate! {
             }
             window.set_title(Some(&CefString::from("收藏夹管理")));
             window.show();
-            window.center_window(Some(&Size { width: 760, height: 660 }));
+            window.center_window(Some(&Size { width: 840, height: 660 }));
             BM_UI.with(|cell| {
                 if let Some(ui) = cell.borrow().as_ref() {
                     ui.filter.request_focus();
@@ -5417,6 +5424,7 @@ fn open_vault_window() {
     import_button.set_tooltip_text(Some(&CefString::from(
         "Import bookmarks & saved passwords from Edge / Chrome / 360 / Quark / other browsers on this PC (local only)",
     )));
+    let backup_button = backup_ui::make_vault_backup_button().expect("vault backup button");
 
     let list = panel_create(None).expect("vault list panel");
     list.set_background_color(0xFF_F1F3_F4);
@@ -5477,6 +5485,8 @@ fn open_vault_window() {
     header_layout.set_flex_for_view(Some(&mut filter_view), 1);
     let mut import_view = View::from(&import_button);
     header.add_child_view(Some(&mut import_view));
+    let mut backup_view = View::from(&backup_button);
+    header.add_child_view(Some(&mut backup_view));
     let mut new_view = View::from(&new_button);
     header.add_child_view(Some(&mut new_view));
 
