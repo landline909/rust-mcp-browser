@@ -10,6 +10,9 @@
 //!   RMB_REMOTE_DEBUG_PORT  CDP port (default 9222)
 //!   RMB_USER_DATA_DIR      cache/profile directory (default: <exe dir>/rmb-shell-data)
 
+mod bookmarks;
+mod vault;
+
 use cef::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -38,6 +41,9 @@ const COLOR_TAB_ACTIVE: u32 = 0xFFFF_FFFF;
 const COLOR_TAB_INACTIVE: u32 = 0xFF_E8EAED;
 const COLOR_TEXT_ACTIVE: u32 = 0xFF_202124;
 const COLOR_TEXT_INACTIVE: u32 = 0xFF_5F6368;
+const COLOR_BOOKMARKS_BAR: u32 = 0xFF_F8F9FA;
+const COLOR_STAR_ON: u32 = 0xFF_E37400;
+const COLOR_BOOKMARK_CHIP: u32 = 0xFF_E8F0FE;
 
 // Window accelerator command ids (main window only).
 const CMD_NEW_TAB: i32 = 1001;
@@ -47,6 +53,7 @@ const CMD_PREV_TAB: i32 = 1004;
 const CMD_FOCUS_ADDRESS: i32 = 1005;
 const CMD_RELOAD: i32 = 1006;
 const CMD_NEW_SPACE: i32 = 1007;
+const CMD_BOOKMARK: i32 = 1008;
 const CMD_SPACE_BASE: i32 = 1100; // Ctrl+1..9 -> CMD_SPACE_BASE + digit
 
 struct TabEntry {
@@ -77,6 +84,10 @@ struct UiHandles {
     content: Panel,
     content_layout: BoxLayout,
     address: Textfield,
+    star_button: LabelButton,
+    key_button: LabelButton,
+    bookmarks_bar: Panel,
+    bookmarks: Vec<bookmarks::Bookmark>,
     plus_button: LabelButton,
     space_plus_button: LabelButton,
     spaces: Vec<SpaceState>,
@@ -335,6 +346,268 @@ fn rebuild_space_bar(ui: &mut UiHandles) {
     }
     let mut plus = View::from(&ui.space_plus_button);
     ui.space_bar.add_child_view(Some(&mut plus));
+}
+
+// ---------------------------------------------------------------- bookmarks
+
+fn navigate_active_tab(url: &str) {
+    let Some(browser) = main_browser() else {
+        return;
+    };
+    if let Some(frame) = browser.main_frame() {
+        frame.load_url(Some(&CefString::from(url)));
+    }
+}
+
+/// Sync the toolbar star with the active tab's URL (filled star = bookmarked).
+fn update_star(ui: &UiHandles) {
+    let url = ui.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+    let on = bookmarks::is_bookmarkable(&url) && bookmarks::contains(&ui.bookmarks, &url);
+    let glyph = if on { "★" } else { "☆" };
+    ui.star_button.set_text(Some(&CefString::from(glyph)));
+    let tip = if on {
+        "Remove bookmark (Ctrl+D)"
+    } else {
+        "Bookmark this page (Ctrl+D)"
+    };
+    ui.star_button.set_tooltip_text(Some(&CefString::from(tip)));
+    let color = if on { COLOR_STAR_ON } else { COLOR_TEXT_ACTIVE };
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        ui.star_button.set_text_color(state, color);
+    }
+}
+
+fn make_bookmark_chip(title: &str, url: &str) -> Option<Panel> {
+    let short = truncate_label(title, 20);
+    let mut title_delegate = RmbBookmarkButton::new(url.to_string());
+    let title_button =
+        label_button_create(Some(&mut title_delegate), Some(&CefString::from(short.as_str())))?;
+    title_button.set_tooltip_text(Some(&CefString::from(format!("{title}\n{url}").as_str())));
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        title_button.set_text_color(state, COLOR_TEXT_ACTIVE);
+    }
+
+    let mut remove_delegate = RmbBookmarkRemoveButton::new(url.to_string());
+    let remove_button =
+        label_button_create(Some(&mut remove_delegate), Some(&CefString::from("×")))?;
+    remove_button.set_tooltip_text(Some(&CefString::from("Remove bookmark")));
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        remove_button.set_text_color(state, COLOR_TEXT_INACTIVE);
+    }
+    remove_button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+
+    let chip = panel_create(None)?;
+    chip.set_background_color(COLOR_BOOKMARK_CHIP);
+    chip.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_horizontal_spacing: 4,
+        inside_border_vertical_spacing: 2,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut tv = View::from(&title_button);
+    chip.add_child_view(Some(&mut tv));
+    let mut rv = View::from(&remove_button);
+    chip.add_child_view(Some(&mut rv));
+    Some(chip)
+}
+
+/// Rebuild the bookmarks bar from `ui.bookmarks` and hide it while there are no bookmarks.
+fn rebuild_bookmarks_bar_now() {
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        clear_children(&ui.bookmarks_bar);
+        for bm in &ui.bookmarks {
+            if let Some(chip) = make_bookmark_chip(&bm.title, &bm.url) {
+                let mut v = View::from(&chip);
+                ui.bookmarks_bar.add_child_view(Some(&mut v));
+            }
+        }
+        ui.bookmarks_bar
+            .set_visible(if ui.bookmarks.is_empty() { 0 } else { 1 });
+    });
+    schedule_main_hit_log();
+}
+
+/// Debug-only geometry dump of main-window hit targets (consumed by UI tests).
+fn log_main_hits_for(ui: &UiHandles) {
+    let fmt = |r: Rect| format!("({},{},{}x{})", r.x, r.y, r.width, r.height);
+    dbg_ui!(
+        "[rmb-hit] w={} star={} key={} bm_bar={} bm_children={}",
+        ui.tab_bar.bounds().width,
+        fmt(ui.star_button.bounds()),
+        fmt(ui.key_button.bounds()),
+        fmt(ui.bookmarks_bar.bounds()),
+        ui.bookmarks_bar.child_view_count()
+    );
+    for i in 0..ui.bookmarks_bar.child_view_count() {
+        if let Some(v) = ui.bookmarks_bar.child_view_at(i as i32) {
+            dbg_ui!("[rmb-hit] bm{i}={}", fmt(v.bounds()));
+            if let Some(panel) = v.as_panel() {
+                for j in 0..panel.child_view_count() {
+                    if let Some(c) = panel.child_view_at(j as i32) {
+                        dbg_ui!("[rmb-hit] bm{i}c{j}={}", fmt(c.bounds()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbMainHitTask {}
+
+    impl Task {
+        fn execute(&self) {
+            log_main_hits();
+        }
+    }
+}
+
+fn schedule_main_hit_log() {
+    let mut task = RmbMainHitTask::new();
+    match task_runner_get_for_thread(ThreadId::UI) {
+        Some(runner) => {
+            runner.post_delayed_task(Some(&mut task), 300);
+        }
+        None => {
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+fn log_main_hits() {
+    if !debug_ui() {
+        return;
+    }
+    UI.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            log_main_hits_for(ui);
+        }
+    });
+}
+
+fn schedule_bookmarks_refresh() {
+    let mut task = RmbBookmarksRefreshTask::new();
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+fn toggle_bookmark_active() {
+    let changed = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return false;
+        };
+        let Some(tab) = ui.active_tab() else {
+            return false;
+        };
+        let (url, title) = (tab.url.clone(), tab.title.clone());
+        if !bookmarks::is_bookmarkable(&url) {
+            return false;
+        }
+        bookmarks::toggle(&mut ui.bookmarks, &title, &url);
+        bookmarks::save(&ui.profile_dir, &ui.bookmarks);
+        dbg_ui!(
+            "[rmb-bm] toggled url={url} count={}",
+            ui.bookmarks.len()
+        );
+        update_star(ui);
+        true
+    });
+    if changed {
+        schedule_bookmarks_refresh();
+    }
+}
+
+fn remove_bookmark(url: &str) {
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        if bookmarks::remove(&mut ui.bookmarks, url) {
+            bookmarks::save(&ui.profile_dir, &ui.bookmarks);
+            update_star(ui);
+            dbg_ui!("[rmb-bm] removed url={url} count={}", ui.bookmarks.len());
+        }
+    });
+    schedule_bookmarks_refresh();
+}
+
+wrap_task! {
+    struct RmbBookmarksRefreshTask {}
+
+    impl Task {
+        fn execute(&self) {
+            rebuild_bookmarks_bar_now();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBookmarkButton {
+        url: String,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 150, height: 26 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            dbg_ui!("[rmb-bm] open {}", self.url);
+            navigate_active_tab(&self.url);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBookmarkRemoveButton {
+        url: String,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 22, height: 26 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            remove_bookmark(&self.url);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBookmarkStarButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 34, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            toggle_bookmark_active();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbVaultOpenButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 40, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            open_vault_window();
+        }
+    }
 }
 
 /// CEF only accepts a per-context cache path that is a *direct child* of the root cache path,
@@ -922,6 +1195,7 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
         if is_active {
             ui.address
                 .set_text(Some(&CefString::from(visible_url(url))));
+            update_star(ui);
         }
         if debug_ui() {
             let fmt = |r: Rect| format!("({},{},{}x{})", r.x, r.y, r.width, r.height);
@@ -956,6 +1230,7 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
                     );
                 }
             }
+            log_main_hits_for(ui);
         }
     });
 }
@@ -1128,6 +1403,858 @@ wrap_textfield_delegate! {
     }
 }
 
+// ---------------------------------------------------------------- password vault
+
+struct VaultData {
+    entries: Vec<vault::Credential>,
+    key: [u8; 32],
+    profile_dir: PathBuf,
+}
+
+struct VaultUi {
+    window: Option<Window>,
+    filter: Textfield,
+    new_button: LabelButton,
+    list: Panel,
+    site: Textfield,
+    username: Textfield,
+    password: Textfield,
+    save_button: LabelButton,
+    new_form_button: LabelButton,
+    delete_button: LabelButton,
+    status: LabelButton,
+    selected: Option<usize>,
+}
+
+thread_local! {
+    static VAULT_UI: RefCell<Option<VaultUi>> = const { RefCell::new(None) };
+    static VAULT_DATA: RefCell<Option<VaultData>> = const { RefCell::new(None) };
+}
+
+/// Load the vault from the profile directory (DPAPI-wrapped key -> silent unlock). The data
+/// stays in memory for the lifetime of the process so autofill and the vault window share it.
+fn ensure_vault_data() -> bool {
+    if VAULT_DATA.with(|d| d.borrow().is_some()) {
+        return true;
+    }
+    let Some(dir) = UI.with(|ui| ui.borrow().as_ref().map(|h| h.profile_dir.clone())) else {
+        return false;
+    };
+    let Some(key) = vault::load_or_create_key(&dir) else {
+        dbg_ui!("[rmb-vault] failed to load/create vault key in {}", dir.display());
+        return false;
+    };
+    let entries = vault::load(&dir, &key);
+    dbg_ui!("[rmb-vault] unlocked {} entries from {}", entries.len(), dir.display());
+    VAULT_DATA.with(|d| {
+        *d.borrow_mut() = Some(VaultData {
+            entries,
+            key,
+            profile_dir: dir,
+        });
+    });
+    true
+}
+
+fn persist_vault() -> bool {
+    VAULT_DATA.with(|d| {
+        let b = d.borrow();
+        let Some(v) = b.as_ref() else {
+            return false;
+        };
+        vault::save(&v.profile_dir, &v.key, &v.entries)
+    })
+}
+
+fn vault_entry(idx: usize) -> Option<vault::Credential> {
+    VAULT_DATA.with(|d| {
+        d.borrow()
+            .as_ref()
+            .and_then(|v| v.entries.get(idx).cloned())
+    })
+}
+
+fn set_vault_status(text: &str) {
+    VAULT_UI.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            ui.status.set_text(Some(&CefString::from(text)));
+        }
+    });
+}
+
+fn logins_label(n: usize) -> String {
+    if n == 1 {
+        "1 login".to_string()
+    } else {
+        format!("{n} logins")
+    }
+}
+
+fn make_vault_row(idx: usize, title: &str) -> Option<Panel> {
+    let mut title_delegate = RmbVaultRowButton::new(idx);
+    let title_button =
+        label_button_create(Some(&mut title_delegate), Some(&CefString::from(title)))?;
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        title_button.set_text_color(state, COLOR_TEXT_ACTIVE);
+    }
+    let mut fill_delegate = RmbVaultFillButton::new(idx);
+    let fill_button =
+        label_button_create(Some(&mut fill_delegate), Some(&CefString::from("Fill")))?;
+    fill_button.set_tooltip_text(Some(&CefString::from(
+        "Fill this login into the active tab",
+    )));
+    let mut del_delegate = RmbVaultDeleteButton::new(idx);
+    let del_button =
+        label_button_create(Some(&mut del_delegate), Some(&CefString::from("Del")))?;
+    del_button.set_tooltip_text(Some(&CefString::from("Delete this login")));
+
+    let row = panel_create(None)?;
+    row.set_background_color(0xFF_FFFF_FF);
+    row.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 4,
+        inside_border_horizontal_spacing: 4,
+        inside_border_vertical_spacing: 2,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut tv = View::from(&title_button);
+    row.add_child_view(Some(&mut tv));
+    let mut fv = View::from(&fill_button);
+    row.add_child_view(Some(&mut fv));
+    let mut dv = View::from(&del_button);
+    row.add_child_view(Some(&mut dv));
+    Some(row)
+}
+
+/// Rebuild the credential list for the current filter text.
+fn vault_refresh_list() {
+    VAULT_UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        clear_children(&ui.list);
+        let filter_text = CefString::from(&ui.filter.text()).to_string();
+        let filter = filter_text.trim().to_ascii_lowercase();
+        let entries = VAULT_DATA.with(|d| {
+            d.borrow()
+                .as_ref()
+                .map(|v| v.entries.clone())
+                .unwrap_or_default()
+        });
+        let total = entries.len();
+        let mut shown = 0usize;
+        for (idx, c) in entries.iter().enumerate() {
+            let hay = format!("{} {} {} {}", c.site, c.url, c.username, c.note).to_ascii_lowercase();
+            if !filter.is_empty() && !hay.contains(&filter) {
+                continue;
+            }
+            // Keep rows inside the list panel's fixed area (10 rows * 30px = 300px < 349px).
+            if shown >= 10 {
+                break;
+            }
+            let title = format!("{} — {}", c.site, c.username);
+            let short = truncate_label(&title, 34);
+            if let Some(row) = make_vault_row(idx, &short) {
+                let mut v = View::from(&row);
+                ui.list.add_child_view(Some(&mut v));
+                shown += 1;
+            }
+        }
+        dbg_ui!("[rmb-vault] refresh filter={filter:?} shown={shown} total={total}");
+        let status = if !filter.is_empty() {
+            format!("{shown} of {} match", logins_label(total))
+        } else if total > shown {
+            format!("{shown} of {} shown — type to filter", logins_label(total))
+        } else {
+            format!("{} saved", logins_label(total))
+        };
+        ui.status.set_text(Some(&CefString::from(status.as_str())));
+        if let Some(w) = ui.window.as_ref() {
+            w.set_title(Some(&CefString::from(
+                format!("RMB Vault — {}", logins_label(total)).as_str(),
+            )));
+        }
+    });
+    schedule_vault_hit_log();
+}
+
+fn schedule_vault_refresh() {
+    let mut task = RmbVaultRefreshTask::new();
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    struct RmbVaultRefreshTask {}
+
+    impl Task {
+        fn execute(&self) {
+            vault_refresh_list();
+        }
+    }
+}
+
+fn vault_select(idx: usize) {
+    let Some(c) = vault_entry(idx) else {
+        return;
+    };
+    VAULT_UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        ui.selected = Some(idx);
+        ui.site.set_text(Some(&CefString::from(c.site.as_str())));
+        ui.username.set_text(Some(&CefString::from(c.username.as_str())));
+        ui.password.set_text(Some(&CefString::from(c.password.as_str())));
+        let msg = format!("Editing {} — click Save to update, New to add another.", c.site);
+        ui.status.set_text(Some(&CefString::from(msg.as_str())));
+    });
+    dbg_ui!("[rmb-vault] select idx={idx}");
+}
+
+fn vault_fill(idx: usize) {
+    let Some(c) = vault_entry(idx) else {
+        return;
+    };
+    let Some(browser) = main_browser() else {
+        set_vault_status("No active tab to fill.");
+        return;
+    };
+    let Some(frame) = browser.main_frame() else {
+        set_vault_status("Active tab has no frame yet.");
+        return;
+    };
+    let script = vault::autofill_script(&c.username, &c.password);
+    frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+    dbg_ui!("[rmb-vault] fill idx={idx} site={}", c.site);
+    set_vault_status(&format!("Filled {} into the active tab.", c.site));
+}
+
+fn vault_clear_form(ui: &mut VaultUi) {
+    ui.selected = None;
+    ui.site.set_text(Some(&CefString::from("")));
+    ui.username.set_text(Some(&CefString::from("")));
+    ui.password.set_text(Some(&CefString::from("")));
+}
+
+fn vault_delete_idx(idx: usize) {
+    let removed = VAULT_DATA.with(|d| {
+        let mut borrow = d.borrow_mut();
+        let Some(v) = borrow.as_mut() else {
+            return false;
+        };
+        if idx < v.entries.len() {
+            v.entries.remove(idx);
+            true
+        } else {
+            false
+        }
+    });
+    if !removed {
+        return;
+    }
+    persist_vault();
+    VAULT_UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if let Some(ui) = borrow.as_mut() {
+            if ui.selected == Some(idx) {
+                vault_clear_form(ui);
+            } else if let Some(sel) = ui.selected {
+                if sel > idx {
+                    ui.selected = Some(sel - 1);
+                }
+            }
+        }
+    });
+    dbg_ui!("[rmb-vault] deleted idx={idx}");
+    schedule_vault_refresh();
+}
+
+fn vault_save_form() {
+    let Some((site, username, password, selected)) = VAULT_UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        Some((
+            CefString::from(&ui.site.text()).to_string().trim().to_string(),
+            CefString::from(&ui.username.text()).to_string().trim().to_string(),
+            CefString::from(&ui.password.text()).to_string(),
+            ui.selected,
+        ))
+    }) else {
+        return;
+    };
+    if site.is_empty() {
+        set_vault_status("Site is required (a domain like example.com or https://example.com).");
+        return;
+    }
+    if password.is_empty() {
+        set_vault_status("Password is required.");
+        return;
+    }
+    let url = if site.starts_with("http://") || site.starts_with("https://") {
+        site.clone()
+    } else if site.contains('.') && !site.contains(' ') && !site.contains('/') {
+        format!("https://{site}")
+    } else {
+        String::new()
+    };
+    let cred = vault::Credential {
+        site: site.clone(),
+        url,
+        username: username.clone(),
+        password,
+        note: String::new(),
+    };
+    let saved_idx = VAULT_DATA.with(|d| {
+        let mut borrow = d.borrow_mut();
+        let v = borrow.as_mut()?;
+        if let Some(i) = selected {
+            if i < v.entries.len() {
+                v.entries[i] = cred;
+                return Some(i);
+            }
+        }
+        if let Some(i) = v
+            .entries
+            .iter()
+            .position(|e| e.site.eq_ignore_ascii_case(&cred.site) && e.username == cred.username)
+        {
+            v.entries[i] = cred;
+            return Some(i);
+        }
+        v.entries.push(cred);
+        Some(v.entries.len() - 1)
+    });
+    let Some(idx) = saved_idx else {
+        set_vault_status("Vault is not loaded.");
+        return;
+    };
+    let ok = persist_vault();
+    VAULT_UI.with(|cell| {
+        if let Some(ui) = cell.borrow_mut().as_mut() {
+            ui.selected = Some(idx);
+        }
+    });
+    vault_refresh_list();
+    let count = VAULT_DATA.with(|d| d.borrow().as_ref().map(|v| v.entries.len()).unwrap_or(0));
+    let msg = if ok {
+        format!("Saved {site} ({}).", logins_label(count))
+    } else {
+        "Failed to write vault.json!".to_string()
+    };
+    set_vault_status(&msg);
+    dbg_ui!("[rmb-vault] save idx={idx} ok={ok} count={count}");
+}
+
+fn vault_new_form() {
+    VAULT_UI.with(|cell| {
+        if let Some(ui) = cell.borrow_mut().as_mut() {
+            vault_clear_form(ui);
+            ui.status
+                .set_text(Some(&CefString::from("New login — fill in Site, Username, Password and click Save.")));
+            ui.site.request_focus();
+        }
+    });
+}
+
+fn vault_delete_selected() {
+    let selected = VAULT_UI.with(|cell| cell.borrow().as_ref().and_then(|ui| ui.selected));
+    match selected {
+        Some(idx) => vault_delete_idx(idx),
+        None => set_vault_status("Select a row first, or use Del on a row."),
+    }
+}
+
+fn make_form_row(label: &str, field: &Textfield) -> Panel {
+    let mut label_delegate = RmbNoopLabelButton::new();
+    let label_button = label_button_create(
+        Some(&mut label_delegate),
+        Some(&CefString::from(label)),
+    )
+    .expect("vault form label");
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        label_button.set_text_color(state, COLOR_TEXT_ACTIVE);
+    }
+    let row = panel_create(None).expect("vault form row");
+    let layout = row
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            inside_border_horizontal_spacing: 0,
+            inside_border_vertical_spacing: 2,
+            cross_axis_alignment: AxisAlignment::CENTER,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("vault form row layout");
+    let mut lv = View::from(&label_button);
+    row.add_child_view(Some(&mut lv));
+    let mut fv = View::from(field);
+    row.add_child_view(Some(&mut fv));
+    layout.set_flex_for_view(Some(&mut fv), 1);
+    row
+}
+
+fn open_vault_window() {
+    let existing = VAULT_UI.with(|cell| cell.borrow().as_ref().and_then(|u| u.window.clone()));
+    if let Some(win) = existing {
+        win.show();
+        return;
+    }
+    if !ensure_vault_data() {
+        return;
+    }
+
+    let mut filter_delegate = RmbVaultFilterDelegate::new();
+    let filter = textfield_create(Some(&mut filter_delegate)).expect("vault filter");
+    filter.set_placeholder_text(Some(&CefString::from("Filter by site or username")));
+
+    let mut new_delegate = RmbVaultNewButton::new();
+    let new_button = label_button_create(Some(&mut new_delegate), Some(&CefString::from("New")))
+        .expect("vault new button");
+    new_button.set_tooltip_text(Some(&CefString::from("Add a new login")));
+
+    let list = panel_create(None).expect("vault list panel");
+    list.set_background_color(0xFF_F1F3_F4);
+    list.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        between_child_spacing: 2,
+        inside_border_horizontal_spacing: 2,
+        inside_border_vertical_spacing: 2,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 0,
+        ..Default::default()
+    }))
+    .expect("vault list layout");
+
+    let site = textfield_create(Some(&mut RmbVaultFieldDelegate::new())).expect("vault site");
+    site.set_placeholder_text(Some(&CefString::from("example.com or https://example.com")));
+    let username = textfield_create(Some(&mut RmbVaultFieldDelegate::new())).expect("vault user");
+    username.set_placeholder_text(Some(&CefString::from("Username / e-mail")));
+    let password = textfield_create(Some(&mut RmbVaultFieldDelegate::new())).expect("vault pass");
+    password.set_placeholder_text(Some(&CefString::from("Password")));
+    password.set_password_input(1);
+
+    let mut save_delegate = RmbVaultSaveButton::new();
+    let save_button = label_button_create(Some(&mut save_delegate), Some(&CefString::from("Save")))
+        .expect("vault save button");
+    save_button.set_tooltip_text(Some(&CefString::from("Save the form (adds or updates)")));
+    let mut new_form_delegate = RmbVaultNewButton::new();
+    let new_form_button =
+        label_button_create(Some(&mut new_form_delegate), Some(&CefString::from("New")))
+            .expect("vault new form button");
+    let mut del_delegate = RmbVaultDeleteSelectedButton::new();
+    let delete_button =
+        label_button_create(Some(&mut del_delegate), Some(&CefString::from("Delete selected")))
+            .expect("vault delete button");
+
+    let mut status_delegate = RmbNoopLabelButton::new();
+    let status = label_button_create(Some(&mut status_delegate), Some(&CefString::from("")))
+        .expect("vault status label");
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        status.set_text_color(state, COLOR_TEXT_INACTIVE);
+    }
+
+    // header row: filter + New
+    let header = panel_create(None).expect("vault header");
+    let header_layout = header
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            inside_border_horizontal_spacing: 0,
+            inside_border_vertical_spacing: 0,
+            cross_axis_alignment: AxisAlignment::CENTER,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("vault header layout");
+    let mut filter_view = View::from(&filter);
+    header.add_child_view(Some(&mut filter_view));
+    header_layout.set_flex_for_view(Some(&mut filter_view), 1);
+    let mut new_view = View::from(&new_button);
+    header.add_child_view(Some(&mut new_view));
+
+    // form rows
+    let site_row = make_form_row("Site", &site);
+    let user_row = make_form_row("Username", &username);
+    let pass_row = make_form_row("Password", &password);
+
+    // action row
+    let actions = panel_create(None).expect("vault actions");
+    actions
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            inside_border_horizontal_spacing: 0,
+            inside_border_vertical_spacing: 0,
+            cross_axis_alignment: AxisAlignment::CENTER,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("vault actions layout");
+    for button in [&save_button, &new_form_button, &delete_button] {
+        let mut v = View::from(button);
+        actions.add_child_view(Some(&mut v));
+    }
+
+    let root = panel_create(None).expect("vault root");
+    let root_layout = root
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 0,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            between_child_spacing: 6,
+            inside_border_horizontal_spacing: 10,
+            inside_border_vertical_spacing: 10,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("vault root layout");
+    let mut header_view = View::from(&header);
+    root.add_child_view(Some(&mut header_view));
+    let mut list_view = View::from(&list);
+    root.add_child_view(Some(&mut list_view));
+    root_layout.set_flex_for_view(Some(&mut list_view), 1);
+    for row in [&site_row, &user_row, &pass_row, &actions] {
+        let mut v = View::from(row);
+        root.add_child_view(Some(&mut v));
+    }
+    let mut status_view = View::from(&status);
+    root.add_child_view(Some(&mut status_view));
+
+    VAULT_UI.with(|cell| {
+        *cell.borrow_mut() = Some(VaultUi {
+            window: None,
+            filter: filter.clone(),
+            new_button: new_button.clone(),
+            list: list.clone(),
+            site: site.clone(),
+            username: username.clone(),
+            password: password.clone(),
+            save_button: save_button.clone(),
+            new_form_button: new_form_button.clone(),
+            delete_button: delete_button.clone(),
+            status: status.clone(),
+            selected: None,
+        });
+    });
+
+    let mut delegate = RmbVaultWindowDelegate::new(RefCell::new(Some(root)));
+    let win = window_create_top_level(Some(&mut delegate));
+    if let Some(w) = win {
+        VAULT_UI.with(|cell| {
+            if let Some(ui) = cell.borrow_mut().as_mut() {
+                ui.window = Some(w);
+            }
+        });
+        vault_refresh_list();
+        dbg_ui!("[rmb-vault] window opened");
+    }
+}
+
+fn close_vault_window() {
+    let win = VAULT_UI.with(|cell| cell.borrow().as_ref().and_then(|u| u.window.clone()));
+    if let Some(w) = win {
+        if w.is_closed() == 0 {
+            w.close();
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbVaultHitTask {}
+
+    impl Task {
+        fn execute(&self) {
+            log_vault_hits();
+        }
+    }
+}
+
+fn schedule_vault_hit_log() {
+    let mut task = RmbVaultHitTask::new();
+    match task_runner_get_for_thread(ThreadId::UI) {
+        Some(runner) => {
+            runner.post_delayed_task(Some(&mut task), 300);
+        }
+        None => {
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+/// Debug-only geometry dump of the vault window widgets (consumed by UI tests).
+fn log_vault_hits() {
+    if !debug_ui() {
+        return;
+    }
+    VAULT_UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return;
+        };
+        let fmt = |r: Rect| format!("({},{},{}x{})", r.x, r.y, r.width, r.height);
+        let list = ui.list.bounds();
+        dbg_ui!(
+            "[rmb-vhit] w={} filter={} new={} site={} user={} pass={} save={} addnew={} delsel={} list={}",
+            list.width,
+            fmt(ui.filter.bounds()),
+            fmt(ui.new_button.bounds()),
+            fmt(ui.site.bounds()),
+            fmt(ui.username.bounds()),
+            fmt(ui.password.bounds()),
+            fmt(ui.save_button.bounds()),
+            fmt(ui.new_form_button.bounds()),
+            fmt(ui.delete_button.bounds()),
+            fmt(list.clone())
+        );
+        dbg_ui!("[rmb-vhit] rows={}", ui.list.child_view_count());
+        for i in 0..ui.list.child_view_count().min(2) {
+            if let Some(row) = ui.list.child_view_at(i as i32) {
+                dbg_ui!("[rmb-vhit] row{i}={}", fmt(row.bounds()));
+                if let Some(panel) = row.as_panel() {
+                    for j in 0..panel.child_view_count() {
+                        if let Some(c) = panel.child_view_at(j as i32) {
+                            dbg_ui!("[rmb-vhit] row{i}c{j}={}", fmt(c.bounds()));
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Inject the matching login (if any) into a freshly loaded page.
+fn autofill_for_url(url: &str, frame: &mut Frame) -> bool {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return false;
+    }
+    if !ensure_vault_data() {
+        return false;
+    }
+    let cred = VAULT_DATA.with(|d| {
+        d.borrow()
+            .as_ref()
+            .and_then(|v| vault::find_for_url(&v.entries, url).cloned())
+    });
+    let Some(c) = cred else {
+        return false;
+    };
+    let script = vault::autofill_script(&c.username, &c.password);
+    frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+    dbg_ui!("[rmb-vault] autofill {url} -> {}", c.site);
+    true
+}
+
+wrap_load_handler! {
+    struct RmbLoadHandler;
+
+    impl LoadHandler {
+        fn on_load_end(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _http_status_code: i32,
+        ) {
+            let Some(frame) = frame else {
+                return;
+            };
+            if frame.is_main() == 0 {
+                return;
+            }
+            let url = CefString::from(&frame.url()).to_string();
+            autofill_for_url(&url, frame);
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct RmbVaultFilterDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 360, height: 30 }
+        }
+    }
+    impl TextfieldDelegate {
+        fn on_key_event(
+            &self,
+            _textfield: Option<&mut Textfield>,
+            event: Option<&KeyEvent>,
+        ) -> i32 {
+            if let Some(ev) = event {
+                dbg_ui!("[rmb-vault] filter key {:?} vk={}", ev.type_, ev.windows_key_code);
+                let enter_down =
+                    ev.type_ == KeyEventType::KEYDOWN && ev.windows_key_code == 13;
+                if enter_down || ev.type_ == KeyEventType::KEYUP {
+                    schedule_vault_refresh();
+                }
+            }
+            0
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct RmbVaultFieldDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 400, height: 30 }
+        }
+    }
+    impl TextfieldDelegate {}
+}
+
+wrap_button_delegate! {
+    struct RmbVaultRowButton {
+        idx: usize,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 380, height: 28 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            vault_select(self.idx);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbVaultFillButton {
+        idx: usize,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 56, height: 28 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            vault_fill(self.idx);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbVaultDeleteButton {
+        idx: usize,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 44, height: 28 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            vault_delete_idx(self.idx);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbVaultSaveButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 90, height: 30 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            vault_save_form();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbVaultNewButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 70, height: 30 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            vault_new_form();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbVaultDeleteSelectedButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 130, height: 30 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            vault_delete_selected();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbNoopLabelButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 78, height: 28 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_window_delegate! {
+    struct RmbVaultWindowDelegate {
+        root: RefCell<Option<Panel>>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 680, height: 600 }
+        }
+    }
+
+    impl PanelDelegate {}
+
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(window) = window else {
+                return;
+            };
+            {
+                let root = self.root.borrow();
+                if let Some(root) = root.as_ref() {
+                    let mut view = View::from(root);
+                    window.add_child_view(Some(&mut view));
+                }
+            }
+            window.set_title(Some(&CefString::from("RMB Vault")));
+            window.show();
+            VAULT_UI.with(|cell| {
+                if let Some(ui) = cell.borrow().as_ref() {
+                    ui.filter.request_focus();
+                }
+            });
+            vault_refresh_list();
+        }
+
+        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            VAULT_UI.with(|cell| {
+                cell.borrow_mut().take();
+            });
+            self.root.borrow_mut().take();
+            dbg_ui!("[rmb-vault] window destroyed");
+        }
+
+        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+    }
+}
+
 // ---------------------------------------------------------------- window / browser shell
 
 wrap_window_delegate! {
@@ -1165,6 +2292,7 @@ wrap_window_delegate! {
                 window.set_accelerator(CMD_PREV_TAB, 0x09, 1, 1, 0, 1); // Ctrl+Shift+Tab
                 window.set_accelerator(CMD_FOCUS_ADDRESS, 0x4C, 0, 1, 0, 1); // Ctrl+L
                 window.set_accelerator(CMD_RELOAD, 0x52, 0, 1, 0, 1); // Ctrl+R
+                window.set_accelerator(CMD_BOOKMARK, 0x44, 0, 1, 0, 1); // Ctrl+D
                 window.set_accelerator(CMD_NEW_SPACE, 0x4E, 1, 1, 0, 1); // Ctrl+Shift+N
                 for digit in 1..=9i32 {
                     window.set_accelerator(CMD_SPACE_BASE + digit, 0x31 + (digit - 1), 0, 1, 0, 1);
@@ -1203,7 +2331,9 @@ wrap_window_delegate! {
 
         fn on_window_closing(&self, _window: Option<&mut Window>) {
             if self.root.borrow().is_some() {
-                // Main window is going away; stop tab bookkeeping before CEF tears browsers down.
+                // Main window is going away; close the vault window and stop tab bookkeeping
+                // before CEF tears browsers down.
+                close_vault_window();
                 UI.with(|ui| {
                     ui.borrow_mut().take();
                 });
@@ -1277,6 +2407,10 @@ wrap_window_delegate! {
                 }
                 CMD_NEW_SPACE => {
                     add_space();
+                    1
+                }
+                CMD_BOOKMARK => {
+                    toggle_bookmark_active();
                     1
                 }
                 id if id > CMD_SPACE_BASE && id <= CMD_SPACE_BASE + 9 => {
@@ -1442,6 +2576,10 @@ wrap_client! {
             Some(RmbDisplayHandler::new())
         }
 
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(RmbLoadHandler::new())
+        }
+
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(RmbLifeSpanHandler::new())
         }
@@ -1491,6 +2629,18 @@ wrap_browser_process_handler! {
                 textfield_create(Some(&mut address_delegate)).expect("create address bar");
             address.set_placeholder_text(Some(&CefString::from("Search or enter address")));
 
+            let mut star_delegate = RmbBookmarkStarButton::new();
+            let star_button =
+                label_button_create(Some(&mut star_delegate), Some(&CefString::from("☆")))
+                    .expect("create bookmark star");
+            star_button.set_tooltip_text(Some(&CefString::from("Bookmark this page (Ctrl+D)")));
+
+            let mut key_delegate = RmbVaultOpenButton::new();
+            let key_button =
+                label_button_create(Some(&mut key_delegate), Some(&CefString::from("🔑")))
+                    .expect("create password vault button");
+            key_button.set_tooltip_text(Some(&CefString::from("Password vault")));
+
             let toolbar = panel_create(None).expect("create toolbar panel");
             toolbar.set_background_color(COLOR_TOOLBAR);
             let toolbar_layout = toolbar
@@ -1511,6 +2661,10 @@ wrap_browser_process_handler! {
             let mut address_view = View::from(&address);
             toolbar.add_child_view(Some(&mut address_view));
             toolbar_layout.set_flex_for_view(Some(&mut address_view), 1);
+            let mut star_view = View::from(&star_button);
+            toolbar.add_child_view(Some(&mut star_view));
+            let mut key_view = View::from(&key_button);
+            toolbar.add_child_view(Some(&mut key_view));
 
             let profile_dir = {
                 let exe_dir = std::env::current_exe()
@@ -1579,6 +2733,23 @@ wrap_browser_process_handler! {
             .expect("create new tab button");
             new_tab_button.set_tooltip_text(Some(&CefString::from("New tab (Ctrl+T)")));
 
+            // --- bookmarks bar: one chip per bookmark, hidden while empty ---
+            let bookmarks_bar = panel_create(None).expect("create bookmarks bar");
+            bookmarks_bar.set_background_color(COLOR_BOOKMARKS_BAR);
+            bookmarks_bar
+                .set_to_box_layout(Some(&BoxLayoutSettings {
+                    horizontal: 1,
+                    between_child_spacing: 4,
+                    inside_border_horizontal_spacing: 6,
+                    inside_border_vertical_spacing: 3,
+                    cross_axis_alignment: AxisAlignment::CENTER,
+                    default_flex: 0,
+                    ..Default::default()
+                }))
+                .expect("bookmarks bar layout");
+            bookmarks_bar.set_visible(0);
+            let initial_bookmarks = bookmarks::load(&profile_dir);
+
             // --- content host: only the active tab's BrowserView lives here ---
             let content = panel_create(None).expect("create content host");
             let content_layout = content
@@ -1598,6 +2769,10 @@ wrap_browser_process_handler! {
                     content: content.clone(),
                     content_layout,
                     address: address.clone(),
+                    star_button: star_button.clone(),
+                    key_button: key_button.clone(),
+                    bookmarks_bar: bookmarks_bar.clone(),
+                    bookmarks: initial_bookmarks,
                     plus_button: new_tab_button.clone(),
                     space_plus_button: space_plus_button.clone(),
                     spaces: vec![SpaceState {
@@ -1622,6 +2797,7 @@ wrap_browser_process_handler! {
                     update_tab_styles(ui);
                 }
             });
+            rebuild_bookmarks_bar_now();
 
             // First tab.
             open_new_tab(&start_url);
@@ -1642,6 +2818,8 @@ wrap_browser_process_handler! {
             root.add_child_view(Some(&mut tab_bar_view));
             let mut toolbar_view = View::from(&toolbar);
             root.add_child_view(Some(&mut toolbar_view));
+            let mut bookmarks_view = View::from(&bookmarks_bar);
+            root.add_child_view(Some(&mut bookmarks_view));
             let mut content_view = View::from(&content);
             root.add_child_view(Some(&mut content_view));
             root_layout.set_flex_for_view(Some(&mut content_view), 1);

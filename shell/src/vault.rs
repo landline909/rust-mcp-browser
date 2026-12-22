@@ -1,0 +1,437 @@
+//! Password vault for rmb-shell.
+//!
+//! * Entries are serialized as JSON and encrypted with AES-256-GCM using a random 256-bit
+//!   vault key (`<profile>/vault.key`).
+//! * On Windows the vault key is wrapped with DPAPI (CurrentUser scope), so it can only be
+//!   read by the same Windows user account on the same machine — the vault unlocks silently
+//!   on startup, similar to Chrome's os_crypt.
+//! * The encrypted payload lives in `<profile>/vault.json` as
+//!   `{"v":1,"alg":"AES-256-GCM","nonce":"<b64>","data":"<b64>"}`.
+//! * `autofill_script` builds the JavaScript injected into a page to fill the login form.
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Credential {
+    /// Display name / host, e.g. "example.com" or "GitHub".
+    pub site: String,
+    /// Optional full URL used for matching (falls back to `site`).
+    #[serde(default)]
+    pub url: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VaultFile {
+    v: u32,
+    alg: String,
+    nonce: String,
+    data: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Plain {
+    entries: Vec<Credential>,
+}
+
+fn key_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("vault.key")
+}
+
+fn vault_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("vault.json")
+}
+
+/// Load the vault key, creating a fresh random one (wrapped with DPAPI on Windows) if needed.
+pub fn load_or_create_key(profile_dir: &Path) -> Option<[u8; 32]> {
+    let kp = key_path(profile_dir);
+    if let Ok(raw) = std::fs::read(&kp) {
+        if let Some(k) = unprotect(&raw) {
+            if k.len() == 32 {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&k);
+                return Some(out);
+            }
+        }
+    }
+    let mut fresh = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut fresh);
+    let wrapped = protect(&fresh)?;
+    let _ = std::fs::create_dir_all(profile_dir);
+    std::fs::write(&kp, wrapped).ok()?;
+    Some(fresh)
+}
+
+/// Load all credentials. A missing or undecryptable vault yields an empty list.
+pub fn load(profile_dir: &Path, key: &[u8; 32]) -> Vec<Credential> {
+    let Ok(text) = std::fs::read_to_string(vault_path(profile_dir)) else {
+        return Vec::new();
+    };
+    let Ok(file) = serde_json::from_str::<VaultFile>(&text) else {
+        return Vec::new();
+    };
+    if file.v != 1 || file.alg != "AES-256-GCM" {
+        return Vec::new();
+    }
+    let (Ok(nonce), Ok(data)) = (B64.decode(file.nonce), B64.decode(file.data)) else {
+        return Vec::new();
+    };
+    if nonce.len() != 12 {
+        return Vec::new();
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).ok();
+    let Some(cipher) = cipher else {
+        return Vec::new();
+    };
+    let Ok(plain) = cipher.decrypt(Nonce::from_slice(&nonce), data.as_slice()) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Plain>(&plain)
+        .map(|p| p.entries)
+        .unwrap_or_default()
+}
+
+/// Encrypt and write all credentials atomically-ish (temp file + rename).
+pub fn save(profile_dir: &Path, key: &[u8; 32], entries: &[Credential]) -> bool {
+    let Ok(cipher) = Aes256Gcm::new_from_slice(key) else {
+        return false;
+    };
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let Ok(plain) = serde_json::to_vec(&Plain {
+        entries: entries.to_vec(),
+    }) else {
+        return false;
+    };
+    let Ok(data) = cipher.encrypt(Nonce::from_slice(&nonce), plain.as_slice()) else {
+        return false;
+    };
+    let file = VaultFile {
+        v: 1,
+        alg: "AES-256-GCM".to_string(),
+        nonce: B64.encode(nonce),
+        data: B64.encode(data),
+    };
+    let Ok(json) = serde_json::to_string_pretty(&file) else {
+        return false;
+    };
+    let _ = std::fs::create_dir_all(profile_dir);
+    let tmp = profile_dir.join("vault.json.tmp");
+    if std::fs::write(&tmp, json).is_err() {
+        return false;
+    }
+    std::fs::rename(&tmp, vault_path(profile_dir)).is_ok()
+}
+
+/// Lower-case host name of an http(s)/file URL without a leading `www.`.
+pub fn host_of(url: &str) -> Option<String> {
+    let u = url.trim();
+    let rest = u.split_once("://").map(|(_, r)| r)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).trim().to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn site_host(cred: &Credential) -> Option<String> {
+    if let Some(h) = host_of(&cred.url) {
+        return Some(h);
+    }
+    // A bare hostname (no scheme) in `site` also counts.
+    let s = cred.site.trim().to_ascii_lowercase();
+    let s = s.strip_prefix("www.").unwrap_or(&s).trim_end_matches('/').to_string();
+    if s.contains('.') && !s.contains(' ') && !s.contains('/') {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+/// Score how well a credential matches a host: 2 = exact host, 1 = parent/child domain.
+fn match_score(cred: &Credential, host: &str) -> u8 {
+    let Some(site) = site_host(cred) else {
+        return 0;
+    };
+    if site == host {
+        return 2;
+    }
+    if site.len() > 3 && host.ends_with(&format!(".{site}")) {
+        return 1;
+    }
+    if host.len() > 3 && site.ends_with(&format!(".{host}")) {
+        return 1;
+    }
+    0
+}
+
+/// Best credential for a page URL (exact host wins over subdomain matches; first wins ties).
+pub fn find_for_url<'a>(entries: &'a [Credential], url: &str) -> Option<&'a Credential> {
+    let host = host_of(url)?;
+    let mut best: Option<(u8, &Credential)> = None;
+    for c in entries {
+        let score = match_score(c, &host);
+        if score == 0 {
+            continue;
+        }
+        if best.map(|(s, _)| score > s).unwrap_or(true) {
+            best = Some((score, c));
+        }
+        if score == 2 && best.map(|(s, _)| s == 2).unwrap_or(false) {
+            break;
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+fn js_string(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// JavaScript that fills the login form on the current page. It refuses to overwrite a
+/// password the user already typed and flashes the filled fields briefly.
+pub fn autofill_script(username: &str, password: &str) -> String {
+    format!(
+        r#"(function(){{
+  try {{
+    if (window.top !== window) return 'noop';
+    var visible = function(e){{
+      var r = e.getBoundingClientRect();
+      var st = window.getComputedStyle(e);
+      return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none' && !e.disabled && !e.readOnly;
+    }};
+    var pws = Array.prototype.slice.call(document.querySelectorAll('input[type=password]')).filter(visible);
+    if (!pws.length) return 'no-password-field';
+    var pw = pws[0];
+    if (pw.value) return 'already-filled';
+    var scope = pw.form || document;
+    var texts = Array.prototype.slice.call(scope.querySelectorAll('input')).filter(function(e){{
+      var t = (e.getAttribute('type') || 'text').toLowerCase();
+      return (t === 'text' || t === 'email' || t === 'tel' || t === '') && visible(e) && e !== pw;
+    }});
+    var user = null;
+    for (var i = 0; i < texts.length; i++) {{
+      if (texts[i].compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING) user = texts[i];
+    }}
+    if (!user) {{
+      user = texts.filter(function(e){{ return /user|email|account|login|name/i.test((e.name || '') + ' ' + (e.id || '') + ' ' + (e.placeholder || '')); }})[0] || null;
+    }}
+    var setVal = function(el, v) {{
+      var d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      d.set.call(el, v);
+      el.dispatchEvent(new Event('input', {{bubbles: true}}));
+      el.dispatchEvent(new Event('change', {{bubbles: true}}));
+    }};
+    var flash = function(el) {{
+      var prev = el.style.backgroundColor;
+      el.style.backgroundColor = '#fff8c5';
+      setTimeout(function(){{ el.style.backgroundColor = prev; }}, 2500);
+    }};
+    if (user && !user.value) {{ setVal(user, {username}); flash(user); }}
+    setVal(pw, {password}); flash(pw);
+    return 'filled';
+  }} catch (e) {{ return 'error:' + e; }}
+}})()"#,
+        username = js_string(username),
+        password = js_string(password),
+    )
+}
+
+// ---------------------------------------------------------------- key protection
+
+#[cfg(windows)]
+fn protect(raw: &[u8]) -> Option<Vec<u8>> {
+    dpapi::protect(raw)
+}
+
+#[cfg(windows)]
+fn unprotect(raw: &[u8]) -> Option<Vec<u8>> {
+    dpapi::unprotect(raw)
+}
+
+#[cfg(not(windows))]
+fn protect(raw: &[u8]) -> Option<Vec<u8>> {
+    Some(raw.to_vec())
+}
+
+#[cfg(not(windows))]
+fn unprotect(raw: &[u8]) -> Option<Vec<u8>> {
+    Some(raw.to_vec())
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const c_void,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const c_void,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    fn take(blob: DataBlob) -> Vec<u8> {
+        if blob.pb_data.is_null() || blob.cb_data == 0 {
+            return Vec::new();
+        }
+        let out = unsafe { std::slice::from_raw_parts(blob.pb_data, blob.cb_data as usize).to_vec() };
+        unsafe {
+            LocalFree(blob.pb_data as *mut c_void);
+        }
+        out
+    }
+
+    pub fn protect(raw: &[u8]) -> Option<Vec<u8>> {
+        let input = DataBlob {
+            cb_data: raw.len() as u32,
+            pb_data: raw.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        // Scope = CurrentUser (default when no CRYPTPROTECT_LOCAL_MACHINE flag is passed).
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let out = take(output);
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    pub fn unprotect(raw: &[u8]) -> Option<Vec<u8>> {
+        let input = DataBlob {
+            cb_data: raw.len() as u32,
+            pb_data: raw.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let out = take(output);
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rmb-vault-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = load_or_create_key(&dir).unwrap();
+        let key2 = load_or_create_key(&dir).unwrap();
+        assert_eq!(key, key2, "key must round-trip through DPAPI");
+        let entries = vec![Credential {
+            site: "example.com".into(),
+            url: "https://example.com".into(),
+            username: "alice".into(),
+            password: "s3cret".into(),
+            note: String::new(),
+        }];
+        assert!(save(&dir, &key, &entries));
+        // File on disk must not contain the plaintext password.
+        let raw = std::fs::read_to_string(dir.join("vault.json")).unwrap();
+        assert!(!raw.contains("s3cret"));
+        assert_eq!(load(&dir, &key), entries);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn match_hosts() {
+        let mk = |site: &str, url: &str| Credential {
+            site: site.into(),
+            url: url.into(),
+            username: "u".into(),
+            password: "p".into(),
+            note: String::new(),
+        };
+        let entries = vec![
+            mk("mail.qq.com", "https://mail.qq.com/"),
+            mk("qq.com", "https://qq.com/"),
+            mk("GitHub", "https://github.com/login"),
+            mk("Router", ""),
+        ];
+        assert_eq!(find_for_url(&entries, "https://mail.qq.com/cgi-bin/login").unwrap().site, "mail.qq.com");
+        assert_eq!(find_for_url(&entries, "https://www.qq.com/").unwrap().site, "qq.com");
+        assert_eq!(find_for_url(&entries, "https://github.com/").unwrap().site, "GitHub");
+        assert!(find_for_url(&entries, "https://example.org/").is_none());
+        assert_eq!(host_of("https://user:pw@www.Example.com:8443/x"), Some("example.com".into()));
+    }
+}
