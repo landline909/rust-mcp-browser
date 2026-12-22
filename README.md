@@ -2,7 +2,7 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）和多标签栏，并暴露 CDP（端口 9222），MCP 可完整驱动它。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离）→ P2 书签 / 密码库 / 扩展。
+> 状态：**P0 驱动层已完成**；**P1 CEF 自研浏览器外壳 `rmb-shell`** 已能打开原生窗口、加载网页、带工具栏（后退/前进/刷新 + 地址栏）、多标签栏和隔离的 Space（独立标签组 + 独立 Cookie/存储/缓存），并暴露 CDP（端口 9222），MCP 可完整驱动它。路线：P0 Rust MCP + CDP → P1 CEF 内核 + Rust 外壳（工具栏 ✓ / 多标签 ✓ / Space 隔离 ✓）→ P2 书签 / 密码库 / 扩展。
 >
 > 仓库：<https://github.com/landline909/rust-mcp-browser>
 
@@ -32,7 +32,7 @@
 
 ## P1：CEF 自发浏览器外壳（`shell/`）
 
-`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800），带后退 / 前进 / 刷新按钮和地址栏（回车导航，裸域名自动补 `https://`，无协议内容走搜索，Esc 恢复当前网址，地址栏跟随页面导航自动更新）；顶部是标签栏，支持 `+` 新建、点击标题切换、点 `×` 关闭（关闭当前标签自动切到相邻标签，关掉最后一个标签即退出），快捷键 Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+L / Ctrl+R，页面里 `target=_blank` / `window.open` 直接在标签栏新开标签（DevTools 才用独立窗口）；同时同步页面标题，并在 `127.0.0.1:9222` 暴露标准 CDP 接口。
+`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800），带后退 / 前进 / 刷新按钮和地址栏（回车导航，裸域名自动补 `https://`，无协议内容走搜索，Esc 恢复当前网址，地址栏跟随页面导航自动更新）；顶部是 Space 栏（每个 Space 一个标签芯片 + `+` 新建）和标签栏，支持 `+` 新建标签、点击标题切换、点 `×` 关闭（关闭当前标签自动切到相邻标签，关掉某个 Space 的最后一个标签会跳到其他还有页面的 Space，全部关完才退出），快捷键 Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+L / Ctrl+R / Ctrl+Shift+N（新 Space）/ Ctrl+1..9（切 Space），页面里 `target=_blank` / `window.open` 直接在标签栏新开标签（DevTools 才用独立窗口）；每个 Space 用独立的 CEF RequestContext，Cookie / localStorage / 缓存互不可见（落在 `<数据目录>/space-<id>` 独立 profile 里，重启后保留）。同时同步页面标题，并在 `127.0.0.1:9222` 暴露标准 CDP 接口。
 
 ```sh
 cd shell && cargo build --release

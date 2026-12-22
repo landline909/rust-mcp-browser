@@ -6,9 +6,11 @@ What it does today:
 
 - Opens a native top-level window (CEF Views, 1280x800) with a browser toolbar: Back / Forward / Reload buttons and an address bar.
 - Address bar: type a URL (or search terms) and press Enter; `https://` is added automatically for hosts (`example.org` → `https://example.org/`), plain words fall back to a Bing search. Esc restores the current page URL. The bar follows navigation automatically (including CDP-driven navigation).
+- Space bar on top: each Space is an isolated workspace with its own tabs and its own CEF `RequestContext` (a separate Chromium profile stored in `<user-data-dir>/space-<id>`: cookies, localStorage, IndexedDB and cache are not shared between Spaces and survive restarts). Click a chip to switch, `+` (or Ctrl+Shift+N) creates a new Space, Ctrl+1..9 jumps to the n-th Space; switching to an empty Space gives it a fresh blank tab, and closing a Space's last tab hops to another Space that still has pages (the window only closes when every Space is tab-less).
 - Tab bar above the toolbar: `+` opens a new tab, clicking a tab title switches to it, `×` closes it (closing the active tab activates its neighbour; closing the last tab closes the window and exits). Tab titles follow the page title and are truncated to 22 cells.
 - Keyboard shortcuts on the main window: Ctrl+T (new tab), Ctrl+W (close tab), Ctrl+Tab / Ctrl+Shift+Tab (next / previous tab), Ctrl+L (focus address bar), Ctrl+R (reload).
 - `target=_blank` / `window.open` popups open as new tabs in the tab bar; DevTools popups still get their own window.
+- New tabs/popups open in the active Space and inherit its isolation; the address bar, back/forward and reload act on the active tab of the active Space.
 - Updates the window title from the page title.
 - Accepts `--url=...`, `RMB_REMOTE_DEBUG_PORT` (default `9222`), `RMB_USER_DATA_DIR` (default `<exe dir>/rmb-shell-data`) and `RMB_DEBUG_KEYS=1` (log address-bar key events).
 - Exposes a standard Chrome DevTools (CDP) endpoint on `http://127.0.0.1:9222` (`/json/version`, `/json/list`, browser/page WebSockets).
