@@ -19,7 +19,7 @@ RequestExecutionLevel user
 !define APP_NAME      "RMB Browser"
 !define APP_ID        "RMBBrowser"
 !define APP_EXE       "rmb-shell.exe"
-!define APP_VER       "0.7.2"
+!define APP_VER       "0.7.3"
 !define APP_PUBLISHER "RMB"
 !define APP_URL       "https://www.bing.com/"
 !define APP_ARGS      "--url=${APP_URL} --disable-gpu"
@@ -44,7 +44,7 @@ BrandingText "${APP_NAME} ${APP_VER}"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
-VIProductVersion "0.7.2.0"
+VIProductVersion "0.7.3.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VER}"
@@ -88,9 +88,17 @@ FunctionEnd
 Section "RMB Browser（必需）" SEC_MAIN
   SectionIn RO
   ; Upgrade in place: stop a running copy first, otherwise rmb-shell.exe / libcef.dll are locked.
-  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE} /T`
+  ; IMPORTANT: never pass /T here. When the running browser launched this installer (in-app
+  ; update), the installer process is a child of rmb-shell.exe, so /T kills the installer
+  ; itself mid-install (no finish page, no relaunch). CEF helpers are all rmb-shell.exe too,
+  ; so /IM alone stops the whole browser.
+  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE}`
   Pop $0
-  Sleep 800
+  Sleep 700
+  ; Second pass catches helpers that were still starting up.
+  nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE}`
+  Pop $0
+  Sleep 500
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File /r "${PAYLOAD_DIR}\*.*"

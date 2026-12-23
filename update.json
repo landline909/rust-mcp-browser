@@ -1,9 +1,9 @@
 {
-  "version": "0.7.2",
-  "url": "http://10.126.126.2/RMB-Browser-Setup-0.7.2.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.2.exe",
+  "version": "0.7.3",
+  "url": "http://10.126.126.2/RMB-Browser-Setup-0.7.3.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.3.exe",
   "page": "http://10.126.126.2/rmb/",
-  "sha256": "0fd069cf2b11b96a578c1337b1ce55a6cea53fdabf2d2e1f3367170af35392e6",
-  "size": 149950091,
-  "notes": "更新内容：\n- 窗口拖拽修复：顶栏空白处按住即可拖动窗口；最大化时拖动会先还原并跟随鼠标；双击顶栏在最大化/还原间切换\n- 界面质感：全套顶栏/工具栏图标重绘为统一线宽的矢量图标（前进/后退/刷新、收藏星标、密码钥匙、下载、空间四宫格、最小化/最大化/关闭等），窗口按钮悬停配色优化\n- 空间总览页重做：全新卡片式页面，彩色预览卡 + 当前空间标记 + 标签数 + 空空间提示 + 新建空间卡；支持 Esc 返回、刷新、点击卡片切换空间\n- 含 0.7.1 全部更新：安装目录随包附带 GNU AGPL-3.0-or-later 全文 LICENSE、商业授权说明 COMMERCIAL-LICENSE.md、贡献者许可协议 CLA.md、第三方声明 THIRD_PARTY_NOTICES.txt、CREDITS.html（AGPL-3.0-or-later + 商业授权双许可）\n- 含 0.7.0 全部更新：AI 控制可视化（底部任务条 + 动作气泡 + browser_task）、离线取字 browser_ocr、Ego 风格界面\n- 含 0.6.2 / 0.6.1 / 0.6.0 / 0.5.x 全部更新"
+  "sha256": "9b3eed6e8a9587a4254f56250251d63248bd97d2b2448f8afa12698350423a57",
+  "size": 149956831,
+  "notes": "更新内容：\n- 修复自动升级中断：从旧版本（如 0.7.1 / 0.7.2）点「是」下载安装时，安装器清掉旧浏览器进程会误杀自己，导致没有任何提示就消失、没有「安装完成」页也无法点「完成」重新打开。现在升级会正常走完并显示完成页，「立即运行 RMB Browser」默认勾选，点完成后自动打开新版本\n- 含 0.7.2 全部更新：无边框窗口可拖拽（顶栏空白处按住即可拖动、双击最大化/还原、最大化拖动先还原）、28 个矢量重绘图标、卡片式空间总览页（Esc 返回、刷新、点卡片切换空间）\n- 含 0.7.1 全部更新：安装包随附 LICENSE（AGPL-3.0-or-later 全文）、COMMERCIAL-LICENSE.md、CLA.md、THIRD_PARTY_NOTICES.txt、CREDITS.html（AGPL-3.0-or-later + 商业授权双许可）\n- 含 0.7.0 及更早全部更新：离线取字 browser_ocr、AI 任务条与动作气泡、Ego 风格界面等"
 }

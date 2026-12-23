@@ -7,16 +7,16 @@
 
 一、安装包从哪来
 ----------------
-- 共享盘：Z://AI工具推荐//rmb浏览器//RMB-Browser-Setup-0.7.2.exe
+- 共享盘：Z://AI工具推荐//rmb浏览器//RMB-Browser-Setup-0.7.3.exe
 - 下载页：http://10.126.126.2/rmb/
-- 直链：  http://10.126.126.2/RMB-Browser-Setup-0.7.2.exe
+- 直链：  http://10.126.126.2/RMB-Browser-Setup-0.7.3.exe
 
 文件名里的版本号越大越新，装最新那个即可。已装过旧版可直接装新版覆盖，书签、空间、历史、密码都保留。
 
 
 二、怎么装（Windows）
 --------------------
-1. 双击 RMB-Browser-Setup-0.7.2.exe。
+1. 双击 RMB-Browser-Setup-0.7.3.exe。
 2. 如果 Windows 弹出蓝框「Windows 已保护你的电脑」
    （提示 Microsoft Defender SmartScreen 已阻止无法识别的应用启动）：
    - 这是 Windows 对还没有代码签名证书的新程序的例行提醒，不是报毒。
