@@ -8807,6 +8807,12 @@ wrap_app! {
         /// pages) in the light palette no matter what Windows' app colour mode is. Without
         /// this, a machine in dark app mode renders half of this chrome light (the colours
         /// painted by hand below) and half dark (everything CEF themes), which looks broken.
+        ///
+        /// Software rendering is the default: on Windows boxes reached over remote desktop
+        /// or carrying virtual display drivers, Chromium's GPU process dies on startup with
+        /// a breakpoint (0x80000003), which Windows surfaces as an "应用程序错误" dialog and
+        /// leaves the page blank. Without a GPU process the browser paints the same in
+        /// software and starts cleanly everywhere; `RMB_ENABLE_GPU=1` opts back in.
         fn on_before_command_line_processing(
             &self,
             _process_type: Option<&CefString>,
@@ -8816,6 +8822,12 @@ wrap_app! {
                 let switch = CefString::from("force-light-mode");
                 if cmd.has_switch(Some(&switch)) == 0 {
                     cmd.append_switch(Some(&switch));
+                }
+                if !gpu_enabled_by_env() {
+                    let no_gpu = CefString::from("disable-gpu");
+                    if cmd.has_switch(Some(&no_gpu)) == 0 {
+                        cmd.append_switch(Some(&no_gpu));
+                    }
                 }
             }
         }
@@ -9418,9 +9430,154 @@ fn bm_import_now() {
     dbg_ui!("[rmb-import] bookmark manager {}", report.describe());
 }
 
+/// Explicit opt-in for the GPU process (`RMB_ENABLE_GPU=1`). Default is software rendering
+/// (see `RmbApp::on_before_command_line_processing`).
+fn gpu_enabled_by_env() -> bool {
+    matches!(
+        std::env::var("RMB_ENABLE_GPU").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes")
+    )
+}
+
+/// A crash anywhere in this executable (browser process or a CEF helper) must never pop the
+/// Windows "应用程序错误" box or leave a frozen window around. Three layers, applied at the very
+/// top of `main` in every process:
+///   1. `SetErrorMode` turns off hard-error / GP-fault boxes (inherited by CEF's child processes).
+///   2. A vectored exception handler runs before any SEH / top-level filter, so it still sees
+///      crashes after CEF installs its own crash handler. Chromium ends fatal errors with
+///      `STATUS_BREAKPOINT` (0x80000003): log one line to `<data dir>/crash.log`, then end the
+///      process on the spot so Windows has no chance to raise its dialog.
+///   3. `SetUnhandledExceptionFilter` covers anything raised before CEF initialises.
+#[cfg(windows)]
+mod crash_guard {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, SetErrorMode, SetUnhandledExceptionFilter,
+        EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER, EXCEPTION_POINTERS,
+        SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn TerminateProcess(handle: *mut std::ffi::c_void, exit_code: u32) -> i32;
+        fn IsDebuggerPresent() -> i32;
+    }
+
+    /// `STATUS_BREAKPOINT`: what Chromium's `CHECK` / `LOG(FATAL)` / `__debugbreak` raise.
+    const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+
+    static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+    /// Access violations etc. can be raised several times in a crashing process; one line is enough.
+    static LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn log_crash(info: *const EXCEPTION_POINTERS) {
+        let Some(path) = LOG_PATH.get() else {
+            return;
+        };
+        let (code, addr) = if info.is_null() || (*info).ExceptionRecord.is_null() {
+            (0u32, 0usize)
+        } else {
+            let rec = &*(*info).ExceptionRecord;
+            (rec.ExceptionCode as u32, rec.ExceptionAddress as usize)
+        };
+        let mut module = String::from("?");
+        let mut hmod: HMODULE = std::ptr::null_mut();
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            addr as *const u16,
+            &mut hmod,
+        ) != 0
+        {
+            let mut buf = [0u16; 520];
+            let n = GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            if n > 0 && n < buf.len() {
+                let full = String::from_utf16_lossy(&buf[..n]);
+                let base = full
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(full.as_str())
+                    .to_ascii_lowercase();
+                let offset = addr.wrapping_sub(hmod as usize);
+                module = format!("{base}+0x{offset:x}");
+            }
+        }
+        let ptype = std::env::args()
+            .find_map(|a| a.strip_prefix("--type=").map(|s| s.to_string()))
+            .unwrap_or_else(|| "browser".to_string());
+        let line = format!(
+            "[rmb-crash] pid={} type={} code=0x{:08x} addr=0x{:x} module={}\n",
+            std::process::id(),
+            ptype,
+            code,
+            addr,
+            module
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    unsafe extern "system" fn vectored(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let code = if info.is_null() || (*info).ExceptionRecord.is_null() {
+            0
+        } else {
+            (*(*info).ExceptionRecord).ExceptionCode as u32
+        };
+        if code == STATUS_BREAKPOINT {
+            // Under a debugger the breakpoint belongs to the debugger; leave it alone.
+            if IsDebuggerPresent() == 0 {
+                log_crash(info);
+                TerminateProcess(GetCurrentProcess(), code);
+            }
+        } else if matches!(
+            code,
+            0xc000_0005 | 0xc000_0409 | 0xc000_001d | 0xc000_00fd
+        ) && !LOGGED_ONCE.swap(true, Ordering::SeqCst)
+        {
+            // Access violation / fail-fast / illegal instruction / stack overflow: record it,
+            // then let normal handling continue (some modules use guard pages on purpose).
+            log_crash(info);
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        log_crash(info);
+        EXCEPTION_EXECUTE_HANDLER
+    }
+
+    pub fn install(data_dir: &std::path::Path) {
+        let _ = LOG_PATH.set(data_dir.join("crash.log"));
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+            AddVectoredExceptionHandler(1, Some(vectored));
+            SetUnhandledExceptionFilter(Some(filter));
+        }
+    }
+}
+
 fn main() {
     // CEF API version must be registered before any other CEF call.
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let data_dir = std::env::var("RMB_USER_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| exe_dir.join("rmb-shell-data"));
+    // Applies to every process (also the CEF helpers that re-enter this main).
+    #[cfg(windows)]
+    crash_guard::install(&data_dir);
 
     let args = args::Args::new();
     let Some(cmd_line) = args.as_cmd_line() else {
@@ -9443,13 +9600,6 @@ fn main() {
         .and_then(|v| v.parse::<i32>().ok())
         .unwrap_or(DEFAULT_DEBUG_PORT);
 
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let data_dir = std::env::var("RMB_USER_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| exe_dir.join("rmb-shell-data"));
     let _ = DATA_DIR.set(normalized_dir(&data_dir));
     // Single-instance handoff: launching `rmb-shell.exe <url>` while another RMB Shell with
     // the same profile is already running passes the URL to that instance and exits.
