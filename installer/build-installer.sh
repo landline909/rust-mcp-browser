@@ -14,7 +14,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REL_DIR="${REL_DIR:-D:/AI/workbuddy/tools/cef-probe/target/x86_64-pc-windows-msvc/release}"
 OUT_DIR="${OUT_DIR:-D:/AI/workbuddy/tools/rmb-setup}"
 PAYLOAD="${PAYLOAD_DIR:-D:/AI/workbuddy/tools/rmb-payload}"
-VER="0.7.0"
+VER="0.7.1"
 
 rm -rf "$PAYLOAD"; mkdir -p "$PAYLOAD/locales" "$OUT_DIR"
 for f in rmb-shell.exe libcef.dll chrome_elf.dll d3dcompiler_47.dll dxcompiler.dll \
@@ -28,6 +28,8 @@ for f in en-US.pak zh-CN.pak zh-TW.pak; do cp "$REL_DIR/locales/$f" "$PAYLOAD/lo
 # and Chromium's CREDITS.html carries all bundled component licenses (~5.6 MB).
 cp "$REL_DIR/CREDITS.html" "$PAYLOAD/CREDITS.html"
 cp "$HERE/../LICENSE" "$PAYLOAD/LICENSE"
+cp "$HERE/../COMMERCIAL-LICENSE.md" "$PAYLOAD/COMMERCIAL-LICENSE.md"
+cp "$HERE/../CLA.md" "$PAYLOAD/CLA.md"
 cp "$HERE/../THIRD_PARTY_NOTICES.txt" "$PAYLOAD/THIRD_PARTY_NOTICES.txt"
 # Offline OCR runtime (RapidOCR-json + PP-OCRv4 models, ~30 MB): extracted next to rmb-shell.exe
 # as <install dir>\ocr\. The MCP server (browser_ocr) finds it there or at RMB_OCR_ENGINE.

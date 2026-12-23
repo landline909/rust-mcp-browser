@@ -7,16 +7,16 @@
 
 一、安装包从哪来
 ----------------
-- 共享盘：Z://AI工具推荐//rmb浏览器//RMB-Browser-Setup-0.7.0.exe
+- 共享盘：Z://AI工具推荐//rmb浏览器//RMB-Browser-Setup-0.7.1.exe
 - 下载页：http://10.126.126.2/rmb/
-- 直链：  http://10.126.126.2/RMB-Browser-Setup-0.7.0.exe
+- 直链：  http://10.126.126.2/RMB-Browser-Setup-0.7.1.exe
 
 文件名里的版本号越大越新，装最新那个即可。已装过旧版可直接装新版覆盖，书签、空间、历史、密码都保留。
 
 
 二、怎么装（Windows）
 --------------------
-1. 双击 RMB-Browser-Setup-0.7.0.exe。
+1. 双击 RMB-Browser-Setup-0.7.1.exe。
 2. 如果 Windows 弹出蓝框「Windows 已保护你的电脑」
    （提示 Microsoft Defender SmartScreen 已阻止无法识别的应用启动）：
    - 这是 Windows 对还没有代码签名证书的新程序的例行提醒，不是报毒。
@@ -104,9 +104,9 @@
 
 六、开源许可
 ----------
-本软件以 GNU AGPL-3.0-or-later 开源，完整文本见同文件夹 LICENSE。
+本软件以 GNU AGPL-3.0-or-later 开源，完整文本见安装目录 LICENSE（0.7.0 起随安装包附带）。
 - 个人使用、自用、修改、按 AGPL 开源分发：免费。
 - 想闭源商用（集成进闭源产品、白标转售、托管服务不公开源码等）：需要向作者取得商业授权，见同文件夹 COMMERCIAL-LICENSE.md（当前报价面议）。
 - 就算买了商业授权，也不能拿「RMB Browser」名称 / 图标冒充官方。
 - 给本项目提代码前请先看 CLA.md。
-说明：0.6.1 及更早安装包里的 LICENSE 仍是旧版 MIT 文本；下一版起随包附带 AGPL 全文。
+安装目录同附 COMMERCIAL-LICENSE.md、CLA.md、THIRD_PARTY_NOTICES.txt、CREDITS.html（0.7.1 起）。说明：0.6.1 及更早安装包里的 LICENSE 仍是旧版 MIT 文本；0.7.0 起随包附带 AGPL 全文。

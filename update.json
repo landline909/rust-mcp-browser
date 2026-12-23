@@ -1,9 +1,9 @@
 {
-  "version": "0.7.0",
-  "url": "http://10.126.126.2/RMB-Browser-Setup-0.7.0.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.0.exe",
+  "version": "0.7.1",
+  "url": "http://10.126.126.2/RMB-Browser-Setup-0.7.1.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.1.exe",
   "page": "http://10.126.126.2/rmb/",
-  "sha256": "982c376311ac039500716a06518d0278567825e095cae95e039eff58afa4170c",
-  "size": 149919682,
-  "notes": "更新内容：\n- 新增：AI 控制可视化——底部居中任务条（任务名 + Agent 正在控制 + 接管 / 终止任务；接管后 交还 AI、终止后 恢复 AI），动作气泡（Clicking element / Typing text，1.8 秒自动消失、点击穿透、不抢鼠标），MCP 新增 browser_task 工具；接管/终止后 MCP 调用分别返回 user_takeover / task_stopped，恢复前不再操作页面\n- 新增：离线取字 browser_ocr——内置 RapidOCR（PP-OCRv4）离线识别图片/页面文字，不联网\n- 新增：Ego 风格界面——内嵌图标、顶栏圆角卡片、空间按钮悬停预览卡、全边框空间总览页、收藏栏「藏」按钮\n- 含 0.6.2 / 0.6.1 / 0.6.0 / 0.5.x 全部更新"
+  "sha256": "1b1d598d36310bf595e1fc977fc797e7e358457fa88896e7d8dc31ad93b03303",
+  "size": 149925893,
+  "notes": "更新内容：\n- 许可：安装目录随包附带 GNU AGPL-3.0-or-later 全文 LICENSE、商业授权说明 COMMERCIAL-LICENSE.md、贡献者许可协议 CLA.md、第三方声明 THIRD_PARTY_NOTICES.txt、CREDITS.html（AGPL-3.0-or-later + 商业授权双许可）\n- 含 0.7.0 全部更新：AI 控制可视化（底部任务条 + 动作气泡 + browser_task）、离线取字 browser_ocr、Ego 风格界面\n- 含 0.6.2 / 0.6.1 / 0.6.0 / 0.5.x 全部更新"
 }
