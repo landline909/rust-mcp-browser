@@ -18,9 +18,15 @@
 mod backup;
 mod backup_ui;
 mod bookmarks;
+mod downloads;
 mod history;
 mod import;
 mod pill;
+mod perms;
+mod platform;
+mod session;
+mod settings;
+mod ui_windows;
 mod update;
 mod vault;
 
@@ -42,8 +48,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTT
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, MessageBoxW, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND,
-    MB_TOPMOST, MB_YESNO,
+    GetCursorPos, GetForegroundWindow, MessageBoxW, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL,
 };
 
 fn debug_ui() -> bool {
@@ -60,7 +66,7 @@ fn log_write(text: &str) {
 macro_rules! dbg_ui {
     ($($arg:tt)*) => {
         if debug_ui() {
-            log_write(&format!("{}\n", format_args!($($arg)*)));
+            $crate::log_write(&format!("{}\n", format_args!($($arg)*)));
         }
     };
 }
@@ -68,11 +74,10 @@ macro_rules! dbg_ui {
 #[macro_export]
 macro_rules! rmb_log {
     ($($arg:tt)*) => {
-        log_write(&format!("{}\n", format_args!($($arg)*)));
+        $crate::log_write(&format!("{}\n", format_args!($($arg)*)));
     };
 }
 
-const DEFAULT_URL: &str = "https://example.com/";
 const DEFAULT_DEBUG_PORT: i32 = 9222;
 
 /// Bumped together with shell/Cargo.toml, shell/rmb.rc and the NSIS installer.
@@ -140,6 +145,41 @@ const CMD_BOOKMARK: i32 = 1008;
 const CMD_HISTORY: i32 = 1009;
 const CMD_SPACE_BASE: i32 = 1100; // Ctrl+1..9 -> CMD_SPACE_BASE + digit
 
+// Page context-menu command ids.
+const CM_NEW_TAB: i32 = 7001;
+const CM_NEW_WINDOW: i32 = 7002;
+const CM_COPY_LINK: i32 = 7003;
+const CM_SAVE_IMAGE: i32 = 7004;
+const CM_COPY_IMAGE: i32 = 7005;
+const CM_COPY_SELECTION: i32 = 7010;
+const CM_SEARCH_SELECTION: i32 = 7011;
+const CM_UNDO: i32 = 7020;
+const CM_REDO: i32 = 7021;
+const CM_CUT: i32 = 7022;
+const CM_PASTE: i32 = 7023;
+const CM_SELECT_ALL: i32 = 7024;
+const CM_BACK: i32 = 7030;
+const CM_FORWARD: i32 = 7031;
+const CM_RELOAD: i32 = 7032;
+const CM_SAVE_PAGE: i32 = 7033;
+const CM_PRINT: i32 = 7034;
+const CM_FIND: i32 = 7035;
+const CM_ZOOM_IN: i32 = 7036;
+const CM_ZOOM_OUT: i32 = 7037;
+const CM_ZOOM_RESET: i32 = 7038;
+const CM_VIEW_SOURCE: i32 = 7039;
+const CM_DEVTOOLS: i32 = 7040;
+
+// Tab menu command ids (the "▾" button at the right end of the tab bar).
+const TAB_MENU_PIN: i32 = 9101;
+const TAB_MENU_CLOSE: i32 = 9102;
+const TAB_MENU_CLOSE_OTHERS: i32 = 9103;
+const TAB_MENU_CLOSE_RIGHT: i32 = 9104;
+const TAB_MENU_MOVE_LEFT: i32 = 9105;
+const TAB_MENU_MOVE_RIGHT: i32 = 9106;
+const TAB_MENU_RESTORE: i32 = 9107;
+const TAB_MENU_NEW_WINDOW: i32 = 9108;
+
 /// Accent colours (ARGB, label, menu text) for Spaces — ego-style coloured dot + name.
 const SPACE_COLORS: [(u32, &str); 6] = [
     (0xFF_1A73E8, "蓝色"),
@@ -166,6 +206,10 @@ struct TabEntry {
     url: String,
     /// Opened while its Space was in incognito mode: never recorded in history / closed tabs.
     incognito: bool,
+    /// Page zoom level (0.0 = 100%, CEF zoom-level steps of 0.5).
+    zoom: f64,
+    /// Pinned tabs sit at the left of the tab bar, show a 📌 prefix and ignore the close button.
+    pinned: bool,
 }
 
 /// Handles used by the toolbar/tab callbacks (all UI-thread only).
@@ -243,6 +287,8 @@ struct UiHandles {
     bookmarks: Vec<bookmarks::Bookmark>,
     bookmarks_meta: bookmarks::Meta,
     plus_button: LabelButton,
+    /// "▾" menu button at the right end of the tab bar: pin / close others / close right / move.
+    tab_menu_button: MenuButton,
     spaces: Vec<SpaceState>,
     active_space: usize,
     /// Tab whose BrowserView is currently attached to `content` (may belong to a hidden space
@@ -251,6 +297,11 @@ struct UiHandles {
     next_tab_id: u64,
     next_space_id: u64,
     profile_dir: PathBuf,
+    /// Find-in-page bar (hidden until Ctrl+F).
+    find_bar: Panel,
+    find_field: Textfield,
+    find_label: LabelButton,
+    find_open: bool,
 }
 
 impl UiHandles {
@@ -342,6 +393,125 @@ thread_local! {
 }
 
 static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Normalized profile data dir of this process (set in `main`); the control endpoint only
+/// accepts `/control/open` for the same profile so two profiles never cross-open URLs.
+static DATA_DIR: OnceLock<String> = OnceLock::new();
+
+// ---------------------------------------------------------------- settings / session / misc state
+
+thread_local! {
+    /// User settings, loaded from `<profile>/settings.json` once the profile dir is known.
+    static SETTINGS: RefCell<settings::Settings> = RefCell::new(settings::Settings::default());
+    /// In-memory download records shown by the downloads window.
+    static DOWNLOADS: RefCell<Vec<downloads::Item>> = const { RefCell::new(Vec::new()) };
+    /// Find-in-page state (match count for the current query).
+    static FIND_STATE: RefCell<(String, i32, i32)> = const { RefCell::new((String::new(), 0, 0)) };
+    /// Address-bar history / bookmark completion: (typed prefix, candidates, index).
+    static ADDR_AC: RefCell<(String, Vec<String>, usize)> = const { RefCell::new((String::new(), Vec::new(), 0)) };
+    /// Tabs of non-active spaces restored from the last session, opened on first visit.
+    static PENDING_TABS: RefCell<Vec<(u64, Vec<session::Tab>, usize)>> =
+        const { RefCell::new(Vec::new()) };
+    /// Extra top-level windows opened with Ctrl+N / "在新窗口打开链接" (single browser view each).
+    static EXTRA_WINDOWS: RefCell<Vec<ExtraWindow>> = const { RefCell::new(Vec::new()) };
+    /// Whether the main window is in F11 fullscreen mode.
+    static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the page context menu was opened on (link / image / selection / editable).
+    static CTX_MENU: RefCell<CtxInfo> = RefCell::new(CtxInfo::default());
+}
+
+#[derive(Clone, Debug, Default)]
+struct CtxInfo {
+    link: String,
+    image: String,
+    selection: String,
+    page: String,
+}
+
+struct ExtraWindow {
+    browser_id: i32,
+    window: Option<Window>,
+    _view: BrowserView,
+}
+
+fn settings_now() -> settings::Settings {
+    SETTINGS.with(|cell| cell.borrow().clone())
+}
+
+/// Mutate + persist the settings, returning the new value (also updates the thread-local copy).
+fn settings_mutate(f: impl FnOnce(&mut settings::Settings)) -> settings::Settings {
+    let next = SETTINGS.with(|cell| {
+        let mut s = cell.borrow_mut();
+        f(&mut s);
+        s.clone()
+    });
+    if let Some(dir) = UI.with(|ui| ui.borrow().as_ref().map(|h| h.profile_dir.clone())) {
+        settings::save(&dir, &next);
+    }
+    next
+}
+
+fn build_session(ui: &UiHandles) -> session::Session {
+    let active_space_id = ui.spaces.get(ui.active_space).map(|s| s.id).unwrap_or(1);
+    let mut spaces = Vec::new();
+    for sp in &ui.spaces {
+        let mut tabs: Vec<session::Tab> = Vec::new();
+        let mut active = 0usize;
+        for t in &sp.tabs {
+            let restorable = !t.incognito && session::restorable(&t.url);
+            if let Some(aid) = sp.active_id {
+                if t.id == aid {
+                    active = tabs.len();
+                }
+            }
+            if restorable {
+                tabs.push(session::Tab {
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                });
+            }
+        }
+        if active >= tabs.len() {
+            active = tabs.len().saturating_sub(1);
+        }
+        spaces.push(session::Space {
+            id: sp.id,
+            tabs,
+            active,
+        });
+    }
+    session::Session {
+        active_space: active_space_id,
+        spaces,
+    }
+}
+
+fn session_save_now(ui: &UiHandles) {
+    session::save(&ui.profile_dir, &build_session(ui));
+}
+
+fn session_save() {
+    UI.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            session_save_now(ui);
+        }
+    });
+}
+
+/// Downloads folder: RMB_DOWNLOAD_DIR (tests/overrides) > settings "下载位置" > ~/Downloads.
+fn configured_downloads_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("RMB_DOWNLOAD_DIR") {
+        let d = d.trim();
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    let custom = settings_now().download_dir;
+    let custom = custom.trim();
+    if !custom.is_empty() {
+        return PathBuf::from(custom);
+    }
+    downloads_dir()
+}
 
 // ---------------------------------------------------------------- hover feedback
 //
@@ -682,6 +852,34 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
                 ),
             }
         }
+        // Hand a URL from a second launch (default-browser handoff) to this running instance.
+        ("POST", "/control/open") => {
+            let url = query_param(query, "url")
+                .map(|u| settings::percent_decode(&u))
+                .unwrap_or_default();
+            let profile = query_param(query, "profile")
+                .map(|u| settings::percent_decode(&u))
+                .unwrap_or_default();
+            if url.is_empty() {
+                ("400 Bad Request", "{\"ok\":false,\"error\":\"url required\"}".to_string())
+            } else if !profile.is_empty()
+                && DATA_DIR.get().map(|d| d != &profile).unwrap_or(true)
+            {
+                ("409 Conflict", "{\"ok\":false,\"error\":\"different profile\"}".to_string())
+            } else {
+                let mut task = RmbOpenUrlTask::new(url);
+                post_task(ThreadId::UI, Some(&mut task));
+                ("200 OK", "{\"ok\":true}".to_string())
+            }
+        }
+        // Debug-only: open helper windows / trigger tab actions for automated checks.
+        ("POST", "/control/dev/open") if debug_ui() => {
+            let what = query_param(query, "what").unwrap_or_default();
+            let arg = query_param(query, "arg").unwrap_or_default();
+            let mut task = RmbDevOpenTask::new(what, arg);
+            post_task(ThreadId::UI, Some(&mut task));
+            ("200 OK", "{\"ok\":true}".to_string())
+        }
         // Debug-only: trigger the N-th bookmark folder dropdown as if it were clicked.
         ("POST", "/control/dev/menu") if debug_ui() => {
             let idx: usize = query_param(query, "index")
@@ -722,6 +920,83 @@ fn start_control_server(port: u16) {
             let _ = handle_control_http(&mut s);
         }
     });
+}
+
+wrap_task! {
+    struct RmbDevOpenTask {
+        what: String,
+        arg: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            match self.what.as_str() {
+                "settings" => ui_windows::open_settings_window(),
+                "history" => ui_windows::open_history_window(),
+                "downloads" => ui_windows::open_downloads_window(),
+                "find" => ui_windows::open_find_bar(),
+                "vault" => open_vault_window(),
+                "restore" => restore_closed_tab(),
+                "bm-export" => export_bookmarks_html(),
+                "bm-import" => import_bookmarks_html(),
+                "tab" => {
+                    if let Ok(a) = self.arg.parse::<i32>() {
+                        tab_menu_do(a);
+                    }
+                }
+                other => dbg_ui!("[rmb-dev] unknown open target {other}"),
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbOpenUrlTask {
+        url: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            let url = self.url.trim();
+            if url.is_empty() {
+                return;
+            }
+            if open_new_tab(url).is_none() {
+                navigate_active_tab(url);
+            }
+            rmb_log!("[rmb-shell] opened external url {url}");
+        }
+    }
+}
+
+/// Ask an already-running instance with the same profile to open `url`; true when accepted.
+fn forward_open_url(url: &str, data_dir: &std::path::Path) -> bool {
+    let port = std::env::var("RMB_CONTROL_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_CONTROL_PORT);
+    if port == 0 {
+        return false;
+    }
+    let profile = settings::encode_query(&normalized_dir(data_dir));
+    let target = format!(
+        "/control/open?url={}&profile={}",
+        settings::encode_query(url),
+        profile
+    );
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    let req = format!(
+        "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200")
 }
 
 wrap_task! {
@@ -856,20 +1131,6 @@ fn main_browser() -> Option<Browser> {
     UI.with(|ui| ui.borrow().as_ref().and_then(|h| h.active_browser()))
 }
 
-
-fn percent_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.as_bytes() {
-        match *b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*b as char)
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
 /// Turn whatever the user typed in the address bar into a URL.
 fn normalize_address(raw: &str) -> String {
     let s = raw.trim();
@@ -900,7 +1161,7 @@ fn normalize_address(raw: &str) -> String {
         let scheme = if is_local_host(s) { "http" } else { "https" };
         format!("{scheme}://{s}")
     } else {
-        format!("https://www.bing.com/search?q={}", percent_encode(s))
+        settings::search_url(&settings_now().search_engine, s)
     }
 }
 
@@ -1017,9 +1278,57 @@ fn truncate_label(s: &str, max_units: usize) -> String {
     out
 }
 
+/// Short title shown on a tab chip; pinned tabs get a 📌 prefix and a tighter width.
+fn tab_label(title: &str, pinned: bool) -> String {
+    if pinned {
+        format!("📌 {}", truncate_label(title, 11))
+    } else {
+        truncate_label(title, 22)
+    }
+}
+
 fn arg_value(cmd_line: &CommandLine, name: &str) -> String {
     let key = CefString::from(name);
     CefString::from(&cmd_line.switch_value(Some(&key))).to_string()
+}
+
+/// Does this command-line argument look like a URL to open (default-browser handoff)?
+fn is_launch_url(s: &str) -> bool {
+    let s = s.trim().trim_matches('"');
+    if s.is_empty() || s.starts_with('-') {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("about:")
+}
+
+/// URL passed on the command line: `--url=…`, `<exe> --single-argument <url>` (registered
+/// ProgID command), or a bare positional URL (`rmb-shell.exe "https://…"`).
+fn startup_url_from(cmd_line: &CommandLine) -> String {
+    let u = arg_value(cmd_line, "url");
+    if !u.is_empty() {
+        return u;
+    }
+    let sa = CefString::from("single-argument");
+    if cmd_line.has_switch(Some(&sa)) != 0 {
+        let v = arg_value(cmd_line, "single-argument").trim().trim_matches('"').to_string();
+        if is_launch_url(&v) {
+            return v;
+        }
+    }
+    let mut list = CefStringList::new();
+    cmd_line.arguments(Some(&mut list));
+    for a in list {
+        let a = a.trim().trim_matches('"').to_string();
+        if is_launch_url(&a) {
+            return a;
+        }
+    }
+    String::new()
 }
 
 /// Refresh the compact Space icon (`● ▾`, tinted with the active Space's colour).
@@ -1143,6 +1452,8 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
     }
     let mut plus = View::from(&ui.plus_button);
     ui.tab_bar.add_child_view(Some(&mut plus));
+    let mut tab_menu = View::from(&ui.tab_menu_button);
+    ui.tab_bar.add_child_view(Some(&mut tab_menu));
 }
 
 // ---------------------------------------------------------------- bookmarks
@@ -1266,7 +1577,8 @@ fn rebuild_bookmarks_bar_now() {
                 ui.bookmarks_bar.add_child_view(Some(&mut v));
             }
         }
-        ui.bookmarks_bar.set_visible(if has_any { 1 } else { 0 });
+        let show = has_any && settings_now().bookmarks_bar;
+        ui.bookmarks_bar.set_visible(if show { 1 } else { 0 });
     });
     schedule_main_hit_log();
 }
@@ -3242,6 +3554,14 @@ const SPACE_MENU_RENAME: i32 = 251;
 const SPACE_MENU_DELETE: i32 = 252;
 const SPACE_MENU_CHECK_UPDATE: i32 = 253;
 const SPACE_MENU_COLOR_BASE: i32 = 260; // + preset colour index (0..6)
+const SPACE_MENU_SETTINGS: i32 = 270;
+const SPACE_MENU_HISTORY_PAGE: i32 = 271;
+const SPACE_MENU_DOWNLOADS: i32 = 272;
+const SPACE_MENU_NEW_WINDOW: i32 = 273;
+const SPACE_MENU_RESTORE_TAB: i32 = 274;
+const SPACE_MENU_BM_EXPORT: i32 = 275;
+const SPACE_MENU_BM_IMPORT: i32 = 276;
+const SPACE_MENU_FIND: i32 = 277;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SpaceDialogMode {
@@ -3308,6 +3628,16 @@ fn open_space_menu(menu_button: Option<&mut MenuButton>, _screen_point: Option<&
     }
     model.add_separator();
     model.add_item(SPACE_MENU_CHECK_UPDATE, Some(&CefString::from("⟳ 检查更新…")));
+    model.add_item(SPACE_MENU_SETTINGS, Some(&CefString::from("⚙ 设置…")));
+    model.add_separator();
+    model.add_item(SPACE_MENU_HISTORY_PAGE, Some(&CefString::from("🕘 历史记录… (Ctrl+H)")));
+    model.add_item(SPACE_MENU_DOWNLOADS, Some(&CefString::from("⇩ 下载内容… (Ctrl+J)")));
+    model.add_item(SPACE_MENU_NEW_WINDOW, Some(&CefString::from("新窗口 (Ctrl+N)")));
+    model.add_item(SPACE_MENU_RESTORE_TAB, Some(&CefString::from("↩ 恢复关闭的标签页 (Ctrl+Shift+T)")));
+    model.add_item(SPACE_MENU_FIND, Some(&CefString::from("🔍 在页面中查找… (Ctrl+F)")));
+    model.add_separator();
+    model.add_item(SPACE_MENU_BM_EXPORT, Some(&CefString::from("⤓ 导出书签为 HTML…")));
+    model.add_item(SPACE_MENU_BM_IMPORT, Some(&CefString::from("⤒ 从 HTML 导入书签…")));
     keep.borrow_mut().push(model.clone());
     MENU_KEEP.with(|cell| {
         *cell.borrow_mut() = std::mem::take(&mut *keep.borrow_mut());
@@ -3354,6 +3684,14 @@ wrap_menu_model_delegate! {
                     post_task(ThreadId::UI, Some(&mut task));
                 }
                 SPACE_MENU_CHECK_UPDATE => start_manual_update_check(),
+                SPACE_MENU_SETTINGS => ui_windows::open_settings_window(),
+                SPACE_MENU_HISTORY_PAGE => ui_windows::open_history_window(),
+                SPACE_MENU_DOWNLOADS => ui_windows::open_downloads_window(),
+                SPACE_MENU_NEW_WINDOW => open_extra_window("about:blank"),
+                SPACE_MENU_RESTORE_TAB => restore_closed_tab(),
+                SPACE_MENU_FIND => ui_windows::open_find_bar(),
+                SPACE_MENU_BM_EXPORT => export_bookmarks_html(),
+                SPACE_MENU_BM_IMPORT => import_bookmarks_html(),
                 id if id >= SPACE_MENU_COLOR_BASE && id < SPACE_MENU_COLOR_BASE + SPACE_COLORS.len() as i32 => {
                     set_active_space_color((id - SPACE_MENU_COLOR_BASE) as usize);
                 }
@@ -4207,8 +4545,10 @@ fn create_browser_view(url: &str, context: Option<&RequestContext>) -> Option<Br
     view
 }
 
-fn make_tab_widgets(id: u64, title: &str) -> Option<(Panel, LabelButton, LabelButton)> {
-    let mut title_delegate = RmbTabTitleButton::new(id);
+/// Create the chip panel, title button and close button for one tab. `title` is already the
+/// final label text (`tab_label`); pinned tabs hide the close button and use a narrower chip.
+fn make_tab_widgets(id: u64, title: &str, pinned: bool) -> Option<(Panel, LabelButton, LabelButton)> {
+    let mut title_delegate = RmbTabTitleButton::new(id, pinned);
     let title_button =
         label_button_create(Some(&mut title_delegate), Some(&CefString::from(title)))?;
     title_button.set_tooltip_text(Some(&CefString::from(title)));
@@ -4217,6 +4557,9 @@ fn make_tab_widgets(id: u64, title: &str) -> Option<(Panel, LabelButton, LabelBu
     let close_button =
         label_button_create(Some(&mut close_delegate), Some(&CefString::from("×")))?;
     close_button.set_tooltip_text(Some(&CefString::from("Close tab")));
+    if pinned {
+        close_button.set_visible(0);
+    }
 
     let tab_panel = panel_create(None)?;
     tab_panel.set_background_color(COLOR_TAB_INACTIVE);
@@ -4239,6 +4582,19 @@ fn make_tab_widgets(id: u64, title: &str) -> Option<(Panel, LabelButton, LabelBu
 
 /// Register an already-created BrowserView as a new tab in the active space, and activate it.
 fn register_new_tab(browser_view: BrowserView, url: &str) -> Option<u64> {
+    register_new_tab_ex(browser_view, url, None, true)
+}
+
+/// Register an already-created BrowserView as a new tab in the active Space.
+/// `title` overrides the URL-derived initial title (used when restoring a saved tab);
+/// `activate == false` only adds the tab chip and leaves the view out of the content host,
+/// so CEF does not create its browser until the tab is first shown.
+fn register_new_tab_ex(
+    browser_view: BrowserView,
+    url: &str,
+    title: Option<&str>,
+    activate: bool,
+) -> Option<u64> {
     let (id, insert_index, incognito) = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let ui = borrow.as_mut()?;
@@ -4248,8 +4604,13 @@ fn register_new_tab(browser_view: BrowserView, url: &str) -> Option<u64> {
     })?;
 
     let browser_id = browser_view.browser().map(|b| b.identifier());
-    let initial_title = truncate_label(&title_from_url(url), 22);
-    let (tab_panel, title_button, close_button) = make_tab_widgets(id, &initial_title)?;
+    let full_title = title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| title_from_url(url));
+    let initial_title = tab_label(&full_title, false);
+    dbg_ui!("[rmb-tab] register id={id} insert_index={insert_index} browser_id={browser_id:?}");
+    let (tab_panel, title_button, close_button) = make_tab_widgets(id, &initial_title, false)?;
     let mut panel_view = View::from(&tab_panel);
     let entry = TabEntry {
         id,
@@ -4258,9 +4619,11 @@ fn register_new_tab(browser_view: BrowserView, url: &str) -> Option<u64> {
         tab_panel,
         title_button,
         close_button,
-        title: title_from_url(url),
+        title: full_title,
         url: url.to_string(),
         incognito,
+        zoom: 0.0,
+        pinned: false,
     };
 
     let inserted = UI.with(|cell| {
@@ -4282,9 +4645,114 @@ fn register_new_tab(browser_view: BrowserView, url: &str) -> Option<u64> {
     if !inserted {
         return None;
     }
+    dbg_ui!("[rmb-tab] inserted id={id} activate={activate}");
 
-    activate_tab(id);
+    if activate {
+        activate_tab(id);
+        dbg_ui!("[rmb-tab] activated id={id}");
+    }
+    session_save();
+    dbg_ui!("[rmb-tab] session saved id={id}");
     Some(id)
+}
+
+// Open a saved group of tabs (one saved tab = url + title) in the active Space, one tab per
+// UI turn, and finally activate the saved active tab.
+//
+// Why one tab per turn and only the active tab attached to the content host: CEF creates a
+// BrowserView's browser lazily when the view is added to the views hierarchy. Creating one
+// view and swapping it into the content host while the previous view's browser was still
+// being created (two tabs built in the same event-loop turn) crashed libcef inside its view
+// swap; building the views on separate turns and attaching only the tab that is actually
+// shown avoids that path entirely (other restored tabs stay unloaded until first clicked).
+wrap_task! {
+    struct RmbOpenTabsTask {
+        // (url, title) of each saved tab, in tab order.
+        tabs: Vec<(String, String)>,
+        // Next entry to create.
+        index: usize,
+        // Saved active tab index.
+        active: usize,
+        // Retries used for the current entry (request context may still be initialising).
+        attempts: u32,
+        // Tab ids created so far.
+        ids: Vec<u64>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if self.index >= self.tabs.len() {
+                if let Some(&id) = self.ids.get(self.active.min(self.ids.len().saturating_sub(1))) {
+                    dbg_ui!("[rmb-tab] restore batch created={} activating id={id}", self.ids.len());
+                    activate_tab(id);
+                    session_save();
+                } else {
+                    dbg_ui!("[rmb-tab] restore batch created nothing; opening a blank tab");
+                    open_new_tab("about:blank");
+                }
+                return;
+            }
+            let (url, title) = &self.tabs[self.index];
+            let context = UI.with(|cell| {
+                let borrow = cell.borrow();
+                let ui = borrow.as_ref()?;
+                let space = ui.active_space_ref()?;
+                space.context.clone()
+            });
+            if let Some(browser_view) = create_browser_view(url, context.as_ref()) {
+                let mut ids = self.ids.clone();
+                if let Some(id) = register_new_tab_ex(browser_view, url, Some(title.as_str()), false)
+                {
+                    ids.push(id);
+                }
+                let mut next = RmbOpenTabsTask::new(
+                    self.tabs.clone(),
+                    self.index + 1,
+                    self.active,
+                    0,
+                    ids,
+                );
+                post_task(ThreadId::UI, Some(&mut next));
+            } else if self.attempts < 100 {
+                dbg_ui!(
+                    "[rmb-tab] restore batch view not ready index={} attempt={} url={url}",
+                    self.index,
+                    self.attempts
+                );
+                let mut retry = RmbOpenTabsTask::new(
+                    self.tabs.clone(),
+                    self.index,
+                    self.active,
+                    self.attempts + 1,
+                    self.ids.clone(),
+                );
+                match task_runner_get_for_thread(ThreadId::UI) {
+                    Some(runner) => {
+                        runner.post_delayed_task(Some(&mut retry), 100);
+                    }
+                    None => {
+                        post_task(ThreadId::UI, Some(&mut retry));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Restore a saved tab list into the active Space (see `RmbOpenTabsTask`).
+fn open_restored_tabs(tabs: Vec<session::Tab>, active_idx: usize) {
+    let entries: Vec<(String, String)> = tabs
+        .into_iter()
+        .map(|t| (t.url, t.title))
+        .collect();
+    if entries.is_empty() {
+        open_new_tab("about:blank");
+        return;
+    }
+    let active = active_idx.min(entries.len() - 1);
+    dbg_ui!("[rmb-tab] restore batch start tabs={} active={active}", entries.len());
+    let mut task = RmbOpenTabsTask::new(entries, 0, active, 0, Vec::new());
+    post_task(ThreadId::UI, Some(&mut task));
 }
 
 wrap_task! {
@@ -4341,6 +4809,440 @@ fn open_new_tab_attempt(url: &str, attempts: u32) -> Option<u64> {
     }
 }
 
+/// Open a separate top-level window with a single browser view (Ctrl+N / links in new window).
+/// It shares the active Space's login context, so cookies and logins match the main window.
+fn open_extra_window(url: &str) {
+    let context = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let space = ui.active_space_ref()?;
+        if space.incognito {
+            space.incognito_ctx.clone().or_else(create_incognito_context)
+        } else {
+            space.context.clone()
+        }
+    });
+    let Some(view) = create_browser_view(url, context.as_ref()) else {
+        dbg_ui!("[rmb-window] create browser view failed url={url}");
+        return;
+    };
+    let browser_id = view.browser().map(|b| b.identifier()).unwrap_or(-1);
+    let mut wd = RmbWindowDelegate::new(
+        RefCell::new(Some(view.clone())),
+        RefCell::new(None),
+        ShowState::NORMAL,
+    );
+    let win = window_create_top_level(Some(&mut wd));
+    EXTRA_WINDOWS.with(|cell| {
+        cell.borrow_mut().push(ExtraWindow {
+            browser_id,
+            window: win,
+            _view: view,
+        })
+    });
+    dbg_ui!("[rmb-window] extra window browser={browser_id} url={url}");
+}
+
+/// Reopen the most recently closed tab (Ctrl+Shift+T / Space menu).
+fn restore_closed_tab() {
+    let url = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let dir = ui.profile_dir.clone();
+        HIST_STORE.with(|hs| {
+            let mut store = hs.borrow_mut();
+            if store.closed.is_empty() {
+                return None;
+            }
+            let v = store.closed.remove(0);
+            history::save(&dir, &store);
+            Some(v.url)
+        })
+    });
+    match url {
+        Some(u) => {
+            dbg_ui!("[rmb-tab] restore closed tab url={u}");
+            open_new_tab(&u);
+        }
+        None => dbg_ui!("[rmb-tab] restore closed tab: nothing to restore"),
+    }
+}
+
+/// Zoom the active tab in / out / back to 100% and remember the level on the tab.
+fn zoom_active_tab(cmd: ZoomCommand) {
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        let Some(space) = ui.active_space_mut() else {
+            return;
+        };
+        let Some(aid) = space.active_id else {
+            return;
+        };
+        let Some(tab) = space.tabs.iter_mut().find(|t| t.id == aid) else {
+            return;
+        };
+        if let Some(host) = tab.browser_view.browser().and_then(|b| b.host()) {
+            host.zoom(cmd);
+            tab.zoom = host.zoom_level();
+        }
+    });
+}
+
+/// F11: toggle fullscreen for the main window.
+fn toggle_fullscreen() {
+    let on = !FULLSCREEN.with(|c| c.get());
+    FULLSCREEN.with(|c| c.set(on));
+    let win = UI.with(|ui| ui.borrow().as_ref().and_then(|h| h.any_window()));
+    if let Some(w) = win {
+        w.set_fullscreen(if on { 1 } else { 0 });
+    }
+}
+
+fn ymd_from_unix(secs: u64) -> (i32, u32, u32) {
+    // Howard Hinnant's civil_from_days: days since 1970-01-01 -> (year, month, day).
+    let z = (secs / 86400) as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as i32, m as u32, d as u32)
+}
+
+/// "导出书签为 HTML": write a Netscape-format bookmark file into the downloads folder.
+fn export_bookmarks_html() {
+    let bookmarks = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ui| ui.bookmarks.clone())
+            .unwrap_or_default()
+    });
+    let dir = configured_downloads_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let (y, m, d) = ymd_from_unix(history::now_secs());
+    let path = dir.join(format!("bookmarks-{y:04}{m:02}{d:02}.html"));
+    let html = bookmarks::to_html(&bookmarks);
+    match std::fs::write(&path, html) {
+        Ok(_) => update_message(
+            "导出书签",
+            &format!(
+                "已导出 {} 条书签到：\n{}\n\n这个 HTML 文件可以直接导入 Edge / Chrome / 其他浏览器。",
+                bookmarks.len(),
+                path.display()
+            ),
+        ),
+        Err(e) => update_message("导出书签", &format!("导出失败：{e}")),
+    }
+}
+
+/// "从 HTML 导入书签": read the newest .html/.htm file (bookmark export) from the downloads
+/// folder and merge its bookmarks (duplicate URLs are skipped).
+fn import_bookmarks_html() {
+    let dir = configured_downloads_dir();
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if name.ends_with(".html") || name.ends_with(".htm") {
+                if let Ok(md) = e.metadata() {
+                    if let Ok(t) = md.modified() {
+                        candidates.push((t, p));
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    dbg_ui!("[rmb-bm] import dir={} candidates={}", dir.display(), candidates.len());
+    let Some((_, path)) = candidates.into_iter().next() else {
+        update_message(
+            "导入书签",
+            &format!(
+                "下载文件夹里没有找到书签 HTML 文件。\n\n请把浏览器导出的书签 HTML 文件放到：\n{}",
+                dir.display()
+            ),
+        );
+        return;
+    };
+    let Ok(html) = std::fs::read_to_string(&path) else {
+        update_message("导入书签", &format!("读不了这个文件：\n{}", path.display()));
+        return;
+    };
+    dbg_ui!("[rmb-bm] import file={} html_len={}", path.display(), html.len());
+    let (added, total) = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return (0usize, 0usize);
+        };
+        let added = bookmarks::import_from_html(&mut ui.bookmarks, &html);
+        dbg_ui!("[rmb-bm] import added={added} parsed_len={}", ui.bookmarks.len());
+        if added > 0 {
+            bookmarks::save(&ui.profile_dir, &ui.bookmarks);
+            update_star(ui);
+        }
+        (added, ui.bookmarks.len())
+    });
+    if added > 0 {
+        schedule_bookmarks_refresh();
+    }
+    update_message(
+        "导入书签",
+        &format!(
+            "从\n{}\n导入了 {added} 条新书签（当前共 {total} 条，重复网址已跳过）。",
+            path.display()
+        ),
+    );
+}
+
+// ---------------------------------------------------------------- tab menu ("▾" at the tab bar end)
+
+fn open_tab_menu(menu_button: Option<&mut MenuButton>, screen_point: Option<&Point>) {
+    let Some(button) = menu_button else {
+        return;
+    };
+    let (pinned, has_others_left, has_right, has_closed) = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return (false, false, false, false);
+        };
+        let Some(space) = ui.active_space_ref() else {
+            return (false, false, false, false);
+        };
+        let Some(aid) = space.active_id else {
+            return (false, false, false, false);
+        };
+        let Some(idx) = space.tabs.iter().position(|t| t.id == aid) else {
+            return (false, false, false, false);
+        };
+        let pinned = space.tabs[idx].pinned;
+        let has_others_left = space.tabs.iter().enumerate().any(|(i, t)| i != idx && !t.pinned);
+        let has_right = idx + 1 < space.tabs.len();
+        let has_closed = HIST_STORE.with(|hs| !hs.borrow().closed.is_empty());
+        (pinned, has_others_left || idx > 0, has_right, has_closed)
+    });
+    let mut delegate = RmbTabMenuDelegate::new();
+    let Some(mut model) = menu_model_create(Some(&mut delegate)) else {
+        return;
+    };
+    model.add_item(
+        TAB_MENU_PIN,
+        Some(&CefString::from(if pinned {
+            "取消固定当前标签页"
+        } else {
+            "📌 固定当前标签页"
+        })),
+    );
+    model.add_separator();
+    model.add_item(TAB_MENU_MOVE_LEFT, Some(&CefString::from("← 标签页左移")));
+    model.add_item(TAB_MENU_MOVE_RIGHT, Some(&CefString::from("→ 标签页右移")));
+    model.add_separator();
+    model.add_item(TAB_MENU_CLOSE, Some(&CefString::from("✕ 关闭当前标签页")));
+    if has_others_left {
+        model.add_item(TAB_MENU_CLOSE_OTHERS, Some(&CefString::from("关闭其他标签页")));
+    }
+    if has_right {
+        model.add_item(TAB_MENU_CLOSE_RIGHT, Some(&CefString::from("关闭右侧标签页")));
+    }
+    model.add_separator();
+    if has_closed {
+        model.add_item(TAB_MENU_RESTORE, Some(&CefString::from("↩ 恢复关闭的标签页 (Ctrl+Shift+T)")));
+    }
+    model.add_item(TAB_MENU_NEW_WINDOW, Some(&CefString::from("新窗口 (Ctrl+N)")));
+    MENU_KEEP.with(|cell| *cell.borrow_mut() = vec![model.clone()]);
+    let bounds = View::from(&*button).bounds_in_screen();
+    let anchor = screen_point
+        .map(|p| Point { x: p.x, y: p.y })
+        .unwrap_or(Point {
+            x: bounds.x,
+            y: bounds.y + bounds.height + 2,
+        });
+    button.show_menu(Some(&mut model), Some(&anchor), MenuAnchorPosition::TOPLEFT);
+}
+
+wrap_menu_button_delegate! {
+    struct RmbTabMenuButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 30, height: 24 }
+        }
+    }
+    impl ButtonDelegate {}
+    impl MenuButtonDelegate {
+        fn on_menu_button_pressed(
+            &self,
+            menu_button: Option<&mut MenuButton>,
+            screen_point: Option<&Point>,
+            _button_pressed_lock: Option<&mut MenuButtonPressedLock>,
+        ) {
+            open_tab_menu(menu_button, screen_point);
+        }
+    }
+}
+
+wrap_menu_model_delegate! {
+    struct RmbTabMenuDelegate {}
+    impl MenuModelDelegate {
+        fn execute_command(
+            &self,
+            _menu_model: Option<&mut MenuModel>,
+            command_id: i32,
+            _event_flags: EventFlags,
+        ) {
+            dbg_ui!("[rmb-tab] tab menu command={command_id}");
+            tab_menu_action(command_id);
+        }
+    }
+}
+
+fn tab_menu_action(action: i32) {
+    let mut task = RmbTabActionTask::new(action);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    struct RmbTabActionTask {
+        action: i32,
+    }
+    impl Task {
+        fn execute(&self) {
+            tab_menu_do(self.action);
+        }
+    }
+}
+
+/// Recreate the tab chip's title/close buttons after a pin change (label prefix + width + close ×).
+/// A fresh panel is built as well: swapping children inside an already-laid-out panel leaves
+/// stale bounds behind (the new label stays at zero size), while a new panel is laid out by the
+/// tab bar's next pass exactly like a newly opened tab.
+fn refresh_tab_pin_widgets(tab: &mut TabEntry) {
+    let label = tab_label(&tab.title, tab.pinned);
+    let Some((panel, title_button, close_button)) = make_tab_widgets(tab.id, &label, tab.pinned)
+    else {
+        return;
+    };
+    title_button.set_tooltip_text(Some(&CefString::from(tab.title.as_str())));
+    tab.tab_panel = panel;
+    tab.title_button = title_button;
+    tab.close_button = close_button;
+}
+
+fn tab_menu_do(action: i32) {
+    let mut rebuild = false;
+    let mut after: Option<Box<dyn FnOnce()>> = None;
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        let Some(space) = ui.active_space_mut() else {
+            return;
+        };
+        let Some(aid) = space.active_id else {
+            return;
+        };
+        let Some(idx) = space.tabs.iter().position(|t| t.id == aid) else {
+            return;
+        };
+        match action {
+            TAB_MENU_PIN => {
+                let now = !space.tabs[idx].pinned;
+                space.tabs[idx].pinned = now;
+                let t = space.tabs.remove(idx);
+                let pos = if now {
+                    space.tabs.iter().position(|x| !x.pinned).unwrap_or(space.tabs.len())
+                } else {
+                    space.tabs.iter().rposition(|x| x.pinned).map(|p| p + 1).unwrap_or(0)
+                };
+                space.tabs.insert(pos, t);
+                refresh_tab_pin_widgets(&mut space.tabs[pos]);
+                rebuild = true;
+            }
+            TAB_MENU_MOVE_LEFT if idx > 0 => {
+                space.tabs.swap(idx, idx - 1);
+                rebuild = true;
+            }
+            TAB_MENU_MOVE_RIGHT if idx + 1 < space.tabs.len() => {
+                space.tabs.swap(idx, idx + 1);
+                rebuild = true;
+            }
+            TAB_MENU_CLOSE => {
+                after = Some(Box::new(move || {
+                    let mut task = RmbCloseTabTask::new(aid);
+                    post_task(ThreadId::UI, Some(&mut task));
+                }));
+            }
+            TAB_MENU_CLOSE_OTHERS => {
+                let ids: Vec<u64> = space
+                    .tabs
+                    .iter()
+                    .filter(|t| t.id != aid && !t.pinned)
+                    .map(|t| t.id)
+                    .collect();
+                if !ids.is_empty() {
+                    after = Some(Box::new(move || close_tabs(ids)));
+                }
+            }
+            TAB_MENU_CLOSE_RIGHT => {
+                let ids: Vec<u64> = space
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| *i > idx && !t.pinned)
+                    .map(|(_, t)| t.id)
+                    .collect();
+                if !ids.is_empty() {
+                    after = Some(Box::new(move || close_tabs(ids)));
+                }
+            }
+            TAB_MENU_RESTORE => {
+                after = Some(Box::new(|| restore_closed_tab()));
+            }
+            TAB_MENU_NEW_WINDOW => {
+                after = Some(Box::new(|| open_extra_window("about:blank")));
+            }
+            _ => {}
+        }
+        if rebuild {
+            rebuild_tab_bar(ui);
+            update_tab_styles(ui);
+            session_save_now(ui);
+        }
+    });
+    if let Some(f) = after {
+        f();
+    }
+}
+
+/// Close a batch of tabs one after another on a later UI turn.
+fn close_tabs(ids: Vec<u64>) {
+    let mut task = RmbCloseManyTask::new(ids);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    struct RmbCloseManyTask {
+        ids: Vec<u64>,
+    }
+    impl Task {
+        fn execute(&self) {
+            for id in &self.ids {
+                close_tab_now(*id);
+            }
+        }
+    }
+}
+
 fn find_tab_anywhere(ui: &UiHandles, id: u64) -> Option<&TabEntry> {
     ui.spaces
         .iter()
@@ -4351,28 +5253,45 @@ fn find_tab_anywhere(ui: &UiHandles, id: u64) -> Option<&TabEntry> {
 /// Put `id`'s BrowserView into the content host (detaching whatever was shown before) and sync
 /// the address bar / window title / focus to it. `None` leaves the content host empty.
 fn show_tab_in_content(ui: &mut UiHandles, id: Option<u64>) {
+    dbg_ui!("[rmb-tab] show enter id={id:?} shown={:?}", ui.shown_tab);
     if let Some(old_id) = ui.shown_tab.take() {
         if old_id != id.unwrap_or(0) {
             if let Some(old_view) = find_tab_anywhere(ui, old_id).map(|t| t.browser_view.clone()) {
+                dbg_ui!(
+                    "[rmb-tab] show detaching old={old_id} browser_ready={}",
+                    old_view.browser().is_some()
+                );
                 let mut v = View::from(&old_view);
                 ui.content.remove_child_view(Some(&mut v));
+                dbg_ui!("[rmb-tab] show detached old={old_id}");
             }
         }
     }
     let Some(id) = id else {
         return;
     };
-    let Some((new_view, stored_url, title)) = find_tab_anywhere(ui, id)
-        .map(|t| (t.browser_view.clone(), t.url.clone(), t.title.clone()))
+    let Some((new_view, stored_url, title, zoom)) = find_tab_anywhere(ui, id)
+        .map(|t| (t.browser_view.clone(), t.url.clone(), t.title.clone(), t.zoom))
     else {
         return;
     };
     {
+        dbg_ui!(
+            "[rmb-tab] show attaching new={id} browser_ready={}",
+            new_view.browser().is_some()
+        );
         let mut v = View::from(&new_view);
         ui.content.add_child_view(Some(&mut v));
         ui.content_layout.set_flex_for_view(Some(&mut v), 1);
+        dbg_ui!("[rmb-tab] show attached new={id}");
     }
     ui.shown_tab = Some(id);
+    if let Some(host) = new_view.browser().and_then(|b| b.host()) {
+        if (host.zoom_level() - zoom).abs() > 0.001 {
+            host.set_zoom_level(zoom);
+        }
+    }
+    dbg_ui!("[rmb-tab] show zoom done id={id}");
 
     let shown_url = new_view
         .browser()
@@ -4380,15 +5299,21 @@ fn show_tab_in_content(ui: &mut UiHandles, id: Option<u64>) {
         .map(|f| CefString::from(&f.url()).to_string())
         .filter(|u| !u.is_empty())
         .unwrap_or(stored_url);
+    dbg_ui!("[rmb-tab] show address id={id}");
     ui.address
         .set_text(Some(&CefString::from(visible_url(&shown_url))));
     update_star(ui);
+    dbg_ui!("[rmb-tab] show star done id={id}");
     if let Some(window) = ui.any_window() {
         if !title.is_empty() {
             window.set_title(Some(&CefString::from(title.as_str())));
         }
     }
-    View::from(&new_view).request_focus();
+    dbg_ui!("[rmb-tab] show focus id={id}");
+    if new_view.browser().is_some() {
+        View::from(&new_view).request_focus();
+    }
+    dbg_ui!("[rmb-tab] show exit id={id}");
 }
 
 fn activate_tab(id: u64) {
@@ -4420,28 +5345,105 @@ fn activate_tab(id: u64) {
 }
 
 fn switch_space_now(id: u64) {
-    let need_tab = UI.with(|cell| {
+    let (need_tab, pending): (bool, Option<(u64, Vec<session::Tab>, usize)>) = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ui) = borrow.as_mut() else {
-            return false;
+            return (false, None);
         };
         let Some(idx) = ui.space_index_of(id) else {
-            return false;
+            return (false, None);
         };
         if ui.active_space == idx && ui.shown_tab.is_some() {
-            return false;
+            return (false, None);
         }
         ui.active_space = idx;
         rebuild_tab_bar(ui);
         update_tab_styles(ui);
         let active = ui.active_space_ref().and_then(|s| s.active_id);
         show_tab_in_content(ui, active);
-        active.is_none()
+        let pending = PENDING_TABS.with(|p| {
+            let mut p = p.borrow_mut();
+            p.iter().position(|(sid, _, _)| *sid == id).map(|pos| p.remove(pos))
+        });
+        session_save_now(ui);
+        (active.is_none(), pending)
     });
     dbg_ui!("[rmb-space] switched to {id} need_tab={need_tab}");
+    if let Some((_sid, tabs, active_idx)) = pending {
+        // Tabs restored from the last session for a Space that was not active at startup.
+        open_restored_tabs(tabs, active_idx);
+        return;
+    }
     if need_tab {
         // Switching into an empty Space: give it a fresh blank tab.
         open_new_tab("about:blank");
+    }
+}
+
+/// Called once from `on_context_initialized`: open the first tab(s) according to an explicit
+/// command-line URL or the "启动时" setting (new tab / restore last session / homepage).
+fn open_startup_tabs(cmd_url: &str) {
+    if !cmd_url.is_empty() {
+        open_new_tab(cmd_url);
+        return;
+    }
+    let st = settings_now();
+    match st.startup.as_str() {
+        "restore" => {
+            let dir = UI.with(|ui| ui.borrow().as_ref().map(|h| h.profile_dir.clone()));
+            let Some(dir) = dir else {
+                open_new_tab("about:blank");
+                return;
+            };
+            let Some(sess) = session::load(&dir) else {
+                open_new_tab("about:blank");
+                return;
+            };
+            let active_space_id = UI.with(|ui| {
+                ui.borrow()
+                    .as_ref()
+                    .and_then(|h| h.spaces.get(h.active_space).map(|s| s.id))
+            })
+            .unwrap_or(1);
+            let mut active_tabs: Vec<session::Tab> = Vec::new();
+            let mut active_idx = 0usize;
+            let mut pending: Vec<(u64, Vec<session::Tab>, usize)> = Vec::new();
+            for sp in &sess.spaces {
+                if sp.tabs.is_empty() {
+                    continue;
+                }
+                if sp.id == active_space_id {
+                    active_idx = sp.active.min(sp.tabs.len() - 1);
+                    active_tabs = sp.tabs.clone();
+                } else {
+                    pending.push((sp.id, sp.tabs.clone(), sp.active));
+                }
+            }
+            PENDING_TABS.with(|p| *p.borrow_mut() = pending);
+            dbg_ui!(
+                "[rmb-session] restore active_tabs={} active_idx={} pending_spaces={}",
+                active_tabs.len(),
+                active_idx,
+                PENDING_TABS.with(|p| p.borrow().len())
+            );
+            if active_tabs.is_empty() {
+                open_new_tab("about:blank");
+                return;
+            }
+            open_restored_tabs(active_tabs, active_idx);
+        }
+        "homepage" => {
+            let h = st.homepage.trim();
+            let url = if h.is_empty() {
+                "about:blank".to_string()
+            } else {
+                normalize_address(h)
+            };
+            open_new_tab(&url);
+        }
+        _ => {
+            open_new_tab("about:blank");
+        }
     }
 }
 
@@ -4626,6 +5628,7 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
             }
         }
         update_tab_styles(ui);
+        session_save_now(ui);
         Some(RemovePlan {
             _browser_view: tab.browser_view,
             browser,
@@ -4782,42 +5785,60 @@ fn handle_title_change(browser: &mut Browser, title: &str) -> bool {
         let mut b = browser.clone();
         browser_view_get_for_browser(Some(&mut b))
     };
-    let info = UI.with(|cell| {
+            let info = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let ui = borrow.as_mut()?;
         let (si, ti) = ui.locate(browser_id, browser_view.as_ref())?;
         let profile_dir = ui.profile_dir.clone();
         let active_space = ui.active_space;
         let active_id = ui.spaces[si].active_id;
-        let tab = &mut ui.spaces[si].tabs[ti];
-        tab.browser_id = Some(browser_id);
-        let full = {
-            let t = title.trim();
-            if t.is_empty() || (tab.url == "about:blank" && t == "about:blank") {
-                title_from_url(&tab.url)
-            } else {
-                t.to_string()
+        let (full, window) = {
+            let tab = &mut ui.spaces[si].tabs[ti];
+            tab.browser_id = Some(browser_id);
+            let full = {
+                let t = title.trim();
+                if t.is_empty() || (tab.url == "about:blank" && t == "about:blank") {
+                    title_from_url(&tab.url)
+                } else {
+                    t.to_string()
+                }
+            };
+            tab.title = full.clone();
+            let pinned = tab.pinned;
+            let short = tab_label(&full, pinned);
+            tab.title_button.set_text(Some(&CefString::from(short.as_str())));
+            tab.title_button.set_tooltip_text(Some(&CefString::from(full.as_str())));
+            if !tab.incognito && history::is_recordable(&tab.url) {
+                let url = tab.url.clone();
+                HIST_STORE.with(|cell| {
+                    let mut store = cell.borrow_mut();
+                    history::update_title(&mut store, &url, &full);
+                    history::save(&profile_dir, &store);
+                });
             }
+            let is_active = si == active_space && active_id == Some(tab.id);
+            let window = if is_active { tab.browser_view.window() } else { None };
+            (full, window)
         };
-        tab.title = full.clone();
-        let short = truncate_label(&full, 22);
-        tab.title_button.set_text(Some(&CefString::from(short.as_str())));
-        tab.title_button.set_tooltip_text(Some(&CefString::from(full.as_str())));
-        if !tab.incognito && history::is_recordable(&tab.url) {
-            let url = tab.url.clone();
-            HIST_STORE.with(|cell| {
-                let mut store = cell.borrow_mut();
-                history::update_title(&mut store, &url, &full);
-                history::save(&profile_dir, &store);
-            });
-        }
-        let is_active = si == active_space && active_id == Some(tab.id);
-        let window = if is_active { tab.browser_view.window() } else { None };
+        session_save_now(ui);
         window.map(|w| (full, w))
     });
     if let Some((full, window)) = info {
         window.set_title(Some(&CefString::from(full.as_str())));
+        return true;
     }
+    // Not a tab of the main window: may be an extra window opened with Ctrl+N.
+    EXTRA_WINDOWS.with(|cell| {
+        for ew in cell.borrow().iter() {
+            if ew.browser_id == browser_id {
+                if let Some(w) = ew.window.as_ref() {
+                    let t = title.trim();
+                    let label = if t.is_empty() { "RMB Browser".to_string() } else { format!("{t} - RMB Browser") };
+                    w.set_title(Some(&CefString::from(label.as_str())));
+                }
+            }
+        }
+    });
     true
 }
 
@@ -4838,17 +5859,20 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
         let profile_dir = ui.profile_dir.clone();
         let active_space = ui.active_space;
         let active_id = ui.spaces[si].active_id;
-        let tab = &mut ui.spaces[si].tabs[ti];
-        tab.browser_id = Some(browser_id);
-        tab.url = url.to_string();
-        if !tab.incognito && history::is_recordable(url) {
-            HIST_STORE.with(|cell| {
-                let mut store = cell.borrow_mut();
-                history::record_visit(&mut store, url, "");
-                history::save(&profile_dir, &store);
-            });
-        }
-        let is_active = si == active_space && active_id == Some(tab.id);
+        let is_active = {
+            let tab = &mut ui.spaces[si].tabs[ti];
+            tab.browser_id = Some(browser_id);
+            tab.url = url.to_string();
+            if !tab.incognito && history::is_recordable(url) {
+                HIST_STORE.with(|cell| {
+                    let mut store = cell.borrow_mut();
+                    history::record_visit(&mut store, url, "");
+                    history::save(&profile_dir, &store);
+                });
+            }
+            si == active_space && active_id == Some(tab.id)
+        };
+        session_save_now(ui);
         if is_active {
             ui.address
                 .set_text(Some(&CefString::from(visible_url(url))));
@@ -4952,10 +5976,14 @@ wrap_button_delegate! {
 wrap_button_delegate! {
     struct RmbTabTitleButton {
         tab_id: u64,
+        pinned: bool,
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 160, height: 28 }
+            Size {
+                width: if self.pinned { 104 } else { 160 },
+                height: 28,
+            }
         }
     }
     impl ButtonDelegate {
@@ -4977,9 +6005,107 @@ wrap_button_delegate! {
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             dbg_ui!("[rmb-tab] close button pressed tab={}", self.tab_id);
+            let pinned = UI.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|ui| find_tab_anywhere(ui, self.tab_id).map(|t| t.pinned).unwrap_or(false))
+                    .unwrap_or(false)
+            });
+            if pinned {
+                // Pinned tabs stay put: the × is hidden, and even a stray click must not close it.
+                activate_tab(self.tab_id);
+                return;
+            }
             close_tab(self.tab_id);
         }
     }
+}
+
+wrap_button_delegate! {
+    struct RmbDownloadsButton {}
+    impl ViewDelegate {}
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            ui_windows::open_downloads_window();
+        }
+    }
+}
+
+fn push_candidate(out: &mut Vec<String>, url: &str) {
+    if out.len() >= 6 || url.trim().is_empty() {
+        return;
+    }
+    if out.iter().any(|x| x == url) {
+        return;
+    }
+    out.push(url.to_string());
+}
+
+/// History + bookmark URLs matching what was typed in the address bar (newest history first).
+fn addr_candidates(input: &str) -> Vec<String> {
+    let q = input.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    HIST_STORE.with(|cell| {
+        for v in cell.borrow().history.iter() {
+            if out.len() >= 6 {
+                break;
+            }
+            if v.url.to_ascii_lowercase().contains(&q) || v.title.to_ascii_lowercase().contains(&q) {
+                push_candidate(&mut out, &v.url);
+            }
+        }
+    });
+    UI.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            for bm in ui.bookmarks.iter() {
+                if out.len() >= 6 {
+                    break;
+                }
+                if bm.url.to_ascii_lowercase().contains(&q) || bm.title.to_ascii_lowercase().contains(&q) {
+                    push_candidate(&mut out, &bm.url);
+                }
+            }
+        }
+    });
+    out
+}
+
+fn addr_ac_reset() {
+    ADDR_AC.with(|cell| *cell.borrow_mut() = (String::new(), Vec::new(), 0));
+}
+
+/// Up/Down in the address bar: cycle through the typed text and up to 6 history/bookmark hits.
+fn addr_ac_step(cur: &str, down: bool) -> Option<String> {
+    ADDR_AC.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let display = if st.2 == 0 {
+            st.0.clone()
+        } else {
+            st.1.get(st.2 - 1).cloned().unwrap_or_default()
+        };
+        if cur != display {
+            st.0 = cur.to_string();
+            st.1 = addr_candidates(cur);
+            st.2 = 0;
+        }
+        let n = st.1.len();
+        if n == 0 {
+            return None;
+        }
+        if down {
+            st.2 = if st.2 >= n { 0 } else { st.2 + 1 };
+        } else {
+            st.2 = if st.2 == 0 { n } else { st.2 - 1 };
+        }
+        Some(if st.2 == 0 {
+            st.0.clone()
+        } else {
+            st.1[st.2 - 1].clone()
+        })
+    })
 }
 
 wrap_textfield_delegate! {
@@ -5009,14 +6135,28 @@ wrap_textfield_delegate! {
                 return 0;
             }
             match ev.windows_key_code {
+                0x26 | 0x28 => {
+                    // Up / Down: cycle through address-bar history / bookmark completion.
+                    let cur = CefString::from(&tf.text()).to_string();
+                    let down = ev.windows_key_code == 0x28;
+                    match addr_ac_step(&cur, down) {
+                        Some(v) => {
+                            tf.set_text(Some(&CefString::from(v.as_str())));
+                            1
+                        }
+                        None => 0,
+                    }
+                }
                 13 => {
                     // VK_RETURN: navigate to what was typed.
                     let text = CefString::from(&tf.text()).to_string();
+                    addr_ac_reset();
                     navigate_to(&text);
                     1
                 }
                 27 => {
                     // VK_ESCAPE: restore the current page URL in the address bar.
+                    addr_ac_reset();
                     if let Some(browser) = main_browser() {
                         if let Some(frame) = browser.main_frame() {
                             let current = CefString::from(&frame.url()).to_string();
@@ -5513,6 +6653,11 @@ fn open_vault_window() {
     let delete_button =
         label_button_create(Some(&mut del_delegate), Some(&CefString::from("Delete selected")))
             .expect("vault delete button");
+    let mut gen_delegate = RmbVaultGenButton::new();
+    let gen_button =
+        label_button_create(Some(&mut gen_delegate), Some(&CefString::from("生成随机密码")))
+            .expect("vault gen button");
+    gen_button.set_tooltip_text(Some(&CefString::from("Fill the Password field with a random 16-character password")));
 
     let mut status_delegate = RmbNoopLabelButton::new();
     let status = label_button_create(Some(&mut status_delegate), Some(&CefString::from("")))
@@ -5562,7 +6707,7 @@ fn open_vault_window() {
             ..Default::default()
         }))
         .expect("vault actions layout");
-    for button in [&save_button, &new_form_button, &delete_button] {
+    for button in [&save_button, &new_form_button, &delete_button, &gen_button] {
         let mut v = View::from(button);
         actions.add_child_view(Some(&mut v));
     }
@@ -5736,6 +6881,142 @@ fn autofill_for_frame(top_url: &str, frame: &mut Frame, is_main: bool) -> bool {
     true
 }
 
+// ---------------------------------------------------------------- save-password prompt
+
+wrap_task! {
+    struct RmbPwPromptTask {
+        browser_id: i32,
+        source: String,
+        username: String,
+        password: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            prompt_save_password(self.browser_id, &self.source, &self.username, &self.password);
+        }
+    }
+}
+
+/// Runs on the UI thread after a page reported a submitted login form (`RMB_PW_CAPTURE:`
+/// console line). Offers to save / update the credential, or to never ask for this site.
+fn prompt_save_password(browser_id: i32, source: &str, username: &str, password: &str) {
+    if password.is_empty() || !settings_now().save_passwords {
+        return;
+    }
+    let Some(dir) = UI.with(|ui| ui.borrow().as_ref().map(|h| h.profile_dir.clone())) else {
+        return;
+    };
+    let incognito = UI.with(|ui| {
+        ui.borrow()
+            .as_ref()
+            .map(|h| {
+                h.spaces
+                    .iter()
+                    .flat_map(|s| s.tabs.iter())
+                    .find(|t| t.browser_id == Some(browser_id))
+                    .map(|t| t.incognito)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    });
+    if incognito {
+        dbg_ui!("[rmb-vault] save prompt skipped: incognito");
+        return;
+    }
+    let Some(host) = vault::host_of(source) else {
+        return;
+    };
+    if vault::is_never(&dir, &host) {
+        dbg_ui!("[rmb-vault] save prompt skipped: never-save list has {host}");
+        return;
+    }
+    if !ensure_vault_data() {
+        return;
+    }
+    let (already_same, can_update) = VAULT_DATA.with(|d| {
+        let b = d.borrow();
+        let Some(v) = b.as_ref() else {
+            return (false, false);
+        };
+        let same_host: Vec<&vault::Credential> = v
+            .entries
+            .iter()
+            .filter(|c| vault::score_for_url(c, source) > 0)
+            .collect();
+        let same = same_host
+            .iter()
+            .any(|c| c.username == username && c.password == password);
+        let upd = same_host
+            .iter()
+            .any(|c| c.username == username && c.password != password);
+        (same, upd)
+    });
+    if already_same {
+        dbg_ui!("[rmb-vault] save prompt skipped: already saved ({host})");
+        return;
+    }
+    let user_shown = if username.is_empty() {
+        "（没有用户名）".to_string()
+    } else {
+        username.to_string()
+    };
+    let text = if can_update {
+        format!(
+            "更新 {host} 保存的密码？\n\n用户名：{user_shown}\n\n「是」用新密码更新\n「否」这次不保存\n「取消」从不保存此站"
+        )
+    } else {
+        format!(
+            "保存 {host} 的登录密码？\n\n用户名：{user_shown}\n\n「是」保存\n「否」这次不保存\n「取消」从不保存此站"
+        )
+    };
+    let answer = update_confirm3("RMB Browser 保存密码", &text);
+    if answer == IDNO {
+        return;
+    }
+    if answer == IDCANCEL {
+        vault::add_never(&dir, &host);
+        rmb_log!("[rmb-vault] never save passwords for {host}");
+        return;
+    }
+    if answer != IDYES {
+        return;
+    }
+    let mut changed = false;
+    VAULT_DATA.with(|d| {
+        let mut b = d.borrow_mut();
+        if let Some(v) = b.as_mut() {
+            if let Some(c) = v
+                .entries
+                .iter_mut()
+                .find(|c| vault::score_for_url(c, source) > 0 && c.username == username)
+            {
+                c.password = password.to_string();
+                c.url = source.to_string();
+                changed = true;
+            } else {
+                v.entries.push(vault::Credential {
+                    site: host.clone(),
+                    url: source.to_string(),
+                    username: username.to_string(),
+                    password: password.to_string(),
+                    note: String::new(),
+                });
+                changed = true;
+            }
+        }
+    });
+    if changed {
+        persist_vault();
+        rmb_log!(
+            "[rmb-vault] saved password host={host} action={}",
+            if can_update { "update" } else { "add" }
+        );
+        if VAULT_UI.with(|c| c.borrow().is_some()) {
+            vault_refresh_list();
+        }
+    }
+}
+
 wrap_load_handler! {
     struct RmbLoadHandler;
 
@@ -5750,8 +7031,17 @@ wrap_load_handler! {
                 return;
             };
             let frame_url = CefString::from(&frame.url()).to_string();
+            dbg_ui!("[rmb-display] load_end main={} url={:?}", frame.is_main(), frame_url);
             if frame.is_main() != 0 {
                 autofill_for_frame(&frame_url, frame, true);
+                if frame_url.starts_with("http://") || frame_url.starts_with("https://") {
+                    let script = vault::capture_script();
+                    frame.execute_java_script(
+                        Some(&CefString::from(script.as_str())),
+                        Some(&CefString::from(frame_url.as_str())),
+                        0,
+                    );
+                }
                 return;
             }
             let Some(browser) = browser else {
@@ -5761,6 +7051,16 @@ wrap_load_handler! {
                 return;
             };
             let top_url = CefString::from(&main.url()).to_string();
+            if (frame_url.starts_with("http://") || frame_url.starts_with("https://"))
+                && vault::frame_may_host_login(&frame_url)
+            {
+                let script = vault::capture_script();
+                frame.execute_java_script(
+                    Some(&CefString::from(script.as_str())),
+                    Some(&CefString::from(frame_url.as_str())),
+                    0,
+                );
+            }
             autofill_for_frame(&top_url, frame, false);
         }
     }
@@ -5860,6 +7160,26 @@ wrap_button_delegate! {
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             vault_save_form();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbVaultGenButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 120, height: 30 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            let pw = vault::gen_password(16);
+            VAULT_UI.with(|cell| {
+                if let Some(ui) = cell.borrow().as_ref() {
+                    ui.password.set_text(Some(&CefString::from(pw.as_str())));
+                    ui.status.set_text(Some(&CefString::from("已生成 16 位随机密码（点 Save 保存）")));
+                }
+            });
         }
     }
 }
@@ -6076,6 +7396,16 @@ wrap_window_delegate! {
                 close_bookmark_manager();
                 close_space_dialog();
                 close_history_panel();
+                ui_windows::close_all_helper_windows();
+                EXTRA_WINDOWS.with(|cell| {
+                    for w in cell.borrow().iter() {
+                        if let Some(win) = w.window.as_ref() {
+                            if win.is_closed() == 0 {
+                                win.close();
+                            }
+                        }
+                    }
+                });
                 UI.with(|ui| {
                     ui.borrow_mut().take();
                 });
@@ -6170,6 +7500,42 @@ wrap_window_delegate! {
     }
 }
 
+/// Bookkeeping once a tab's browser really exists: remember its browser id (the tab may have
+/// been registered before the browser existed) and focus it if it is the tab being shown.
+fn browser_created_now(ui: &mut UiHandles, browser_id: i32, view: &BrowserView) {
+    let Some((si, ti)) = ui.locate(browser_id, Some(view)) else {
+        return;
+    };
+    let active_space = ui.active_space;
+    let active_id = ui.spaces[si].active_id;
+    let tab = &mut ui.spaces[si].tabs[ti];
+    tab.browser_id = Some(browser_id);
+    let shown = si == active_space && active_id == Some(tab.id) && ui.shown_tab == Some(tab.id);
+    dbg_ui!("[rmb-tab] browser_created tab={} shown={shown}", tab.id);
+    if shown {
+        View::from(&tab.browser_view).request_focus();
+    }
+}
+
+wrap_task! {
+    struct RmbBrowserCreatedTask {
+        browser_id: i32,
+        view: BrowserView,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(ui) = borrow.as_mut() else {
+                    return;
+                };
+                browser_created_now(ui, self.browser_id, &self.view);
+            });
+        }
+    }
+}
+
 wrap_browser_view_delegate! {
     struct RmbBrowserViewDelegate {}
 
@@ -6179,6 +7545,38 @@ wrap_browser_view_delegate! {
         fn browser_runtime_style(&self) -> RuntimeStyle {
             dbg_ui!("[rmb-popup] browser_runtime_style called");
             RuntimeStyle::ALLOY
+        }
+
+        /// Fired when the view's underlying browser has really been created (after the view was
+        /// added to the content host). If this is the tab currently shown, hand it keyboard
+        /// focus and remember the browser id. Note: CEF can call this synchronously from inside
+        /// `add_child_view` while the UI state is already borrowed, so fall back to a task.
+        fn on_browser_created(
+            &self,
+            browser_view: Option<&mut BrowserView>,
+            browser: Option<&mut Browser>,
+        ) {
+            let (Some(view), Some(browser)) = (browser_view, browser) else {
+                return;
+            };
+            let browser_id = browser.identifier();
+            let view = view.clone();
+            let handled = UI
+                .try_with(|cell| {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return false;
+                    };
+                    let Some(ui) = borrow.as_mut() else {
+                        return true;
+                    };
+                    browser_created_now(ui, browser_id, &view);
+                    true
+                })
+                .unwrap_or(false);
+            if !handled {
+                let mut task = RmbBrowserCreatedTask::new(browser_id, view);
+                post_task(ThreadId::UI, Some(&mut task));
+            }
         }
 
         fn delegate_for_popup_browser_view(
@@ -6234,6 +7632,7 @@ wrap_browser_view_delegate! {
                 return;
             };
             let browser_id = browser.identifier();
+            EXTRA_WINDOWS.with(|cell| cell.borrow_mut().retain(|w| w.browser_id != browser_id));
             let bv = browser_view.cloned();
             // Only tabs registered in the main window are cleaned up here; popups are ignored.
             let removed = remove_tab_by_browser(browser_id, bv.as_ref());
@@ -6277,7 +7676,9 @@ wrap_display_handler! {
             let (Some(browser), Some(title)) = (browser, title) else {
                 return;
             };
+            dbg_ui!("[rmb-display] title_change id={} title={:?}", browser.identifier(), title.to_string());
             handle_title_change(browser, &title.to_string());
+            dbg_ui!("[rmb-display] title_change done");
         }
 
         fn on_address_change(
@@ -6292,7 +7693,52 @@ wrap_display_handler! {
             if frame.is_main() == 0 {
                 return;
             }
+            dbg_ui!("[rmb-display] address_change id={} url={:?}", browser.identifier(), url.to_string());
             handle_address_change(browser, &url.to_string());
+            dbg_ui!("[rmb-display] address_change done");
+        }
+
+        fn on_console_message(
+            &self,
+            browser: Option<&mut Browser>,
+            _level: LogSeverity,
+            message: Option<&CefString>,
+            source: Option<&CefString>,
+            _line: i32,
+        ) -> i32 {
+            let (Some(browser), Some(message)) = (browser, message) else {
+                return 0;
+            };
+            let msg = message.to_string();
+            let Some(rest) = msg.strip_prefix("RMB_PW_CAPTURE:") else {
+                return 0;
+            };
+            let src = source.map(|s| s.to_string()).unwrap_or_default();
+            let json = settings::percent_decode(rest.trim());
+            #[derive(serde::Deserialize)]
+            struct Cap {
+                #[serde(default)]
+                u: String,
+                #[serde(default)]
+                p: String,
+                #[serde(default)]
+                loc: String,
+            }
+            if let Ok(cap) = serde_json::from_str::<Cap>(&json) {
+                if !cap.p.is_empty() {
+                    // Prefer the URL reported by the script; `source` is empty for injected code.
+                    let source = if cap.loc.is_empty() { src } else { cap.loc };
+                    dbg_ui!(
+                        "[rmb-vault] capture host={} user_len={} pass_len={}",
+                        source,
+                        cap.u.len(),
+                        cap.p.len()
+                    );
+                    let mut task = RmbPwPromptTask::new(browser.identifier(), source, cap.u, cap.p);
+                    post_task(ThreadId::UI, Some(&mut task));
+                }
+            }
+            1
         }
     }
 }
@@ -6407,7 +7853,7 @@ wrap_download_handler! {
         fn on_before_download(
             &self,
             _browser: Option<&mut Browser>,
-            _download_item: Option<&mut DownloadItem>,
+            download_item: Option<&mut DownloadItem>,
             suggested_name: Option<&CefString>,
             callback: Option<&mut BeforeDownloadCallback>,
         ) -> i32 {
@@ -6418,7 +7864,7 @@ wrap_download_handler! {
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "download".to_string());
-            let dir = downloads_dir();
+            let dir = configured_downloads_dir();
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(safe_download_name(&suggested));
             dbg_ui!(
@@ -6427,6 +7873,26 @@ wrap_download_handler! {
             );
             // Chromium's download target handling expects native separators on Windows.
             let path_string = normalized_dir(&path);
+            if let Some(item) = download_item {
+                let id = item.id();
+                let url = CefString::from(&item.url()).to_string();
+                DOWNLOADS.with(|cell| {
+                    downloads::upsert(
+                        &mut cell.borrow_mut(),
+                        downloads::Item {
+                            id,
+                            name: safe_download_name(&suggested),
+                            path: path_string.clone(),
+                            url,
+                            received: item.received_bytes(),
+                            total: item.total_bytes(),
+                            percent: item.percent_complete(),
+                            state: "downloading".to_string(),
+                        },
+                    );
+                });
+                ui_windows::schedule_downloads_refresh();
+            }
             callback.cont(Some(&CefString::from(path_string.as_str())), 0);
             1
         }
@@ -6437,21 +7903,51 @@ wrap_download_handler! {
             download_item: Option<&mut DownloadItem>,
             _callback: Option<&mut DownloadItemCallback>,
         ) {
-            if !debug_ui() {
-                return;
-            }
             let Some(item) = download_item else {
                 return;
             };
+            let id = item.id();
             let path = CefString::from(&item.full_path()).to_string();
+            let name = CefString::from(&item.suggested_file_name()).to_string();
+            let url = CefString::from(&item.url()).to_string();
+            let state = if item.is_complete() != 0 {
+                "done"
+            } else if item.is_canceled() != 0 {
+                "canceled"
+            } else if item.is_interrupted() != 0 {
+                "interrupted"
+            } else if item.is_paused() != 0 {
+                "paused"
+            } else {
+                "downloading"
+            };
             dbg_ui!(
-                "[rmb-download] updated path={path} received={} total={} percent={} complete={} canceled={}",
+                "[rmb-download] updated path={path} received={} total={} percent={} state={state}",
                 item.received_bytes(),
                 item.total_bytes(),
-                item.percent_complete(),
-                item.is_complete(),
-                item.is_canceled()
+                item.percent_complete()
             );
+            DOWNLOADS.with(|cell| {
+                let mut list = cell.borrow_mut();
+                let prev = list.iter().find(|x| x.id == id).cloned().unwrap_or_default();
+                let path = if path.is_empty() { prev.path.clone() } else { path };
+                let name = if name.is_empty() { prev.name.clone() } else { safe_download_name(&name) };
+                let url = if url.is_empty() { prev.url.clone() } else { url };
+                downloads::upsert(
+                    &mut list,
+                    downloads::Item {
+                        id,
+                        name,
+                        path,
+                        url,
+                        received: item.received_bytes(),
+                        total: item.total_bytes(),
+                        percent: item.percent_complete(),
+                        state: state.to_string(),
+                    },
+                );
+            });
+            ui_windows::schedule_downloads_refresh();
         }
     }
 }
@@ -6487,6 +7983,430 @@ wrap_request_handler! {
     }
 }
 
+// ---------------------------------------------------------------- page context menu
+
+fn print_active_page() {
+    if let Some(browser) = main_browser() {
+        if let Some(host) = browser.host() {
+            host.print();
+        }
+    }
+}
+
+wrap_context_menu_handler! {
+    struct RmbContextMenuHandler;
+
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            let (Some(params), Some(model)) = (params, model) else {
+                return;
+            };
+            use cef::sys::cef_context_menu_type_flags_t as TF;
+            let tf: TF = params.type_flags().into();
+            let has = |f: TF| (tf & f) == f;
+            let link = CefString::from(&params.link_url()).to_string();
+            let is_link = has(TF::CM_TYPEFLAG_LINK) && !link.is_empty();
+            let media_image = {
+                let mt: cef::sys::cef_context_menu_media_type_t = params.media_type().into();
+                mt == cef::sys::cef_context_menu_media_type_t::CM_MEDIATYPE_IMAGE
+            };
+            let image = CefString::from(&params.source_url()).to_string();
+            let is_image = media_image && !image.is_empty();
+            let selection = CefString::from(&params.selection_text()).to_string();
+            let has_selection = has(TF::CM_TYPEFLAG_SELECTION) && !selection.is_empty();
+            let is_editable = has(TF::CM_TYPEFLAG_EDITABLE) || params.is_editable() != 0;
+            let page = CefString::from(&params.page_url()).to_string();
+            dbg_ui!(
+                "[rmb-ctx] before menu link={} image={} sel={} editable={} x={} y={}",
+                is_link,
+                is_image,
+                has_selection,
+                is_editable,
+                params.xcoord(),
+                params.ycoord()
+            );
+            CTX_MENU.with(|cell| {
+                *cell.borrow_mut() = CtxInfo {
+                    link: link.clone(),
+                    image: image.clone(),
+                    selection: selection.clone(),
+                    page: page.clone(),
+                };
+            });
+            model.clear();
+            let mut added = false;
+            if is_link {
+                model.add_item(CM_NEW_TAB, Some(&CefString::from("在新标签页中打开链接")));
+                model.add_item(CM_NEW_WINDOW, Some(&CefString::from("在新窗口中打开链接")));
+                model.add_item(CM_COPY_LINK, Some(&CefString::from("复制链接地址")));
+                added = true;
+            }
+            if is_image {
+                if added {
+                    model.add_separator();
+                }
+                model.add_item(CM_SAVE_IMAGE, Some(&CefString::from("图片另存为…")));
+                model.add_item(CM_COPY_IMAGE, Some(&CefString::from("复制图片地址")));
+                added = true;
+            }
+            if has_selection && !is_editable {
+                if added {
+                    model.add_separator();
+                }
+                let short: String = selection.chars().take(12).collect();
+                let label = if short.trim().is_empty() {
+                    "在网页中搜索".to_string()
+                } else {
+                    format!("在网页中搜索「{}」", short.replace('\n', " "))
+                };
+                model.add_item(CM_COPY_SELECTION, Some(&CefString::from("复制")));
+                model.add_item(CM_SEARCH_SELECTION, Some(&CefString::from(label.as_str())));
+                added = true;
+            }
+            if is_editable {
+                if added {
+                    model.add_separator();
+                }
+                model.add_item(CM_UNDO, Some(&CefString::from("撤销")));
+                model.add_item(CM_REDO, Some(&CefString::from("重做")));
+                model.add_separator();
+                model.add_item(CM_CUT, Some(&CefString::from("剪切")));
+                model.add_item(CM_COPY_SELECTION, Some(&CefString::from("复制")));
+                model.add_item(CM_PASTE, Some(&CefString::from("粘贴")));
+                model.add_separator();
+                model.add_item(CM_SELECT_ALL, Some(&CefString::from("全选")));
+                added = true;
+            }
+            if added {
+                model.add_separator();
+            }
+            model.add_item(CM_BACK, Some(&CefString::from("← 后退")));
+            model.add_item(CM_FORWARD, Some(&CefString::from("前进 →")));
+            model.add_item(CM_RELOAD, Some(&CefString::from("↻ 重新加载")));
+            model.add_separator();
+            model.add_item(CM_FIND, Some(&CefString::from("🔍 在页面中查找…")));
+            model.add_item(CM_ZOOM_IN, Some(&CefString::from("➕ 放大")));
+            model.add_item(CM_ZOOM_OUT, Some(&CefString::from("➖ 缩小")));
+            model.add_item(CM_ZOOM_RESET, Some(&CefString::from("重置缩放 (100%)")));
+            model.add_separator();
+            model.add_item(CM_PRINT, Some(&CefString::from("🖨 打印…")));
+            model.add_item(CM_SAVE_PAGE, Some(&CefString::from("💾 网页另存为…")));
+            model.add_item(CM_VIEW_SOURCE, Some(&CefString::from("查看网页源代码")));
+            model.add_item(CM_DEVTOOLS, Some(&CefString::from("检查 (开发者工具)")));
+        }
+
+        fn on_context_menu_command(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            command_id: i32,
+            _event_flags: EventFlags,
+        ) -> i32 {
+            let info = CTX_MENU.with(|c| c.borrow().clone());
+            dbg_ui!("[rmb-ctx] command {}", command_id);
+            match command_id {
+                CM_NEW_TAB => {
+                    if !info.link.is_empty() {
+                        open_new_tab(&info.link);
+                    }
+                }
+                CM_NEW_WINDOW => {
+                    if !info.link.is_empty() {
+                        open_extra_window(&info.link);
+                    }
+                }
+                CM_COPY_LINK => {
+                    platform::clipboard_set(&info.link);
+                }
+                CM_COPY_IMAGE => {
+                    platform::clipboard_set(&info.image);
+                }
+                CM_SAVE_IMAGE => {
+                    if let Some(host) = browser.and_then(|b| b.host()) {
+                        host.start_download(Some(&CefString::from(info.image.as_str())));
+                    }
+                }
+                CM_COPY_SELECTION => {
+                    platform::clipboard_set(&info.selection);
+                }
+                CM_SEARCH_SELECTION => {
+                    if !info.selection.trim().is_empty() {
+                        let u = settings::search_url(&settings_now().search_engine, &info.selection);
+                        open_new_tab(&u);
+                    }
+                }
+                CM_UNDO => {
+                    if let Some(f) = frame {
+                        f.undo();
+                    }
+                }
+                CM_REDO => {
+                    if let Some(f) = frame {
+                        f.redo();
+                    }
+                }
+                CM_CUT => {
+                    if let Some(f) = frame {
+                        f.cut();
+                    }
+                }
+                CM_PASTE => {
+                    if let Some(f) = frame {
+                        f.paste();
+                    }
+                }
+                CM_SELECT_ALL => {
+                    if let Some(f) = frame {
+                        f.select_all();
+                    }
+                }
+                CM_BACK => {
+                    if let Some(b) = browser {
+                        if b.can_go_back() != 0 {
+                            b.go_back();
+                        }
+                    }
+                }
+                CM_FORWARD => {
+                    if let Some(b) = browser {
+                        if b.can_go_forward() != 0 {
+                            b.go_forward();
+                        }
+                    }
+                }
+                CM_RELOAD => {
+                    if let Some(b) = browser {
+                        b.reload();
+                    }
+                }
+                CM_SAVE_PAGE => {
+                    if let Some(host) = browser.and_then(|b| b.host()) {
+                        let page = if info.page.is_empty() {
+                            "about:blank".to_string()
+                        } else {
+                            info.page.clone()
+                        };
+                        host.start_download(Some(&CefString::from(page.as_str())));
+                    }
+                }
+                CM_PRINT => {
+                    if let Some(host) = browser.and_then(|b| b.host()) {
+                        host.print();
+                    }
+                }
+                CM_FIND => ui_windows::open_find_bar(),
+                CM_ZOOM_IN => zoom_active_tab(ZoomCommand::IN),
+                CM_ZOOM_OUT => zoom_active_tab(ZoomCommand::OUT),
+                CM_ZOOM_RESET => zoom_active_tab(ZoomCommand::RESET),
+                CM_VIEW_SOURCE => {
+                    if let Some(f) = frame {
+                        f.view_source();
+                    }
+                }
+                CM_DEVTOOLS => {
+                    if let Some(host) = browser.and_then(|b| b.host()) {
+                        host.show_dev_tools(None, None, None, None);
+                    }
+                }
+                _ => return 0,
+            }
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- keyboard shortcuts (page area)
+
+wrap_keyboard_handler! {
+    struct RmbKeyboardHandler;
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut cef::sys::MSG>,
+            _is_keyboard_shortcut: Option<&mut i32>,
+        ) -> i32 {
+            let Some(ev) = event else {
+                return 0;
+            };
+            if ev.type_ != KeyEventType::KEYDOWN && ev.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            let mods = ev.modifiers;
+            let ctrl = mods & 4 != 0;
+            let shift = mods & 2 != 0;
+            let alt = mods & 8 != 0;
+            let vk = ev.windows_key_code;
+            if alt {
+                return 0;
+            }
+            if ctrl {
+                match vk {
+                    0x46 if !shift => {
+                        // Ctrl+F: find in page
+                        ui_windows::open_find_bar();
+                        return 1;
+                    }
+                    0x48 if !shift => {
+                        // Ctrl+H: history page
+                        ui_windows::open_history_window();
+                        return 1;
+                    }
+                    0x4A if !shift => {
+                        // Ctrl+J: downloads
+                        ui_windows::open_downloads_window();
+                        return 1;
+                    }
+                    0x50 if !shift => {
+                        // Ctrl+P: print
+                        print_active_page();
+                        return 1;
+                    }
+                    0x4E if !shift => {
+                        // Ctrl+N: new window (Ctrl+Shift+N stays on the new-space accelerator)
+                        open_extra_window("about:blank");
+                        return 1;
+                    }
+                    0x54 if shift => {
+                        // Ctrl+Shift+T: reopen the last closed tab
+                        restore_closed_tab();
+                        return 1;
+                    }
+                    0xBB | 0x6B => {
+                        // Ctrl+= / Ctrl+plus: zoom in
+                        zoom_active_tab(ZoomCommand::IN);
+                        return 1;
+                    }
+                    0xBD | 0x6D => {
+                        // Ctrl+- / Ctrl+numpad-minus: zoom out
+                        zoom_active_tab(ZoomCommand::OUT);
+                        return 1;
+                    }
+                    0x30 | 0x60 => {
+                        // Ctrl+0 / Ctrl+numpad-0: reset zoom
+                        zoom_active_tab(ZoomCommand::RESET);
+                        return 1;
+                    }
+                    _ => {}
+                }
+            }
+            if vk == 0x7A && !ctrl {
+                // F11: fullscreen
+                toggle_fullscreen();
+                return 1;
+            }
+            0
+        }
+    }
+}
+
+// ---------------------------------------------------------------- find in page
+
+wrap_find_handler! {
+    struct RmbFindHandler;
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: i32,
+            count: i32,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: i32,
+            final_update: i32,
+        ) {
+            if final_update == 0 && count == 0 {
+                return;
+            }
+            ui_windows::find_result(count, active_match_ordinal);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- site permissions
+
+fn profile_dir_now() -> Option<PathBuf> {
+    UI.with(|ui| ui.borrow().as_ref().map(|h| h.profile_dir.clone()))
+}
+
+wrap_permission_handler! {
+    struct RmbPermissionHandler;
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> i32 {
+            let Some(cb) = callback else {
+                return 0;
+            };
+            let Some(dir) = profile_dir_now() else {
+                cb.cancel();
+                return 1;
+            };
+            let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
+            let allowed = perms::allow_media(&dir, &origin, requested_permissions);
+            if allowed != 0 {
+                cb.cont(allowed);
+            } else {
+                cb.cancel();
+            }
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> i32 {
+            let Some(cb) = callback else {
+                return 0;
+            };
+            let Some(dir) = profile_dir_now() else {
+                cb.cont(PermissionRequestResult::DENY);
+                return 1;
+            };
+            let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
+            // Camera / microphone arrive here as CAMERA_STREAM (4) and MIC_STREAM (4096).
+            let media_bits = 4u32 | 4096u32 | 2u32;
+            let allow = if requested_permissions != 0 && requested_permissions & !media_bits == 0 {
+                let mut req = 0u32;
+                if requested_permissions & (4 | 2) != 0 {
+                    req |= 2; // CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE
+                }
+                if requested_permissions & 4096 != 0 {
+                    req |= 1; // CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE
+                }
+                perms::allow_media(&dir, &origin, req) == req && req != 0
+            } else {
+                perms::allow_permission(&dir, &origin, requested_permissions)
+            };
+            cb.cont(if allow {
+                PermissionRequestResult::ACCEPT
+            } else {
+                PermissionRequestResult::DENY
+            });
+            1
+        }
+    }
+}
+
 wrap_client! {
     struct RmbClient;
 
@@ -6510,6 +8430,22 @@ wrap_client! {
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(RmbRequestHandler::new())
         }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(RmbContextMenuHandler::new())
+        }
+
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(RmbKeyboardHandler::new())
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(RmbFindHandler::new())
+        }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(RmbPermissionHandler::new())
+        }
     }
 }
 
@@ -6521,10 +8457,9 @@ wrap_browser_process_handler! {
             debug_assert_ne!(currently_on(ThreadId::UI), 0);
 
             let command_line = command_line_get_global().expect("Failed to get command line");
-            let start_url = {
-                let u = arg_value(&command_line, "url");
-                if u.is_empty() { DEFAULT_URL.to_string() } else { u }
-            };
+            // Explicit URL from the command line / default-browser handoff; empty when the
+            // browser was started normally (then the "启动时" setting decides what to open).
+            let cmd_url = startup_url_from(&command_line);
 
             // --- toolbar widgets: back / forward / reload + address bar ---
             let mut back_delegate = RmbBackButton::new();
@@ -6568,6 +8503,12 @@ wrap_browser_process_handler! {
                     .expect("create password vault button");
             key_button.set_tooltip_text(Some(&CefString::from("Password vault")));
 
+            let mut dl_delegate = RmbDownloadsButton::new();
+            let download_button =
+                label_button_create(Some(&mut dl_delegate), Some(&CefString::from("⇩")))
+                    .expect("create downloads button");
+            download_button.set_tooltip_text(Some(&CefString::from("下载内容 (Ctrl+J)")));
+
             let toolbar = panel_create(None).expect("create toolbar panel");
             toolbar.set_background_color(COLOR_TOOLBAR);
             let toolbar_layout = toolbar
@@ -6599,6 +8540,10 @@ wrap_browser_process_handler! {
                 let mut cv = View::from(&chip);
                 toolbar.add_child_view(Some(&mut cv));
             }
+            if let Some(chip) = make_tool_chip(View::from(&download_button)) {
+                let mut cv = View::from(&chip);
+                toolbar.add_child_view(Some(&mut cv));
+            }
 
             let profile_dir = {
                 let exe_dir = std::env::current_exe()
@@ -6611,6 +8556,9 @@ wrap_browser_process_handler! {
             };
             HIST_STORE.with(|cell| {
                 *cell.borrow_mut() = history::load(&profile_dir);
+            });
+            SETTINGS.with(|cell| {
+                *cell.borrow_mut() = settings::load(&profile_dir);
             });
 
             // --- leading chips of the tab bar: compact Space icon + left mode button ---
@@ -6712,6 +8660,17 @@ wrap_browser_process_handler! {
                 }))
                 .expect("bookmarks bar layout");
             bookmarks_bar.set_visible(0);
+            let (find_bar, find_field, find_label) =
+                ui_windows::build_find_bar().expect("create find bar");
+            let mut tab_menu_delegate = RmbTabMenuButton::new();
+            let tab_menu_button = menu_button_create(
+                Some(&mut tab_menu_delegate),
+                Some(&CefString::from("▾")),
+            )
+            .expect("create tab menu button");
+            tab_menu_button.set_tooltip_text(Some(&CefString::from(
+                "标签页操作：固定 / 关闭其他 / 关闭右侧 / 移动",
+            )));
             let saved_bookmarks = bookmarks::load(&profile_dir);
             let mut initial_bookmarks = saved_bookmarks.clone();
             let mut initial_meta = bookmarks::load_meta(&profile_dir);
@@ -6777,6 +8736,11 @@ wrap_browser_process_handler! {
                     bookmarks: initial_bookmarks,
                     bookmarks_meta: initial_meta,
                     plus_button: new_tab_button.clone(),
+                    tab_menu_button: tab_menu_button.clone(),
+                    find_bar: find_bar.clone(),
+                    find_field: find_field.clone(),
+                    find_label: find_label.clone(),
+                    find_open: false,
                     spaces,
                     active_space: 0,
                     shown_tab: None,
@@ -6794,8 +8758,8 @@ wrap_browser_process_handler! {
             });
             rebuild_bookmarks_bar_now();
 
-            // First tab.
-            open_new_tab(&start_url);
+            // First tab(s) — explicit URL, else the configured startup mode.
+            open_startup_tabs(&cmd_url);
 
             // --- root layout: tab bar (with Space icon + mode button), toolbar, bookmarks, content ---
             let root = panel_create(None).expect("create root panel");
@@ -6811,6 +8775,8 @@ wrap_browser_process_handler! {
             root.add_child_view(Some(&mut tab_bar_view));
             let mut toolbar_view = View::from(&toolbar);
             root.add_child_view(Some(&mut toolbar_view));
+            let mut find_bar_view = View::from(&find_bar);
+            root.add_child_view(Some(&mut find_bar_view));
             let mut bookmarks_view = View::from(&bookmarks_bar);
             root.add_child_view(Some(&mut bookmarks_view));
             let mut content_view = View::from(&content);
@@ -7050,6 +9016,30 @@ fn update_confirm(title: &str, text: &str) -> bool {
 #[cfg(not(windows))]
 fn update_confirm(_title: &str, _text: &str) -> bool {
     false
+}
+
+/// Yes / No / Cancel prompt (IDYES = confirm, IDNO = decline, IDCANCEL = "never / don't ask").
+#[cfg(windows)]
+fn update_confirm3(title: &str, text: &str) -> i32 {
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let wt = wide(text);
+    let wc = wide(title);
+    let hwnd: windows_sys::Win32::Foundation::HWND = MAIN_WINDOW_HWND.load(Ordering::Relaxed) as _;
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            wt.as_ptr(),
+            wc.as_ptr(),
+            MB_YESNOCANCEL | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn update_confirm3(_title: &str, _text: &str) -> i32 {
+    2 // IDCANCEL
 }
 
 #[cfg(windows)]
@@ -7460,6 +9450,14 @@ fn main() {
     let data_dir = std::env::var("RMB_USER_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| exe_dir.join("rmb-shell-data"));
+    let _ = DATA_DIR.set(normalized_dir(&data_dir));
+    // Single-instance handoff: launching `rmb-shell.exe <url>` while another RMB Shell with
+    // the same profile is already running passes the URL to that instance and exits.
+    let launch_url = startup_url_from(&cmd_line);
+    if !launch_url.is_empty() && forward_open_url(&launch_url, &data_dir) {
+        rmb_log!("[rmb-shell] forwarded {launch_url} to the running instance; exiting");
+        std::process::exit(0);
+    }
     // The global request context uses `data_dir`; per-Space contexts use direct children of it.
     let cache = CefString::from(normalized_dir(&data_dir).as_str());
 

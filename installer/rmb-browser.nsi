@@ -19,7 +19,7 @@ RequestExecutionLevel user
 !define APP_NAME      "RMB Browser"
 !define APP_ID        "RMBBrowser"
 !define APP_EXE       "rmb-shell.exe"
-!define APP_VER       "0.5.1"
+!define APP_VER       "0.6.0"
 !define APP_PUBLISHER "RMB"
 !define APP_URL       "https://www.bing.com/"
 !define APP_ARGS      "--url=${APP_URL} --disable-gpu"
@@ -44,7 +44,7 @@ BrandingText "${APP_NAME} ${APP_VER}"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
-VIProductVersion "0.5.1.0"
+VIProductVersion "0.6.0.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VER}"
@@ -117,6 +117,24 @@ Section "RMB Browser（必需）" SEC_MAIN
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "EstimatedSize" $0
 
   WriteRegStr HKCU "Software\${APP_ID}" "InstallDir" "$INSTDIR"
+
+  ; Default-browser registration (same layout as Edge/Chrome): Capabilities + RegisteredApplications
+  ; + a ProgID for http/https/.htm/.html. Windows 10/11 does not allow silent default changes, so
+  ; the user confirms once in Settings > Default apps (设置 → 默认应用 → RMB Browser).
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}" "" "${APP_NAME}"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}\Capabilities" "ApplicationName" "${APP_NAME}"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}\Capabilities" "ApplicationDescription" "内置 Chromium 内核的轻量桌面浏览器"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}\Capabilities" "ApplicationIcon" "$INSTDIR\${APP_EXE},0"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}\Capabilities\FileAssociations" ".htm" "RMBHtml"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}\Capabilities\FileAssociations" ".html" "RMBHtml"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}\Capabilities\UrlAssociations" "http" "RMBHtml"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}\Capabilities\UrlAssociations" "https" "RMBHtml"
+  WriteRegStr HKCU "Software\RegisteredApplications" "${APP_NAME}" "Software\Clients\StartMenuInternet\${APP_ID}\Capabilities"
+
+  WriteRegStr HKCU "Software\Classes\RMBHtml" "" "${APP_NAME} HTML Document"
+  WriteRegStr HKCU "Software\Classes\RMBHtml" "FriendlyTypeName" "${APP_NAME} HTML Document"
+  WriteRegStr HKCU "Software\Classes\RMBHtml\DefaultIcon" "" "$INSTDIR\${APP_EXE},0"
+  WriteRegStr HKCU "Software\Classes\RMBHtml\shell\open\command" "" "$\"$INSTDIR\${APP_EXE}$\" --single-argument $\"%1$\""
 SectionEnd
 
 Section "桌面快捷方式" SEC_DESKTOP
@@ -134,4 +152,7 @@ Section "Uninstall"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
   DeleteRegKey HKCU "Software\${APP_ID}"
+  DeleteRegKey HKCU "Software\Clients\StartMenuInternet\${APP_ID}"
+  DeleteRegValue HKCU "Software\RegisteredApplications" "${APP_NAME}"
+  DeleteRegKey HKCU "Software\Classes\RMBHtml"
 SectionEnd

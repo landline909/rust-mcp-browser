@@ -830,3 +830,203 @@ mod tests {
         assert!(import_from_browser(&mut list, &mut meta, "X", "not json").is_none());
     }
 }
+
+// ---------------------------------------------------------------- Netscape HTML import / export
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn html_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+}
+
+/// Export bookmarks as a Netscape bookmark file (the HTML format Chrome / Edge / Firefox import).
+pub fn to_html(list: &[Bookmark]) -> String {
+    fn write_items(out: &mut String, list: &[Bookmark], prefix: &str, depth: usize) {
+        let indent = "    ".repeat(depth);
+        for bm in list {
+            let folder = bm.folder.as_deref().unwrap_or("");
+            if folder != prefix && !folder.starts_with(&format!("{prefix}/")) {
+                continue;
+            }
+            if folder != prefix {
+                continue;
+            }
+            out.push_str(&format!(
+                "{indent}<DT><A HREF=\"{}\">{}</A>\n",
+                html_escape(&bm.url),
+                html_escape(if bm.title.trim().is_empty() { &bm.url } else { &bm.title })
+            ));
+        }
+        let mut subs: Vec<String> = Vec::new();
+        for bm in list {
+            let folder = bm.folder.as_deref().unwrap_or("");
+            if prefix.is_empty() {
+                if !folder.is_empty() {
+                    let top = folder.split('/').next().unwrap_or("");
+                    if !top.is_empty() && !subs.iter().any(|x| x == top) {
+                        subs.push(top.to_string());
+                    }
+                }
+            } else if let Some(rest) = folder.strip_prefix(&format!("{prefix}/")) {
+                let top = rest.split('/').next().unwrap_or("");
+                if !top.is_empty() && !subs.iter().any(|x| x == top) {
+                    subs.push(top.to_string());
+                }
+            }
+        }
+        for sub in subs {
+            let path = if prefix.is_empty() { sub.clone() } else { format!("{prefix}/{sub}") };
+            out.push_str(&format!("{indent}<DT><H3>{}</H3>\n{indent}<DL><p>\n", html_escape(&sub)));
+            write_items(out, list, &path, depth + 1);
+            out.push_str(&format!("{indent}</DL><p>\n"));
+        }
+    }
+    let mut out = String::from(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<!-- This is an automatically generated file.\n     It will be read and overwritten. DO NOT EDIT! -->\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
+    );
+    write_items(&mut out, list, "", 1);
+    out.push_str("</DL><p>\n");
+    out
+}
+
+/// Parse a Netscape bookmark file into bookmarks with folder paths (None = root).
+pub fn parse_html(html: &str) -> Vec<Bookmark> {
+    let lower = html.to_ascii_lowercase();
+    let mut out: Vec<Bookmark> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut pending_folder: Option<String> = None;
+    let mut i = 0usize;
+    let bytes = html.as_bytes();
+    while i < bytes.len() {
+        let Some(rel) = lower[i..].find('<') else { break };
+        let start = i + rel;
+        let Some(gt) = html[start..].find('>') else { break };
+        let tag_end = start + gt + 1;
+        let raw = &html[start..tag_end];
+        let ltag = &lower[start..tag_end];
+        if ltag.starts_with("<h3") {
+            if let Some(close) = lower[tag_end..].find("</h3>") {
+                let text = &html[tag_end..tag_end + close];
+                let clean = html_unescape(text.trim());
+                if !clean.is_empty() {
+                    pending_folder = Some(clean);
+                }
+                i = tag_end + close + 5;
+                continue;
+            }
+        } else if ltag.starts_with("<dl") {
+            if let Some(name) = pending_folder.take() {
+                stack.push(name);
+            } else {
+                stack.push(String::new());
+            }
+        } else if ltag.starts_with("</dl") {
+            stack.pop();
+        } else if ltag.starts_with("<a ") {
+            // href attribute
+            let attr = &raw[..];
+            let mut href = String::new();
+            if let Some(hpos) = attr.to_ascii_lowercase().find("href=") {
+                let rest = &attr[hpos + 5..];
+                let quote = rest.chars().next().unwrap_or('"');
+                if quote == '"' || quote == '\'' {
+                    if let Some(e) = rest[1..].find(quote) {
+                        href = html_unescape(&rest[1..1 + e]);
+                    }
+                } else if let Some(e) = rest.find(|c: char| c.is_whitespace() || c == '>') {
+                    href = html_unescape(&rest[..e]);
+                }
+            }
+            let url = href.trim().to_string();
+            let mut title = String::new();
+            let mut next_i = tag_end;
+            if let Some(close) = lower[tag_end..].find("</a>") {
+                title = html_unescape(html[tag_end..tag_end + close].trim()).to_string();
+                next_i = tag_end + close + 4;
+            }
+            let lu = url.to_ascii_lowercase();
+            if (lu.starts_with("http://") || lu.starts_with("https://") || lu.starts_with("ftp://"))
+                && url.len() <= 2048
+            {
+                let folder_path: Vec<&str> = stack.iter().filter(|s| !s.is_empty()).map(|s| s.as_str()).collect();
+                let folder = if folder_path.is_empty() {
+                    None
+                } else {
+                    Some(folder_path.join("/"))
+                };
+                let clean_title = if title.is_empty() { url.clone() } else { title };
+                out.push(Bookmark {
+                    title: clean_title,
+                    url,
+                    folder,
+                    edited: true,
+                });
+            }
+            i = next_i;
+            continue;
+        }
+        i = tag_end;
+    }
+    out
+}
+
+/// Add bookmarks parsed from a Netscape HTML file; returns how many were new.
+pub fn import_from_html(list: &mut Vec<Bookmark>, html: &str) -> usize {
+    let parsed = parse_html(html);
+    let mut added = 0usize;
+    for bm in parsed {
+        if list.iter().any(|b| b.url == bm.url) {
+            continue;
+        }
+        list.push(bm);
+        added += 1;
+    }
+    added
+}
+
+#[cfg(test)]
+mod html_tests {
+    use super::*;
+
+    #[test]
+    fn html_export_and_import_roundtrip() {
+        let list = vec![
+            Bookmark { title: "Top <1>".into(), url: "https://top.example/?a=1&b=2".into(), folder: None, edited: false },
+            Bookmark { title: "Work".into(), url: "https://work.example/".into(), folder: Some("工作".into()), edited: true },
+            Bookmark { title: "Sub".into(), url: "https://sub.example/".into(), folder: Some("工作/子".into()), edited: true },
+            Bookmark { title: "Other".into(), url: "https://other.example/".into(), folder: Some("待读".into()), edited: true },
+        ];
+        let html = to_html(&list);
+        assert!(html.contains("NETSCAPE-Bookmark-file-1"));
+        assert!(html.contains("<H3>工作</H3>"));
+        let parsed = parse_html(&html);
+        assert_eq!(parsed.len(), 4);
+        let find = |u: &str| parsed.iter().find(|b| b.url == u).unwrap();
+        assert_eq!(find("https://top.example/?a=1&b=2").title, "Top <1>");
+        assert_eq!(find("https://top.example/?a=1&b=2").folder, None);
+        assert_eq!(find("https://work.example/").folder.as_deref(), Some("工作"));
+        assert_eq!(find("https://sub.example/").folder.as_deref(), Some("工作/子"));
+        assert_eq!(find("https://other.example/").folder.as_deref(), Some("待读"));
+        let mut existing = vec![list[0].clone()];
+        assert_eq!(import_from_html(&mut existing, &html), 3);
+        assert_eq!(existing.len(), 4);
+    }
+}

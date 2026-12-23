@@ -333,6 +333,122 @@ pub fn autofill_script(username: &str, password: &str) -> String {
     )
 }
 
+// ---------------------------------------------------------------- save-password capture
+
+fn never_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("vault-never.json")
+}
+
+/// Hosts the user chose "从不保存" for.
+pub fn load_never(profile_dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(never_path(profile_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_never(profile_dir: &Path, list: &[String]) {
+    if let Ok(json) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::create_dir_all(profile_dir);
+        let _ = std::fs::write(never_path(profile_dir), json);
+    }
+}
+
+pub fn is_never(profile_dir: &Path, host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    load_never(profile_dir)
+        .iter()
+        .any(|x| x.eq_ignore_ascii_case(&h))
+}
+
+pub fn add_never(profile_dir: &Path, host: &str) {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return;
+    }
+    let mut list = load_never(profile_dir);
+    if !list.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+        list.push(h);
+        save_never(profile_dir, &list);
+    }
+}
+
+/// JavaScript injected into pages to report a filled login form right before it is submitted.
+/// The shell sees it through the `RMB_PW_CAPTURE:` console line (DisplayHandler). One report
+/// per page load; only visible password fields count.
+pub fn capture_script() -> String {
+    r#"(function(){
+  try {
+    // Runs in the main frame and in login iframes (the shell only injects into those).
+    if (window.__rmbCaptureArmed) return 'armed';
+    window.__rmbCaptureArmed = true;
+    var sent = false;
+    var visible = function(e){
+      var r = e.getBoundingClientRect();
+      var st = window.getComputedStyle(e);
+      return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    };
+    var collect = function(){
+      var pws = Array.prototype.slice.call(document.querySelectorAll('input[type=password]')).filter(visible);
+      if (!pws.length) return null;
+      var pw = null;
+      for (var i = 0; i < pws.length; i++) { if (pws[i].value) { pw = pws[i]; } }
+      if (!pw || !pw.value) return null;
+      var scope = pw.form || document;
+      var texts = Array.prototype.slice.call(scope.querySelectorAll('input')).filter(function(e){
+        var t = (e.getAttribute('type') || 'text').toLowerCase();
+        return (t === 'text' || t === 'email' || t === 'tel' || t === '') && visible(e) && e !== pw;
+      });
+      var user = null;
+      for (var j = 0; j < texts.length; j++) {
+        if (texts[j].compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING) user = texts[j];
+      }
+      if (!user) {
+        user = texts.filter(function(e){ return /user|email|account|login|name|phone|mobile/i.test((e.name || '') + ' ' + (e.id || '') + ' ' + (e.placeholder || '')); })[0] || null;
+      }
+      return { u: user ? String(user.value || '') : '', p: String(pw.value) };
+    };
+    var send = function(){
+      if (sent) return;
+      var c = collect();
+      if (!c) return;
+      sent = true;
+      try {
+        // Include the page URL: console message "source" is empty for injected scripts.
+        c.loc = String(location.href || '');
+        console.log('RMB_PW_CAPTURE:' + encodeURIComponent(JSON.stringify(c)));
+      } catch (e) {}
+    };
+    document.addEventListener('submit', function(){ setTimeout(send, 0); }, true);
+    document.addEventListener('click', function(ev){
+      var t = ev.target;
+      var b = t && t.closest ? t.closest('button,input[type=submit],input[type=button],a,[role=button]') : null;
+      if (b) setTimeout(send, 0);
+    }, true);
+    document.addEventListener('keydown', function(ev){
+      if (ev.key === 'Enter' && ev.target && ev.target.type === 'password') setTimeout(send, 0);
+    }, true);
+    window.addEventListener('beforeunload', function(){ send(); });
+  } catch (e) {}
+  return 'armed';
+})()"#
+        .to_string()
+}
+
+const GEN_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+";
+
+/// Random password for the vault "生成" button (16 chars, mixed classes, no look-alikes).
+pub fn gen_password(len: usize) -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let mut out = String::new();
+    for _ in 0..len.max(8) {
+        let i = rng.gen_range(0..GEN_CHARS.len());
+        out.push(GEN_CHARS[i] as char);
+    }
+    out
+}
+
 // ---------------------------------------------------------------- key protection
 
 /// Unwrap a Windows DPAPI blob with the current user's key (None on failure / non-Windows
@@ -546,5 +662,23 @@ mod tests {
         ));
         assert!(!frame_may_host_login("https://free.aliyun.com/smarter-engine?at_iframe=1"));
         assert!(!frame_may_host_login("about:blank"));
+    }
+
+    #[test]
+    fn never_list_and_password_generator() {
+        let dir = std::env::temp_dir().join(format!("rmb-never-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_never(&dir, "bank.example"));
+        add_never(&dir, "Bank.Example");
+        add_never(&dir, "bank.example");
+        assert_eq!(load_never(&dir), vec!["bank.example".to_string()]);
+        assert!(is_never(&dir, "bank.example"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p1 = gen_password(16);
+        let p2 = gen_password(16);
+        assert_eq!(p1.len(), 16);
+        assert_ne!(p1, p2);
+        assert!(p1.chars().all(|c| c.is_ascii_alphanumeric() || "!@#$%^&*-_=+".contains(c)));
     }
 }
