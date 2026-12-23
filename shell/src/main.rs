@@ -6593,9 +6593,23 @@ fn make_form_row(label: &str, field: &Textfield) -> Panel {
 }
 
 fn open_vault_window() {
+    open_vault_window_with(None);
+}
+
+/// Open (or focus) the vault window. `prefill` puts text into the filter box, e.g. the
+/// current site's host when opened from the account chooser's 「管理」 button.
+fn open_vault_window_with(prefill: Option<&str>) {
     let existing = VAULT_UI.with(|cell| cell.borrow().as_ref().and_then(|u| u.window.clone()));
     if let Some(win) = existing {
         win.show();
+        if let Some(p) = prefill {
+            VAULT_UI.with(|cell| {
+                if let Some(ui) = cell.borrow_mut().as_mut() {
+                    ui.filter.set_text(Some(&CefString::from(p)));
+                }
+            });
+            vault_refresh_list();
+        }
         return;
     }
     if !ensure_vault_data() {
@@ -6605,6 +6619,9 @@ fn open_vault_window() {
     let mut filter_delegate = RmbVaultFilterDelegate::new();
     let filter = textfield_create(Some(&mut filter_delegate)).expect("vault filter");
     filter.set_placeholder_text(Some(&CefString::from("Filter by site or username")));
+    if let Some(p) = prefill {
+        filter.set_text(Some(&CefString::from(p)));
+    }
 
     let mut new_delegate = RmbVaultNewButton::new();
     let new_button = label_button_create(Some(&mut new_delegate), Some(&CefString::from("New")))
@@ -6840,10 +6857,22 @@ fn log_vault_hits() {
 
 /// Inject the matching login (if any) into a freshly loaded frame.
 ///
-/// `top_url` (the main-frame URL) picks the credential; `frame` may be a same-site login
+/// `top_url` (the main-frame URL) picks the credentials; `frame` may be a same-site login
 /// iframe (Aliyun's account.aliyun.com embeds passport.aliyun.com/havanaone/login). The
 /// password script itself waits for SPA-rendered fields, so injecting at `load_end` is safe.
-fn autofill_for_frame(top_url: &str, frame: &mut Frame, is_main: bool) -> bool {
+///
+/// One matching account → fill it straight away (0.5.1 behaviour). Several accounts → show
+/// the in-page account chooser instead of guessing: in the main frame when the form is in
+/// the main document, or in the top-level page (portal, never clipped by a small iframe)
+/// when the form lives in a login iframe; the iframe script reports its field position and
+/// fills the chosen account when the top page posts it back. `top_frame` is the main frame
+/// handle when `is_main` is false.
+fn autofill_for_frame(
+    top_url: &str,
+    frame: &mut Frame,
+    is_main: bool,
+    top_frame: Option<&mut Frame>,
+) -> bool {
     if !(top_url.starts_with("http://") || top_url.starts_with("https://")) {
         return false;
     }
@@ -6854,34 +6883,151 @@ fn autofill_for_frame(top_url: &str, frame: &mut Frame, is_main: bool) -> bool {
     if !is_main && !vault::frame_may_host_login(&frame_url) {
         return false;
     }
+    let frame_host: Option<String> = if is_main {
+        None
+    } else {
+        match vault::host_of(&frame_url) {
+            Some(h) => Some(h),
+            None => return false,
+        }
+    };
     if !ensure_vault_data() {
         return false;
     }
-    let cred = VAULT_DATA.with(|d| {
-        d.borrow().as_ref().and_then(|v| {
-            let c = vault::find_for_url(&v.entries, top_url)?;
-            if !is_main {
-                let frame_host = vault::host_of(&frame_url)?;
-                if !vault::same_site_for_frame(c, &frame_host) {
-                    return None;
-                }
-            }
-            Some(c.clone())
-        })
+    let (cands, allowed): (Vec<vault::Credential>, Vec<usize>) = VAULT_DATA.with(|d| {
+        let b = d.borrow();
+        let Some(v) = b.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let cands = vault::candidates_for_url(&v.entries, top_url);
+        let allowed: Vec<usize> = cands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| match &frame_host {
+                Some(h) => vault::same_site_for_frame(c, h),
+                None => true,
+            })
+            .map(|(i, _)| i)
+            .collect();
+        (cands.into_iter().cloned().collect(), allowed)
     });
-    let Some(c) = cred else {
+    if allowed.is_empty() {
         return false;
-    };
-    let script = vault::autofill_script(&c.username, &c.password);
+    }
+    // One saved account for this frame → fill it straight away (0.5.1 behaviour).
+    if allowed.len() == 1 {
+        let c = &cands[allowed[0]];
+        let script = vault::autofill_script(&c.username, &c.password);
+        frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+        dbg_ui!(
+            "[rmb-vault] autofill top={top_url} frame={frame_url} -> {}",
+            c.site
+        );
+        return true;
+    }
+    // Several accounts → chooser. Main frame: the script handles both a form in this
+    // document and portal duty for login iframes. Iframe: child agent (reports geometry,
+    // fills on demand); the top-level page runs the same chooser script as the portal.
+    let script = vault::autofill_pick_script(&cands, if is_main { None } else { Some(&allowed) });
     frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+    if !is_main {
+        if let Some(top) = top_frame {
+            let portal = vault::autofill_pick_script(&cands, None);
+            top.execute_java_script(Some(&CefString::from(portal.as_str())), None, 0);
+        }
+    }
     dbg_ui!(
-        "[rmb-vault] autofill top={top_url} frame={frame_url} -> {}",
-        c.site
+        "[rmb-vault] autofill chooser top={top_url} frame={frame_url} -> {} of {} accounts",
+        allowed.len(),
+        cands.len()
     );
     true
 }
 
 // ---------------------------------------------------------------- save-password prompt
+
+/// Credentials submitted on a login form, kept until the main frame actually navigates to a
+/// different page (evidence that the login went through). A failed login stays on the same
+/// page (maybe with an error message) and therefore never triggers the "save password?" prompt.
+struct PendingLogin {
+    source: String,
+    url_key: String,
+    username: String,
+    password: String,
+    at: std::time::Instant,
+}
+
+thread_local! {
+    static PENDING_LOGINS: RefCell<Vec<(i32, PendingLogin)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Scheme + host + path of a URL without query/fragment (lower-case), used to tell a real
+/// post-login navigation from a failed login reloading/redirecting the same page.
+fn page_key(url: &str) -> String {
+    let u = url.trim();
+    let no_frag = u.split('#').next().unwrap_or("");
+    let no_query = no_frag.split('?').next().unwrap_or("");
+    no_query.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Remember the credentials a login form just submitted for this tab (replaces older ones).
+/// `key_url` is the top-level page URL (a submit inside a cross-origin login iframe still
+/// navigates the top page after a successful login), used for the "did it really move?" test.
+fn record_pending_login(
+    browser_id: i32,
+    source: &str,
+    key_url: &str,
+    username: &str,
+    password: &str,
+) {
+    if password.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    PENDING_LOGINS.with(|c| {
+        let mut v = c.borrow_mut();
+        v.retain(|(id, p)| {
+            *id != browser_id && now.duration_since(p.at) < std::time::Duration::from_secs(300)
+        });
+        v.push((
+            browser_id,
+            PendingLogin {
+                source: source.to_string(),
+                url_key: page_key(key_url),
+                username: username.to_string(),
+                password: password.to_string(),
+                at: now,
+            },
+        ));
+    });
+}
+
+/// After the main frame moved to `url`: if that page differs from where a login form was
+/// submitted in this tab, ask whether to save/update that password.
+fn maybe_prompt_pending_login(browser_id: i32, url: &str, why: &str) {
+    let key = page_key(url);
+    if key.is_empty() || key == "about:blank" {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let hit = PENDING_LOGINS.with(|c| {
+        let mut v = c.borrow_mut();
+        v.retain(|(_, p)| now.duration_since(p.at) < std::time::Duration::from_secs(300));
+        let pos = v
+            .iter()
+            .position(|(id, p)| *id == browser_id && p.url_key != key);
+        pos.map(|i| v.remove(i).1)
+    });
+    let Some(p) = hit else {
+        return;
+    };
+    dbg_ui!(
+        "[rmb-vault] login navigation ({why}) url={url} -> prompt save host={}",
+        p.source
+    );
+    let mut task = RmbPwPromptTask::new(browser_id, p.source, p.username, p.password);
+    post_task(ThreadId::UI, Some(&mut task));
+}
 
 wrap_task! {
     struct RmbPwPromptTask {
@@ -6893,6 +7039,24 @@ wrap_task! {
     impl Task {
         fn execute(&self) {
             prompt_save_password(self.browser_id, &self.source, &self.username, &self.password);
+        }
+    }
+}
+
+wrap_task! {
+    // The in-page account chooser's 「管理」 button: open the vault window (pre-filtered to
+    // the current site) where accounts can be edited or deleted.
+    struct RmbOpenVaultTask {
+        host: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            let h = self.host.trim();
+            if h.is_empty() {
+                open_vault_window();
+            } else {
+                open_vault_window_with(Some(h));
+            }
         }
     }
 }
@@ -7033,7 +7197,7 @@ wrap_load_handler! {
             let frame_url = CefString::from(&frame.url()).to_string();
             dbg_ui!("[rmb-display] load_end main={} url={:?}", frame.is_main(), frame_url);
             if frame.is_main() != 0 {
-                autofill_for_frame(&frame_url, frame, true);
+                autofill_for_frame(&frame_url, frame, true, None);
                 if frame_url.starts_with("http://") || frame_url.starts_with("https://") {
                     let script = vault::capture_script();
                     frame.execute_java_script(
@@ -7041,6 +7205,9 @@ wrap_load_handler! {
                         Some(&CefString::from(frame_url.as_str())),
                         0,
                     );
+                }
+                if let Some(b) = browser {
+                    maybe_prompt_pending_login(b.identifier(), &frame_url, "load");
                 }
                 return;
             }
@@ -7061,7 +7228,7 @@ wrap_load_handler! {
                     0,
                 );
             }
-            autofill_for_frame(&top_url, frame, false);
+            autofill_for_frame(&top_url, frame, false, browser.main_frame().as_mut());
         }
     }
 }
@@ -7695,6 +7862,7 @@ wrap_display_handler! {
             }
             dbg_ui!("[rmb-display] address_change id={} url={:?}", browser.identifier(), url.to_string());
             handle_address_change(browser, &url.to_string());
+            maybe_prompt_pending_login(browser.identifier(), &url.to_string(), "address");
             dbg_ui!("[rmb-display] address_change done");
         }
 
@@ -7710,6 +7878,13 @@ wrap_display_handler! {
                 return 0;
             };
             let msg = message.to_string();
+            if let Some(rest) = msg.strip_prefix("RMB_VAULT_MANAGE:") {
+                let host = settings::percent_decode(rest.trim());
+                dbg_ui!("[rmb-vault] manage requested for host={host}");
+                let mut task = RmbOpenVaultTask::new(host);
+                post_task(ThreadId::UI, Some(&mut task));
+                return 1;
+            }
             let Some(rest) = msg.strip_prefix("RMB_PW_CAPTURE:") else {
                 return 0;
             };
@@ -7734,8 +7909,26 @@ wrap_display_handler! {
                         cap.u.len(),
                         cap.p.len()
                     );
-                    let mut task = RmbPwPromptTask::new(browser.identifier(), source, cap.u, cap.p);
-                    post_task(ThreadId::UI, Some(&mut task));
+                    // Do not prompt yet: only remember the submission. The prompt fires when
+                    // the main frame moves to a different page (login likely succeeded).
+                    let top_url = browser
+                        .main_frame()
+                        .map(|f| CefString::from(&f.url()).to_string())
+                        .unwrap_or_default();
+                    let key_url = if top_url.starts_with("http://")
+                        || top_url.starts_with("https://")
+                    {
+                        top_url.as_str()
+                    } else {
+                        source.as_str()
+                    };
+                    record_pending_login(
+                        browser.identifier(),
+                        &source,
+                        key_url,
+                        &cap.u,
+                        &cap.p,
+                    );
                 }
             }
             1
