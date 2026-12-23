@@ -47,9 +47,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTT
 #[cfg(windows)]
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
+use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, MessageBoxW, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL,
+    GetForegroundWindow, GetWindowLongPtrW, GetCursorPos, MessageBoxW, SetWindowLongPtrW,
+    SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 fn debug_ui() -> bool {
@@ -109,29 +113,40 @@ fn download_guide_url(manifest_page: &str) -> String {
     }
 }
 
-const COLOR_TOOLBAR: u32 = 0xFF_F1F3_F4;
-const COLOR_TAB_BAR: u32 = 0xFF_DADCE0;
-const COLOR_TAB_ACTIVE: u32 = 0xFFFF_FFFF;
-const COLOR_TAB_INACTIVE: u32 = 0xFF_E8EAED;
-const COLOR_TEXT_ACTIVE: u32 = 0xFF_202124;
-const COLOR_TEXT_INACTIVE: u32 = 0xFF_5F6368;
-const COLOR_BOOKMARKS_BAR: u32 = 0xFF_F8F9FA;
-const COLOR_STAR_ON: u32 = 0xFF_E37400;
-const COLOR_BOOKMARK_CHIP: u32 = 0xFF_E8F0FE;
+// Ego-style light chrome (sampled from ego lite 0.6.5): white bars, #EBEBEB active tab,
+// #F0F0F0 address pill, 1px #DFDFDF top border, no border around the page.
+const COLOR_TOOLBAR: u32 = 0xFFFF_FFFF;
+const COLOR_TAB_BAR: u32 = 0xFFFF_FFFF;
+const COLOR_TAB_ACTIVE: u32 = 0xFF_EBEB_EB;
+const COLOR_TAB_INACTIVE: u32 = 0xFFFF_FFFF;
+const COLOR_TEXT_ACTIVE: u32 = 0xFF_1F1F_1F;
+const COLOR_TEXT_INACTIVE: u32 = 0xFF_5F63_68;
+const COLOR_BOOKMARKS_BAR: u32 = 0xFFFF_FFFF;
+const COLOR_STAR_ON: u32 = 0xFF_1A73_E8;
+const COLOR_BOOKMARK_CHIP: u32 = 0xFFFF_FFFF;
+const COLOR_TOP_BORDER: u32 = 0xFF_DFDF_DF;
+const COLOR_ADDRESS_BG: u32 = 0xFF_F0F0_F0;
+const COLOR_PANEL_BORDER: u32 = 0xFF_D9DC_E0;
 // Hover / pressed feedback (ARGB) for the hand-rolled chips and toolbar buttons.
-const COLOR_HOVER_NEUTRAL: u32 = 0xFF_DDE1E6;
-const COLOR_PRESSED_NEUTRAL: u32 = 0xFF_CBD0D6;
-const COLOR_HOVER_BLUE: u32 = 0xFF_D7E3FB;
-const COLOR_PRESSED_BLUE: u32 = 0xFF_C2D5F7;
-// Left mode button (history/search arrow vs incognito X), drawn on the grey tab bar.
-const COLOR_MODE_HOVER: u32 = 0xFF_E8EBEF;
-const COLOR_MODE_PRESSED: u32 = 0xFF_CFD4DA;
-const COLOR_MODE_OPEN: u32 = 0xFF_D2E3FC;
-const COLOR_MODE_OPEN_HOVER: u32 = 0xFF_C3D9FA;
-const COLOR_MODE_OPEN_PRESSED: u32 = 0xFF_B1CBF7;
-const COLOR_INCOGNITO: u32 = 0xFF_7B3FE4;
-const COLOR_INCOGNITO_HOVER: u32 = 0xFF_8E58EC;
-const COLOR_INCOGNITO_PRESSED: u32 = 0xFF_6A32C9;
+const COLOR_HOVER_NEUTRAL: u32 = 0xFF_F1F3_F4;
+const COLOR_PRESSED_NEUTRAL: u32 = 0xFF_E4E6_E8;
+const COLOR_HOVER_BLUE: u32 = 0xFF_F1F3_F4;
+const COLOR_PRESSED_BLUE: u32 = 0xFF_E4E6_E8;
+// Left mode button (history/search arrow vs incognito X), drawn on the white tab bar.
+const COLOR_MODE_HOVER: u32 = 0xFF_F1F3_F4;
+const COLOR_MODE_PRESSED: u32 = 0xFF_E4E6_E8;
+const COLOR_MODE_OPEN: u32 = 0xFF_EBEB_EB;
+const COLOR_MODE_OPEN_HOVER: u32 = 0xFF_E1E3_E5;
+const COLOR_MODE_OPEN_PRESSED: u32 = 0xFF_D5D8_DB;
+const COLOR_INCOGNITO: u32 = 0xFF_7B3F_E4;
+const COLOR_INCOGNITO_HOVER: u32 = 0xFF_8E58_EC;
+const COLOR_INCOGNITO_PRESSED: u32 = 0xFF_6A32_C9;
+const COLOR_ICON: u32 = 0xFF_5F63_68;
+const COLOR_ICON_HOVER: u32 = 0xFF_1F1F_1F;
+const COLOR_WIN_CLOSE_HOVER: u32 = 0xFF_E811_23;
+/// Font lists for the CEF Views controls.
+const UI_FONT: &str = "Microsoft YaHei UI, 13px";
+const UI_FONT_SMALL: &str = "Microsoft YaHei UI, 12px";
 
 // Window accelerator command ids (main window only).
 const CMD_NEW_TAB: i32 = 1001;
@@ -269,15 +284,36 @@ fn save_spaces(ui: &UiHandles) {
 }
 
 struct UiHandles {
-    /// Compact Space icon at the left of the tab bar (`● ▾`, tinted with the Space colour).
-    space_button: MenuButton,
+    /// Space overview button at the right of the tab bar (ego's grid glyph), tinted on hover.
+    space_button: LabelButton,
     space_chip: Panel,
-    /// Left mode button (`▾` normal / `▴` history panel open / `✕` incognito).
+    /// Left mode button (chevron normal / up history panel open / X incognito).
     mode_button: LabelButton,
     mode_chip: Panel,
+    /// Hide/show bookmarks bar button, placed left of the Space button (`藏` / `显`).
+    hide_bm_button: LabelButton,
+    hide_bm_chip: Panel,
+    /// Custom window controls (ego draws them in the tab bar; the window is frameless).
+    win_min_button: LabelButton,
+    win_max_button: LabelButton,
+    win_close_button: LabelButton,
+    win_min_chip: Panel,
+    win_max_chip: Panel,
+    win_close_chip: Panel,
+    /// Empty area of the tab bar that drags the frameless window.
+    drag_strip: LabelButton,
+    /// Space overview mode (ego's grid button opens a card overview inside the window).
+    overview_open: bool,
+    toolbar: Panel,
+    overview_panel: Panel,
+    overview_title: LabelButton,
+    overview_refresh: LabelButton,
+    overview_refresh_chip: Panel,
+    overview_spacer: LabelButton,
     /// True while the ego-style history & search panel is open.
     panel_open: bool,
     tab_bar: Panel,
+    tab_bar_layout: BoxLayout,
     content: Panel,
     content_layout: BoxLayout,
     address: Textfield,
@@ -393,6 +429,41 @@ thread_local! {
 }
 
 static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+thread_local! {
+    /// CEF handle of the main window (UI thread only): drives the custom min/max/close buttons.
+    static MAIN_WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+}
+/// Last draggable region sent to CEF (client-relative x, y, w, h); avoids redundant calls.
+static LAST_DRAG_RECT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Mark the empty tab-bar strip as the drag area of the frameless window.
+fn sync_drag_regions() {
+    let info = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let drag = &ui.drag_strip;
+        let win = drag.window()?;
+        let b = View::from(drag).bounds_in_screen();
+        let client = win.client_area_bounds_in_screen();
+        Some((win, b.x - client.x, b.y - client.y, b.width, b.height))
+    });
+    let Some((win, x, y, w, h)) = info else {
+        return;
+    };
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let key = ((x as i64 & 0xFFFF) << 48) | ((y as i64 & 0xFFFF) << 32) | ((w as i64 & 0xFFFF) << 16) | (h as i64 & 0xFFFF);
+    if LAST_DRAG_RECT.swap(key, Ordering::Relaxed) == key {
+        return;
+    }
+    let regions = [DraggableRegion {
+        bounds: Rect { x, y, width: w, height: h },
+        draggable: 1,
+    }];
+    win.set_draggable_regions(Some(&regions));
+    dbg_ui!("[rmb-ui] drag region x={x} y={y} w={w} h={h}");
+}
 /// Normalized profile data dir of this process (set in `main`); the control endpoint only
 /// accepts `/control/open` for the same profile so two profiles never cross-open URLs.
 static DATA_DIR: OnceLock<String> = OnceLock::new();
@@ -680,6 +751,16 @@ wrap_task! {
             let pressed = self.pressed != 0;
             LAST_CURSOR.with(|c| c.set((x, y, pressed)));
             apply_hover(x, y, pressed, self.force != 0);
+            if self.force != 0 {
+                // Window just gained foreground: re-apply tab colours now that views are painted.
+                UI.with(|cell| {
+                    if let Some(ui) = cell.borrow().as_ref() {
+                        update_tab_styles(ui);
+                    }
+                });
+            }
+            sync_drag_regions();
+            update_space_preview(x, y, self.inside != 0);
         }
     }
 }
@@ -1331,20 +1412,29 @@ fn startup_url_from(cmd_line: &CommandLine) -> String {
     String::new()
 }
 
-/// Refresh the compact Space icon (`● ▾`, tinted with the active Space's colour).
+/// Refresh the Space overview button (ego-style 2×2 grid glyph at the right of the tab bar).
 fn update_space_button(ui: &UiHandles) {
-    let Some(space) = ui.active_space_ref() else {
-        return;
-    };
-    ui.space_button.set_text(Some(&CefString::from("● ▾")));
-    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        ui.space_button.set_text_color(state, space.color);
-    }
-    let tip = format!(
-        "空间：{}（点击切换 / 新建 / 重命名 / 换色 / 删除）",
-        space.name
-    );
-    ui.space_button.set_tooltip_text(Some(&CefString::from(tip.as_str())));
+    let name = ui
+        .active_space_ref()
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    let _ = name;
+    // No native tooltip here: hovering the ▦ button shows the rich Space preview card instead.
+    ui.space_button.set_tooltip_text(None);
+}
+
+/// Refresh the bookmarks-bar toggle (`藏` while the bar is visible, `显` while hidden).
+fn update_hide_bm_button(ui: &UiHandles) {
+    let shown = settings_now().bookmarks_bar;
+    ui.hide_bm_button
+        .set_text(Some(&CefString::from(if shown { "藏" } else { "显" })));
+    ui.hide_bm_button.set_tooltip_text(Some(&CefString::from(
+        if shown {
+            "隐藏收藏栏"
+        } else {
+            "显示收藏栏"
+        },
+    )));
 }
 
 /// Refresh the left mode button + address bar placeholder for the current mode:
@@ -1362,33 +1452,31 @@ fn update_mode_button(ui: &UiHandles) {
         0
     };
     MODE_VISUAL.with(|c| c.set(visual));
-    let (glyph, tip, text_color) = match visual {
+    // Ego-style outline icons: chevron down / chevron up / close (white on purple).
+    let (glyph, color, tip) = match visual {
         2 => (
-            "✕",
+            0xE8BBu32,
+            ICON_WHITE,
             "无痕浏览中：不记录历史、不留 Cookie；点一下回到正常模式",
-            0xFFFF_FFFFu32,
         ),
         1 => (
-            "▴",
-            "历史记录与搜索已打开；再点一下切到无痕浏览（X）",
-            0xFF_1A73E8u32,
+            0xE70Eu32,
+            ICON_DARK,
+            "历史记录与空间面板已打开；再点一下切到无痕浏览（X）",
         ),
         _ => (
-            "▾",
-            "历史记录与搜索（Ctrl+Shift+A）；再点一下切到无痕浏览",
-            COLOR_TEXT_ACTIVE,
+            0xE70Du32,
+            ICON_GRAY,
+            "历史记录与空间（Ctrl+Shift+A）；再点一下切到无痕浏览",
         ),
     };
-    ui.mode_button.set_text(Some(&CefString::from(glyph)));
+    set_icon(&ui.mode_button, glyph, color, 16);
     ui.mode_button
         .set_tooltip_text(Some(&CefString::from(tip)));
-    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        ui.mode_button.set_text_color(state, text_color);
-    }
     let placeholder = if incognito {
         "无痕浏览：不记录历史，退出后清除登录与缓存"
     } else {
-        "Search or enter address"
+        "搜索或输入网址"
     };
     ui.address
         .set_placeholder_text(Some(&CefString::from(placeholder)));
@@ -1398,17 +1486,24 @@ fn update_mode_button(ui: &UiHandles) {
 fn update_tab_styles(ui: &UiHandles) {
     update_space_button(ui);
     update_mode_button(ui);
+    update_hide_bm_button(ui);
     for (si, space) in ui.spaces.iter().enumerate() {
         if si != ui.active_space {
             continue;
         }
         for t in &space.tabs {
             let active = space.active_id == Some(t.id);
-            t.tab_panel.set_background_color(if active {
+            let tab_bg = if active {
                 COLOR_TAB_ACTIVE
             } else {
                 COLOR_TAB_INACTIVE
-            });
+            };
+            t.tab_panel.set_background_color(tab_bg);
+            t.title_button.set_background_color(tab_bg);
+            t.close_button.set_background_color(tab_bg);
+            View::from(&t.tab_panel).invalidate_layout();
+            View::from(&t.title_button).invalidate_layout();
+            View::from(&t.close_button).invalidate_layout();
             let color = if active {
                 COLOR_TEXT_ACTIVE
             } else {
@@ -1434,14 +1529,37 @@ fn clear_children(panel: &Panel) {
     }
 }
 
-/// Number of fixed chips in front of the tabs in the tab bar: Space icon, then mode button.
-const TAB_BAR_LEADING: i32 = 2;
+/// Number of fixed chips in front of the tabs in the tab bar: the left mode button.
+const TAB_BAR_LEADING: i32 = 1;
 
-/// Rebuild the tab bar: [Space icon][mode button][tabs…][+].
+/// Rebuild the top bar (ego layout).
+/// Normal:  [mode ▾][tabs…][+][tab ▾][drag][藏][▦ Space][—][□][×]
+/// Overview:[spacer]["N Space"][⟳][drag][▦ Space][—][□][×]  (no tabs / address bar)
 fn rebuild_tab_bar(ui: &mut UiHandles) {
     clear_children(&ui.tab_bar);
-    let mut space_v = View::from(&ui.space_chip);
-    ui.tab_bar.add_child_view(Some(&mut space_v));
+    if ui.overview_open {
+        ui.overview_title
+            .set_text(Some(&CefString::from(format!("{} Space", ui.spaces.len()).as_str())));
+        let mut spacer = View::from(&ui.overview_spacer);
+        ui.tab_bar.add_child_view(Some(&mut spacer));
+        ui.tab_bar_layout.set_flex_for_view(Some(&mut spacer), 13);
+        let mut title = View::from(&ui.overview_title);
+        ui.tab_bar.add_child_view(Some(&mut title));
+        let mut refresh = View::from(&ui.overview_refresh_chip);
+        ui.tab_bar.add_child_view(Some(&mut refresh));
+        let mut drag = View::from(&ui.drag_strip);
+        ui.tab_bar.add_child_view(Some(&mut drag));
+        ui.tab_bar_layout.set_flex_for_view(Some(&mut drag), 8);
+        let mut space_v = View::from(&ui.space_chip);
+        ui.tab_bar.add_child_view(Some(&mut space_v));
+        let mut wmin = View::from(&ui.win_min_chip);
+        ui.tab_bar.add_child_view(Some(&mut wmin));
+        let mut wmax = View::from(&ui.win_max_chip);
+        ui.tab_bar.add_child_view(Some(&mut wmax));
+        let mut wclose = View::from(&ui.win_close_chip);
+        ui.tab_bar.add_child_view(Some(&mut wclose));
+        return;
+    }
     let mut mode_v = View::from(&ui.mode_chip);
     ui.tab_bar.add_child_view(Some(&mut mode_v));
     if let Some(space) = ui.spaces.get(ui.active_space) {
@@ -1454,6 +1572,19 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
     ui.tab_bar.add_child_view(Some(&mut plus));
     let mut tab_menu = View::from(&ui.tab_menu_button);
     ui.tab_bar.add_child_view(Some(&mut tab_menu));
+    let mut drag = View::from(&ui.drag_strip);
+    ui.tab_bar.add_child_view(Some(&mut drag));
+    ui.tab_bar_layout.set_flex_for_view(Some(&mut drag), 1);
+    let mut hide_bm = View::from(&ui.hide_bm_chip);
+    ui.tab_bar.add_child_view(Some(&mut hide_bm));
+    let mut space_v = View::from(&ui.space_chip);
+    ui.tab_bar.add_child_view(Some(&mut space_v));
+    let mut wmin = View::from(&ui.win_min_chip);
+    ui.tab_bar.add_child_view(Some(&mut wmin));
+    let mut wmax = View::from(&ui.win_max_chip);
+    ui.tab_bar.add_child_view(Some(&mut wmax));
+    let mut wclose = View::from(&ui.win_close_chip);
+    ui.tab_bar.add_child_view(Some(&mut wclose));
 }
 
 // ---------------------------------------------------------------- bookmarks
@@ -1467,22 +1598,102 @@ fn navigate_active_tab(url: &str) {
     }
 }
 
+// CEF Views replaces private-use-area glyphs (Segoe MDL2 Assets / Fluent Icons) with the
+// missing-glyph mark, so the ego-style outline icons are embedded as 2x PNGs rendered from
+// the system icon font and shown through LabelButton::set_image (one image per button state).
+
+const ICON_GRAY: u32 = 0x5F63_68;
+const ICON_DARK: u32 = 0x1F1F_1F;
+const ICON_WHITE: u32 = 0xFFFF_FFFF;
+const ICON_BLUE: u32 = 0x1A73_E8;
+const ICON_RED: u32 = 0xC42B_1C;
+const ICON_LIGHT: u32 = 0x8A8F_98;
+
+fn icon_png(glyph: u32, color: u32, size: u32) -> Option<&'static [u8]> {
+    Some(match (glyph, color, size) {
+        (0xE70D, ICON_GRAY, 16) => include_bytes!("icons/e70d_5f6368_16.png"),
+        (0xE70D, ICON_DARK, 16) => include_bytes!("icons/e70d_1f1f1f_16.png"),
+        (0xE70E, ICON_DARK, 16) => include_bytes!("icons/e70e_1f1f1f_16.png"),
+        (0xE8BB, ICON_GRAY, 16) => include_bytes!("icons/e8bb_5f6368_16.png"),
+        (0xE8BB, ICON_RED, 16) => include_bytes!("icons/e8bb_c42b1c_16.png"),
+        (0xE8BB, ICON_WHITE, 16) => include_bytes!("icons/e8bb_ffffff_16.png"),
+        (0xE72B, ICON_GRAY, 16) => include_bytes!("icons/e72b_5f6368_16.png"),
+        (0xE72B, ICON_DARK, 16) => include_bytes!("icons/e72b_1f1f1f_16.png"),
+        (0xE72A, ICON_GRAY, 16) => include_bytes!("icons/e72a_5f6368_16.png"),
+        (0xE72A, ICON_DARK, 16) => include_bytes!("icons/e72a_1f1f1f_16.png"),
+        (0xE72C, ICON_GRAY, 16) => include_bytes!("icons/e72c_5f6368_16.png"),
+        (0xE72C, ICON_DARK, 16) => include_bytes!("icons/e72c_1f1f1f_16.png"),
+        (0xE734, ICON_DARK, 16) => include_bytes!("icons/e734_1f1f1f_16.png"),
+        (0xE735, ICON_BLUE, 16) => include_bytes!("icons/e735_1a73e8_16.png"),
+        (0xE8D7, ICON_GRAY, 16) => include_bytes!("icons/e8d7_5f6368_16.png"),
+        (0xE8D7, ICON_DARK, 16) => include_bytes!("icons/e8d7_1f1f1f_16.png"),
+        (0xE896, ICON_GRAY, 16) => include_bytes!("icons/e896_5f6368_16.png"),
+        (0xE896, ICON_DARK, 16) => include_bytes!("icons/e896_1f1f1f_16.png"),
+        (0xE8A9, ICON_GRAY, 16) => include_bytes!("icons/e8a9_5f6368_16.png"),
+        (0xE8A9, ICON_DARK, 16) => include_bytes!("icons/e8a9_1f1f1f_16.png"),
+        (0xE921, ICON_GRAY, 16) => include_bytes!("icons/e921_5f6368_16.png"),
+        (0xE921, ICON_DARK, 16) => include_bytes!("icons/e921_1f1f1f_16.png"),
+        (0xE922, ICON_GRAY, 16) => include_bytes!("icons/e922_5f6368_16.png"),
+        (0xE922, ICON_DARK, 16) => include_bytes!("icons/e922_1f1f1f_16.png"),
+        (0xE923, ICON_GRAY, 16) => include_bytes!("icons/e923_5f6368_16.png"),
+        (0xE923, ICON_DARK, 16) => include_bytes!("icons/e923_1f1f1f_16.png"),
+        (0xE710, ICON_LIGHT, 24) => include_bytes!("icons/e710_8a8f98_24.png"),
+        (0xE774, ICON_GRAY, 12) => include_bytes!("icons/e774_5f6368_12.png"),
+        _ => return None,
+    })
+}
+
+fn icon_image(glyph: u32, color: u32, size: u32) -> Option<Image> {
+    let png = icon_png(glyph, color, size)?;
+    let mut img = image_create()?;
+    if img.add_png(2.0, Some(png)) == 0 {
+        return None;
+    }
+    Some(img)
+}
+
+fn set_icon<B: ImplLabelButton>(btn: &B, glyph: u32, color: u32, size: u32) {
+    if let Some(mut img) = icon_image(glyph, color, size) {
+        btn.set_image(ButtonState::NORMAL, Some(&mut img));
+    }
+}
+
+fn set_icon_states<B: ImplLabelButton>(
+    btn: &B,
+    glyph: u32,
+    normal: u32,
+    hover: u32,
+    pressed: u32,
+    size: u32,
+) {
+    for (state, color) in [
+        (ButtonState::NORMAL, normal),
+        (ButtonState::HOVERED, hover),
+        (ButtonState::PRESSED, pressed),
+    ] {
+        if let Some(mut img) = icon_image(glyph, color, size) {
+            btn.set_image(state, Some(&mut img));
+        }
+    }
+}
+
 /// Sync the toolbar star with the active tab's URL (filled star = bookmarked).
 fn update_star(ui: &UiHandles) {
     let url = ui.active_tab().map(|t| t.url.clone()).unwrap_or_default();
     let on = bookmarks::is_bookmarkable(&url) && bookmarks::contains(&ui.bookmarks, &url);
-    let glyph = if on { "★" } else { "☆" };
-    ui.star_button.set_text(Some(&CefString::from(glyph)));
+    // E735 filled star (blue) when bookmarked, E734 outline star otherwise.
+    let (glyph, color) = if on {
+        (0xE735u32, ICON_BLUE)
+    } else {
+        (0xE734u32, ICON_DARK)
+    };
+    set_icon_states(&ui.star_button, glyph, color, color, color, 16);
     let tip = if on {
         "Remove bookmark (Ctrl+D)"
     } else {
         "Bookmark this page (Ctrl+D)"
     };
     ui.star_button.set_tooltip_text(Some(&CefString::from(tip)));
-    let color = if on { COLOR_STAR_ON } else { COLOR_TEXT_ACTIVE };
-    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        ui.star_button.set_text_color(state, color);
-    }
 }
 
 fn make_bookmark_chip(title: &str, url: &str) -> Option<Panel> {
@@ -1505,7 +1716,7 @@ fn make_bookmark_chip(title: &str, url: &str) -> Option<Panel> {
     remove_button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
 
     let chip = panel_create(None)?;
-    chip.set_background_color(COLOR_BOOKMARK_CHIP);
+    chip.set_background_color(COLOR_BOOKMARKS_BAR);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
@@ -1520,7 +1731,7 @@ fn make_bookmark_chip(title: &str, url: &str) -> Option<Panel> {
     let mut rv = View::from(&remove_button);
     chip.add_child_view(Some(&mut rv));
     let chip_view = View::from(&chip);
-    register_hover(false, &chip_view, &chip, COLOR_BOOKMARK_CHIP, COLOR_HOVER_BLUE, COLOR_PRESSED_BLUE);
+    register_hover(false, &chip_view, &chip, COLOR_BOOKMARKS_BAR, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL);
     Some(chip)
 }
 
@@ -1625,7 +1836,7 @@ fn make_folder_chip(folder: &str) -> Option<(Panel, MenuButton)> {
         button.set_text_color(state, COLOR_TEXT_ACTIVE);
     }
     let chip = panel_create(None)?;
-    chip.set_background_color(COLOR_BOOKMARK_CHIP);
+    chip.set_background_color(COLOR_BOOKMARKS_BAR);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
@@ -1638,7 +1849,7 @@ fn make_folder_chip(folder: &str) -> Option<(Panel, MenuButton)> {
     let mut bv = View::from(&button);
     chip.add_child_view(Some(&mut bv));
     let chip_view = View::from(&chip);
-    register_hover(false, &chip_view, &chip, COLOR_BOOKMARK_CHIP, COLOR_HOVER_BLUE, COLOR_PRESSED_BLUE);
+    register_hover(false, &chip_view, &chip, COLOR_BOOKMARKS_BAR, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL);
     Some((chip, button))
 }
 
@@ -1671,6 +1882,33 @@ fn make_sync_chip() -> Option<Panel> {
     Some(chip)
 }
 
+/// Wrap a tab-bar button in a chip panel with the given hover colours.
+fn make_bar_chip(
+    button: &LabelButton,
+    pad_h: i32,
+    pad_v: i32,
+    normal: u32,
+    hover: u32,
+    pressed: u32,
+) -> Option<Panel> {
+    let chip = panel_create(None)?;
+    chip.set_background_color(normal);
+    chip.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_horizontal_spacing: pad_h,
+        inside_border_vertical_spacing: pad_v,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut v = View::from(button);
+    chip.add_child_view(Some(&mut v));
+    let chip_view = View::from(&chip);
+    register_hover(true, &chip_view, &chip, normal, hover, pressed);
+    Some(chip)
+}
+
 /// Wrap a toolbar glyph button in a padded panel that gets a hover / pressed background.
 fn make_tool_chip(button_view: View) -> Option<Panel> {
     let chip = panel_create(None)?;
@@ -1678,8 +1916,8 @@ fn make_tool_chip(button_view: View) -> Option<Panel> {
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
-        inside_border_horizontal_spacing: 8,
-        inside_border_vertical_spacing: 4,
+        inside_border_horizontal_spacing: 2,
+        inside_border_vertical_spacing: 0,
         cross_axis_alignment: AxisAlignment::CENTER,
         default_flex: 0,
         ..Default::default()
@@ -3384,13 +3622,1032 @@ wrap_button_delegate! {
     struct RmbModeButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 28, height: 24 }
+            Size { width: 32, height: 28 }
         }
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             let mut task = RmbModeClickTask::new();
             post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbDragHandle {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 100, height: 28 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_button_delegate! {
+    struct RmbTopBorder {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 100, height: 1 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_task! {
+    struct RmbHideBmTask {}
+    impl Task {
+        fn execute(&self) {
+            toggle_bookmarks_bar();
+        }
+    }
+}
+
+/// Flip the bookmarks bar setting (same switch as 设置 → 书签栏), persist, rebuild and update `藏/显`.
+fn toggle_bookmarks_bar() {
+    let shown = settings_mutate(|s| s.bookmarks_bar = !s.bookmarks_bar).bookmarks_bar;
+    rebuild_bookmarks_bar_now();
+    UI.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            update_hide_bm_button(ui);
+        }
+    });
+    dbg_ui!("[rmb-ui] bookmarks bar visible={shown}");
+}
+
+/// Toggle the ego-style Space overview page inside the main window.
+fn toggle_space_overview() {
+    let open = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ui| ui.overview_open)
+            .unwrap_or(false)
+    });
+    set_space_overview(!open);
+}
+
+/// Enter (true) or leave (false) the Space overview: hides the toolbar/bookmarks/page and
+/// shows the card grid on the #F5F5F6 canvas, with the top bar switching to "N Space ⟳".
+fn set_space_overview(open: bool) {
+    let changed = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return false;
+        };
+        if ui.overview_open == open {
+            return false;
+        }
+        ui.overview_open = open;
+        ui.toolbar.set_visible(if open { 0 } else { 1 });
+        ui.content.set_visible(if open { 0 } else { 1 });
+        ui.overview_panel.set_visible(if open { 1 } else { 0 });
+        if open {
+            ui.find_bar.set_visible(0);
+            ui.bookmarks_bar.set_visible(0);
+            rebuild_space_overview(ui);
+        }
+        rebuild_tab_bar(ui);
+        update_tab_styles(ui);
+        apply_overview_paints();
+        true
+    });
+    if !changed {
+        return;
+    }
+    if open {
+        close_space_preview();
+    } else {
+        rebuild_bookmarks_bar_now();
+    }
+    schedule_overview_repaint();
+    refresh_hover_now();
+    schedule_main_hit_log();
+    dbg_ui!("[rmb-space] overview open={open}");
+}
+
+/// Rebuild the card grid shown in Space overview (one bordered preview card per Space plus
+/// the "+" card that opens the 新建空间 dialog).
+fn rebuild_space_overview(ui: &mut UiHandles) {
+    clear_children(&ui.overview_panel);
+    OVERVIEW_PAINTS.with(|c| c.borrow_mut().clear());
+    paint_overview_view(View::from(&ui.overview_panel), 0xFF_F5F5_F6);
+    let snapshot: Vec<(usize, String, u32, usize, String)> = ui
+        .spaces
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let title = s
+                .tabs
+                .iter()
+                .find(|t| Some(t.id) == s.active_id)
+                .or_else(|| s.tabs.first())
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "空空间".to_string());
+            (i, s.name.clone(), s.color, s.tabs.len(), title)
+        })
+        .collect();
+    let mut items: Vec<Panel> = Vec::new();
+    for (idx, name, color, tabs, title) in &snapshot {
+        if let Some(card) = make_overview_space_card(*idx, name, *color, *tabs, title) {
+            items.push(card);
+        }
+    }
+    if let Some(add) = make_overview_add_card() {
+        items.push(add);
+    }
+    // Two cards per row.
+    for chunk in items.chunks(2) {
+        let row = panel_create(None).expect("overview row");
+        row.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 24,
+            cross_axis_alignment: AxisAlignment::START,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("overview row layout");
+        for item in chunk {
+            let mut v = View::from(item);
+            row.add_child_view(Some(&mut v));
+        }
+        let mut rv = View::from(&row);
+        ui.overview_panel.add_child_view(Some(&mut rv));
+        paint_overview_view(rv, 0xFF_F5F5_F6);
+    }
+    apply_overview_paints();
+}
+
+thread_local! {
+    /// Every view created for the current overview build paired with its intended background.
+    /// CEF Views drops colours assigned before a view is attached/visible, and LabelButtons paint
+    /// an opaque themed fill over their parent panel, so the colours are re-applied at runtime
+    /// (after the overview becomes visible) and each view is invalidated.
+    static OVERVIEW_PAINTS: RefCell<Vec<(View, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn paint_overview_view<V: Into<View>>(v: V, color: u32) {
+    let v: View = v.into();
+    v.set_background_color(color);
+    v.invalidate_layout();
+    OVERVIEW_PAINTS.with(|c| c.borrow_mut().push((v, color)));
+}
+
+/// Re-apply every overview background colour and invalidate each view.
+fn apply_overview_paints() {
+    OVERVIEW_PAINTS.with(|c| {
+        for (v, color) in c.borrow().iter() {
+            v.set_background_color(*color);
+            v.invalidate_layout();
+        }
+    });
+}
+
+wrap_task! {
+    struct RmbOverviewPaintTask {}
+    impl Task {
+        fn execute(&self) {
+            UI.with(|cell| {
+                if let Some(ui) = cell.borrow().as_ref() {
+                    if ui.overview_open {
+                        apply_overview_paints();
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Re-apply the overview colours shortly after it is shown (twice, to catch the first paint).
+fn schedule_overview_repaint() {
+    std::thread::spawn(|| {
+        for ms in [60u64, 220] {
+            std::thread::sleep(Duration::from_millis(ms));
+            let mut task = RmbOverviewPaintTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    });
+}
+
+/// One Space card: a 1px full-bordered white preview (coloured preview area with the current
+/// page title) and the Space name below it, like ego's overview tiles.
+fn make_overview_space_card(
+    idx: usize,
+    name: &str,
+    color: u32,
+    tabs: usize,
+    title: &str,
+) -> Option<Panel> {
+    let mut delegate = RmbOverviewSpaceButton::new(idx);
+    let preview_text = if title == "空空间" {
+        format!("空空间 · {tabs} 个标签")
+    } else {
+        format!("{title}  ·  {tabs} 个标签")
+    };
+    let preview = label_button_create(Some(&mut delegate), Some(&CefString::from(preview_text.as_str())))?;
+    preview.set_font_list(Some(&CefString::from("Microsoft YaHei UI, 14px")));
+    preview.set_horizontal_alignment(HorizontalAlignment::CENTER);
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        preview.set_text_color(state, 0xFFFF_FFFF);
+    }
+    paint_overview_view(View::from(&preview), color);
+    let border = panel_create(None)?;
+    paint_overview_view(View::from(&border), COLOR_PANEL_BORDER);
+    border.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        inside_border_horizontal_spacing: 1,
+        inside_border_vertical_spacing: 1,
+        inside_border_insets: Insets { top: 1, left: 1, bottom: 1, right: 1 },
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut pv = View::from(&preview);
+    border.add_child_view(Some(&mut pv));
+
+    let mut label_delegate = RmbOverviewCardLabel::new();
+    let label = label_button_create(Some(&mut label_delegate), Some(&CefString::from(name)))?;
+    label.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
+    paint_overview_view(View::from(&label), 0xFF_F5F5_F6);
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        label.set_text_color(state, COLOR_TEXT_INACTIVE);
+    }
+
+    let item = panel_create(None)?;
+    paint_overview_view(View::from(&item), 0xFF_F5F5_F6);
+    item.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        between_child_spacing: 8,
+        cross_axis_alignment: AxisAlignment::START,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut bv = View::from(&border);
+    item.add_child_view(Some(&mut bv));
+    let mut lv = View::from(&label);
+    item.add_child_view(Some(&mut lv));
+    Some(item)
+}
+
+/// The "+" tile at the end of the overview: opens the 新建空间 dialog.
+fn make_overview_add_card() -> Option<Panel> {
+    let mut delegate = RmbOverviewAddButton::new();
+    let plus = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
+    plus.set_horizontal_alignment(HorizontalAlignment::CENTER);
+    set_icon(&plus, 0xE710, ICON_LIGHT, 24);
+    paint_overview_view(View::from(&plus), 0xFF_ECED_EF);
+    let border = panel_create(None)?;
+    paint_overview_view(View::from(&border), 0xFF_E1E3_E6);
+    border.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        inside_border_horizontal_spacing: 1,
+        inside_border_vertical_spacing: 1,
+        inside_border_insets: Insets { top: 1, left: 1, bottom: 1, right: 1 },
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut pv = View::from(&plus);
+    border.add_child_view(Some(&mut pv));
+
+    let mut label_delegate = RmbOverviewCardLabel::new();
+    let label = label_button_create(Some(&mut label_delegate), Some(&CefString::from("新建空间")))?;
+    label.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
+    paint_overview_view(View::from(&label), 0xFF_F5F5_F6);
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        label.set_text_color(state, COLOR_TEXT_INACTIVE);
+    }
+    let item = panel_create(None)?;
+    paint_overview_view(View::from(&item), 0xFF_F5F5_F6);
+    item.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        between_child_spacing: 8,
+        cross_axis_alignment: AxisAlignment::START,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut bv = View::from(&border);
+    item.add_child_view(Some(&mut bv));
+    let mut lv = View::from(&label);
+    item.add_child_view(Some(&mut lv));
+    Some(item)
+}
+
+// ---------------------------------------------------------------- Space hover preview card
+//
+// ego shows a rounded, full-bordered white card when hovering the ▦ Space button:
+// [coloured page thumbnail] Space 0 / 🌐 当前页面标题. CEF Views cannot draw overlays or
+// rounded corners, so the card is its own frameless, non-activating, tool-style top-level
+// window trimmed to a rounded region with Win32 and floated just under the button.
+
+const SPACE_PREVIEW_W: i32 = 344;
+const SPACE_PREVIEW_H: i32 = 90;
+const SPACE_PREVIEW_DELAY_MS: u128 = 110;
+const SPACE_PREVIEW_LEAVE_MS: u128 = 130;
+
+struct SpacePreviewUi {
+    window: Window,
+    outer: Panel,
+    name: LabelButton,
+    title: LabelButton,
+    thumb: LabelButton,
+}
+
+thread_local! {
+    static SPACE_PREVIEW: RefCell<Option<SpacePreviewUi>> = const { RefCell::new(None) };
+    /// Whether the hover card is currently on screen.
+    static SPACE_PREVIEW_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Delay timer start (arm on enter / leave on exit).
+    static SPACE_PREVIEW_SINCE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// Screen rect (DIP x, y, w, h) of the card on screen.
+    static SPACE_PREVIEW_RECT: std::cell::Cell<(i32, i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn preview_text_label(text: LabelButton, font: &str, color: u32, bg: u32, h_align: HorizontalAlignment) {
+    text.set_font_list(Some(&CefString::from(font)));
+    text.set_background_color(bg);
+    text.set_horizontal_alignment(h_align);
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        text.set_text_color(state, color);
+    }
+}
+
+/// Build the hidden hover card window on first use. Returns true when the window exists.
+fn ensure_space_preview() -> bool {
+    let alive = SPACE_PREVIEW.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|p| p.window.is_closed() == 0)
+            .unwrap_or(false)
+    });
+    if alive {
+        return true;
+    }
+    dbg_ui!("[rmb-space] preview create start");
+
+    let white = 0xFFFF_FFFFu32;
+    let mut thumb_del = RmbPreviewBox::new(104, 64);
+    let Some(thumb) = label_button_create(Some(&mut thumb_del), Some(&CefString::from(""))) else {
+        return false;
+    };
+    thumb.set_background_color(SPACE_COLORS[0].0);
+
+    let mut name_del = RmbPreviewBox::new(202, 22);
+    let Some(name) = label_button_create(Some(&mut name_del), Some(&CefString::from("Space 0"))) else {
+        return false;
+    };
+    preview_text_label(name.clone(), "Microsoft YaHei UI, Bold 14px", COLOR_TEXT_ACTIVE, white, HorizontalAlignment::LEFT);
+
+    let mut globe_del = RmbPreviewBox::new(24, 24);
+    let Some(globe) = label_button_create(Some(&mut globe_del), Some(&CefString::from(""))) else {
+        return false;
+    };
+    globe.set_background_color(white);
+    set_icon(&globe, 0xE774, ICON_GRAY, 12);
+
+    let mut title_del = RmbPreviewBox::new(174, 18);
+    let Some(title) = label_button_create(Some(&mut title_del), Some(&CefString::from("新标签页"))) else {
+        return false;
+    };
+    preview_text_label(title.clone(), UI_FONT_SMALL, COLOR_TEXT_INACTIVE, white, HorizontalAlignment::LEFT);
+
+    let Some(sub_row) = panel_create(None) else {
+        return false;
+    };
+    sub_row.set_background_color(white);
+    sub_row
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 4,
+            inside_border_horizontal_spacing: 0,
+            inside_border_vertical_spacing: 0,
+            cross_axis_alignment: AxisAlignment::CENTER,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("preview sub row layout");
+    for b in [&globe, &title] {
+        let mut v = View::from(b);
+        sub_row.add_child_view(Some(&mut v));
+    }
+
+    let Some(text_col) = panel_create(None) else {
+        return false;
+    };
+    text_col.set_background_color(white);
+    text_col
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 0,
+            between_child_spacing: 6,
+            inside_border_horizontal_spacing: 0,
+            inside_border_vertical_spacing: 0,
+            cross_axis_alignment: AxisAlignment::START,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("preview text column layout");
+    {
+        let mut v = View::from(&name);
+        text_col.add_child_view(Some(&mut v));
+        let mut v = View::from(&sub_row);
+        text_col.add_child_view(Some(&mut v));
+    }
+
+    let Some(inner) = panel_create(None) else {
+        return false;
+    };
+    inner.set_background_color(white);
+    inner
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 12,
+            inside_border_horizontal_spacing: 12,
+            inside_border_vertical_spacing: 12,
+            inside_border_insets: Insets { top: 12, left: 12, bottom: 12, right: 12 },
+            cross_axis_alignment: AxisAlignment::CENTER,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("preview inner layout");
+    {
+        let mut v = View::from(&thumb);
+        inner.add_child_view(Some(&mut v));
+        let mut v = View::from(&text_col);
+        inner.add_child_view(Some(&mut v));
+    }
+
+    // 1px #D9DCE0 full border around the white card.
+    let Some(outer) = panel_create(None) else {
+        return false;
+    };
+    outer.set_background_color(COLOR_PANEL_BORDER);
+    outer
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 0,
+            inside_border_horizontal_spacing: 1,
+            inside_border_vertical_spacing: 1,
+            inside_border_insets: Insets { top: 1, left: 1, bottom: 1, right: 1 },
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            default_flex: 0,
+            ..Default::default()
+        }))
+        .expect("preview outer layout");
+    {
+        let mut v = View::from(&inner);
+        outer.add_child_view(Some(&mut v));
+    }
+
+    let outer_keep = outer.clone();
+    let mut delegate = RmbPreviewWindowDelegate::new(RefCell::new(Some(outer)));
+    let win = window_create_top_level(Some(&mut delegate));
+    dbg_ui!("[rmb-space] preview window_create_top_level ok={}", win.is_some());
+    let Some(win) = win else {
+        return false;
+    };
+    SPACE_PREVIEW.with(|cell| {
+        *cell.borrow_mut() = Some(SpacePreviewUi {
+            window: win,
+            outer: outer_keep,
+            name,
+            title,
+            thumb,
+        });
+    });
+    true
+}
+
+/// Refresh the card's texts and swatch from the active Space before showing it.
+fn apply_space_preview_content() {
+    let info = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let space = ui.spaces.get(ui.active_space)?;
+        let title = space
+            .tabs
+            .iter()
+            .find(|t| Some(t.id) == space.active_id)
+            .or_else(|| space.tabs.first())
+            .map(|t| {
+                if !t.title.is_empty() {
+                    t.title.clone()
+                } else if !t.url.is_empty() {
+                    t.url.clone()
+                } else {
+                    "新标签页".to_string()
+                }
+            })
+            .unwrap_or_else(|| "新标签页".to_string());
+        Some((space.name.clone(), space.color, title))
+    });
+    let Some((name, color, title)) = info else {
+        return;
+    };
+    let name = truncate_chars(&name, 14);
+    let title = truncate_chars(&title, 16);
+    SPACE_PREVIEW.with(|cell| {
+        if let Some(p) = cell.borrow().as_ref() {
+            p.name.set_text(Some(&CefString::from(name.as_str())));
+            p.title.set_text(Some(&CefString::from(title.as_str())));
+            p.thumb.set_background_color(color);
+        }
+    });
+}
+
+fn show_space_preview() -> bool {
+    dbg_ui!("[rmb-space] preview show requested");
+    if !ensure_space_preview() {
+        dbg_ui!("[rmb-space] preview ensure failed");
+        return false;
+    }
+    apply_space_preview_content();
+    let geo = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let chip = View::from(&ui.space_chip).bounds_in_screen();
+        Some(chip)
+    });
+    let Some(chip) = geo else {
+        dbg_ui!("[rmb-space] preview no chip geo");
+        return false;
+    };
+    // Anchor under the ▦ button, shifted right like ego, clamped to the window.
+    let (win_right, win_bottom, win_left) = MAIN_WINDOW.with(|cell| {
+        let borrow = cell.borrow();
+        match borrow.as_ref() {
+            Some(w) => {
+                let r = w.client_area_bounds_in_screen();
+                (r.x + r.width, r.y + r.height, r.x)
+            }
+            None => (chip.x + chip.width + 200, chip.y + 600, 0),
+        }
+    });
+    let mut x = (chip.x + chip.width + 84).min(win_right - 14) - SPACE_PREVIEW_W;
+    if x < win_left + 8 {
+        x = win_left + 8;
+    }
+    let y = (chip.y + chip.height + 8).min(win_bottom - SPACE_PREVIEW_H - 8);
+    SPACE_PREVIEW_RECT.with(|c| c.set((x, y, SPACE_PREVIEW_W, SPACE_PREVIEW_H)));
+
+    let Some(win) = SPACE_PREVIEW.with(|cell| cell.borrow().as_ref().map(|p| p.window.clone())) else {
+        return false;
+    };
+    win.show();
+    // Panels lose colours assigned before the window is visible; re-apply the 1px border now.
+    SPACE_PREVIEW.with(|cell| {
+        if let Some(p) = cell.borrow().as_ref() {
+            p.outer.set_background_color(COLOR_PANEL_BORDER);
+            p.outer.invalidate_layout();
+        }
+    });
+    #[cfg(windows)]
+    {
+        let scale = pill::dpi_scale();
+        let px = (x as f32 * scale).round() as i32;
+        let py = (y as f32 * scale).round() as i32;
+        let pw = (SPACE_PREVIEW_W as f32 * scale).round() as i32;
+        let ph = (SPACE_PREVIEW_H as f32 * scale).round() as i32;
+        let hwnd = win.window_handle().0 as isize as windows_sys::Win32::Foundation::HWND;
+        let radius = ((14.0 * scale).round() as i32).max(2);
+        unsafe {
+            let rgn = CreateRoundRectRgn(0, 0, pw + 1, ph + 1, radius, radius);
+            if !rgn.is_null() {
+                SetWindowRgn(hwnd, rgn, 1);
+            }
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                px,
+                py,
+                pw,
+                ph,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    dbg_ui!("[rmb-space] hover preview shown at x={x} y={y}");
+    true
+}
+
+fn hide_space_preview() {
+    if !SPACE_PREVIEW_SHOWN.with(|c| c.replace(false)) {
+        return;
+    }
+    SPACE_PREVIEW_RECT.with(|c| c.set((0, 0, 0, 0)));
+    let win = SPACE_PREVIEW.with(|cell| cell.borrow().as_ref().map(|p| p.window.clone()));
+    if let Some(win) = win {
+        if win.is_closed() == 0 {
+            win.hide();
+        }
+    }
+    dbg_ui!("[rmb-space] hover preview hidden");
+}
+
+/// Hide the hover card (leaving the window alive for reuse). Called when overview opens etc.
+fn close_space_preview() {
+    SPACE_PREVIEW_SINCE.with(|c| c.set(None));
+    hide_space_preview();
+}
+
+/// Destroy the hover card window on app shutdown.
+fn close_space_preview_window() {
+    SPACE_PREVIEW_SINCE.with(|c| c.set(None));
+    hide_space_preview();
+    let taken = SPACE_PREVIEW.with(|cell| cell.borrow_mut().take());
+    if let Some(p) = taken {
+        if p.window.is_closed() == 0 {
+            p.window.close();
+        }
+    }
+}
+
+/// Delayed re-entry into the hover state machine. The cursor poller only posts a task
+/// when the cursor *moves*, so with a resting cursor the show/leave delays must be
+/// driven by a one-shot timer that re-evaluates the last known cursor position.
+fn schedule_space_preview_tick(delay_ms: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        let mut task = RmbPreviewTickTask::new(0);
+        post_task(ThreadId::UI, Some(&mut task));
+    });
+}
+
+wrap_task! {
+    struct RmbPreviewTickTask {
+        _tick: i32,
+    }
+    impl Task {
+        fn execute(&self) {
+            let (x, y, _pressed) = LAST_CURSOR.with(|c| c.get());
+            let active = x > -10_000;
+            update_space_preview(x, y, active);
+        }
+    }
+}
+
+/// Hover state machine, driven by the 40ms cursor poller on the UI thread.
+fn update_space_preview(x: i32, y: i32, active: bool) {
+    let chip = if active {
+        UI.with(|cell| {
+            let borrow = cell.borrow();
+            let ui = borrow.as_ref()?;
+            if ui.overview_open {
+                return None;
+            }
+            Some(View::from(&ui.space_chip).bounds_in_screen())
+        })
+    } else {
+        None
+    };
+    let Some(chip) = chip else {
+        SPACE_PREVIEW_SINCE.with(|c| c.set(None));
+        hide_space_preview();
+        return;
+    };
+    let _ = (x, y, active, chip.x, chip.y, chip.width, chip.height);
+    let over_chip =
+        x >= chip.x && x < chip.x + chip.width && y >= chip.y && y < chip.y + chip.height;
+    let shown = SPACE_PREVIEW_SHOWN.with(|c| c.get());
+    let (rx, ry, rw, rh) = SPACE_PREVIEW_RECT.with(|c| c.get());
+    let over_card = shown && rw > 0 && x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+    if over_chip && !shown {
+        enum Step { Armed, Wait(u64), Ready }
+        let step = SPACE_PREVIEW_SINCE.with(|c| match c.get() {
+            None => {
+                c.set(Some(Instant::now()));
+                Step::Armed
+            }
+            Some(t) => {
+                let e = t.elapsed().as_millis();
+                if e >= SPACE_PREVIEW_DELAY_MS {
+                    Step::Ready
+                } else {
+                    Step::Wait((SPACE_PREVIEW_DELAY_MS - e) as u64 + 8)
+                }
+            }
+        });
+        match step {
+            Step::Armed => schedule_space_preview_tick(SPACE_PREVIEW_DELAY_MS as u64),
+            Step::Wait(ms) => schedule_space_preview_tick(ms),
+            Step::Ready => {
+                SPACE_PREVIEW_SINCE.with(|c| c.set(None));
+                if show_space_preview() {
+                    SPACE_PREVIEW_SHOWN.with(|c| c.set(true));
+                }
+            }
+        }
+        return;
+    }
+    if shown {
+        if over_chip || over_card {
+            SPACE_PREVIEW_SINCE.with(|c| c.set(None));
+            return;
+        }
+        enum Step { Armed, Wait(u64), Ready }
+        let step = SPACE_PREVIEW_SINCE.with(|c| match c.get() {
+            None => {
+                c.set(Some(Instant::now()));
+                Step::Armed
+            }
+            Some(t) => {
+                let e = t.elapsed().as_millis();
+                if e >= SPACE_PREVIEW_LEAVE_MS {
+                    Step::Ready
+                } else {
+                    Step::Wait((SPACE_PREVIEW_LEAVE_MS - e) as u64 + 8)
+                }
+            }
+        });
+        match step {
+            Step::Armed => schedule_space_preview_tick(SPACE_PREVIEW_LEAVE_MS as u64),
+            Step::Wait(ms) => schedule_space_preview_tick(ms),
+            Step::Ready => {
+                SPACE_PREVIEW_SINCE.with(|c| c.set(None));
+                hide_space_preview();
+            }
+        }
+        return;
+    }
+    SPACE_PREVIEW_SINCE.with(|c| c.set(None));
+}
+
+wrap_button_delegate! {
+    struct RmbPreviewBox {
+        w: i32,
+        h: i32,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: self.w, height: self.h }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_window_delegate! {
+    struct RmbPreviewWindowDelegate {
+        root: RefCell<Option<Panel>>,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: SPACE_PREVIEW_W, height: SPACE_PREVIEW_H }
+        }
+    }
+    impl PanelDelegate {}
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(window) = window else {
+                return;
+            };
+            #[cfg(windows)]
+            {
+                let hwnd =
+                    window.window_handle().0 as isize as windows_sys::Win32::Foundation::HWND;
+                unsafe {
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    SetWindowLongPtrW(
+                        hwnd,
+                        GWL_EXSTYLE,
+                        ex | WS_EX_NOACTIVATE as isize
+                            | WS_EX_TOOLWINDOW as isize
+                            | WS_EX_TOPMOST as isize,
+                    );
+                }
+            }
+            window.set_title(Some(&CefString::from("Space preview")));
+            window.set_always_on_top(1);
+            {
+                let root = self.root.borrow();
+                if let Some(root) = root.as_ref() {
+                    let mut view = View::from(root);
+                    window.add_child_view(Some(&mut view));
+                }
+            }
+        }
+        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            SPACE_PREVIEW_SHOWN.with(|c| c.set(false));
+            SPACE_PREVIEW_RECT.with(|c| c.set((0, 0, 0, 0)));
+            SPACE_PREVIEW.with(|cell| {
+                cell.borrow_mut().take();
+            });
+            self.root.borrow_mut().take();
+            dbg_ui!("[rmb-space] hover preview destroyed");
+        }
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+        fn is_frameless(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+        fn with_standard_window_buttons(&self, _window: Option<&mut Window>) -> i32 {
+            0
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbOverviewSpaceButton {
+        idx: usize,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 430, height: 240 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            dbg_ui!("[rmb-space] overview pick idx={}", self.idx);
+            switch_space_index(self.idx);
+            set_space_overview(false);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbOverviewAddButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 430, height: 240 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            set_space_overview(false);
+            open_space_dialog(SpaceDialogMode::New);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbOverviewTitleLabel {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 72, height: 28 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_button_delegate! {
+    struct RmbOverviewSpacer {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 40, height: 28 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_button_delegate! {
+    struct RmbOverviewCardLabel {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 432, height: 20 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_button_delegate! {
+    struct RmbOverviewRefreshButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 28, height: 28 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if let Some(ui) = borrow.as_mut() {
+                    if ui.overview_open {
+                        rebuild_space_overview(ui);
+                    }
+                }
+            });
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbHideBmButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 28, height: 28 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            let mut task = RmbHideBmTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbSpaceGridButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 30, height: 28 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            toggle_space_overview();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbWinMinButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 36, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            MAIN_WINDOW.with(|cell| {
+                if let Some(win) = cell.borrow().as_ref() {
+                    win.minimize();
+                }
+            });
+        }
+    }
+}
+
+/// Update the maximize/restore glyph to match the current window state.
+fn refresh_max_button() {
+    let maximized = MAIN_WINDOW.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|w| w.is_maximized() != 0)
+            .unwrap_or(false)
+    });
+    UI.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            let glyph = if maximized { 0xE923u32 } else { 0xE922u32 };
+            set_icon_states(&ui.win_max_button, glyph, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+            ui.win_max_button.set_tooltip_text(Some(&CefString::from(
+                if maximized { "还原" } else { "最大化" },
+            )));
+        }
+    });
+}
+
+wrap_button_delegate! {
+    struct RmbWinMaxButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 36, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            MAIN_WINDOW.with(|cell| {
+                if let Some(win) = cell.borrow().as_ref() {
+                    if win.is_maximized() != 0 {
+                        win.restore();
+                    } else {
+                        win.maximize();
+                    }
+                }
+            });
+            refresh_max_button();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbWinCloseButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 32, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            MAIN_WINDOW.with(|cell| {
+                if let Some(win) = cell.borrow().as_ref() {
+                    win.close();
+                }
+            });
         }
     }
 }
@@ -4459,7 +5716,7 @@ wrap_button_delegate! {
     struct RmbBookmarkStarButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 34, height: 32 }
+            Size { width: 30, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -5074,7 +6331,7 @@ wrap_menu_button_delegate! {
     struct RmbTabMenuButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 30, height: 24 }
+            Size { width: 24, height: 32 }
         }
     }
     impl ButtonDelegate {}
@@ -5921,7 +7178,11 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
 
 wrap_button_delegate! {
     struct RmbBackButton {}
-    impl ViewDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 28, height: 32 }
+        }
+    }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             if let Some(browser) = main_browser() {
@@ -5935,7 +7196,11 @@ wrap_button_delegate! {
 
 wrap_button_delegate! {
     struct RmbForwardButton {}
-    impl ViewDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 28, height: 32 }
+        }
+    }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             if let Some(browser) = main_browser() {
@@ -5949,7 +7214,11 @@ wrap_button_delegate! {
 
 wrap_button_delegate! {
     struct RmbReloadButton {}
-    impl ViewDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 28, height: 32 }
+        }
+    }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             if let Some(browser) = main_browser() {
@@ -5963,7 +7232,7 @@ wrap_button_delegate! {
     struct RmbNewTabButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 28, height: 28 }
+            Size { width: 28, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -5982,7 +7251,7 @@ wrap_button_delegate! {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size {
                 width: if self.pinned { 104 } else { 160 },
-                height: 28,
+                height: 32,
             }
         }
     }
@@ -5999,7 +7268,7 @@ wrap_button_delegate! {
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 24, height: 28 }
+            Size { width: 24, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -6023,7 +7292,11 @@ wrap_button_delegate! {
 
 wrap_button_delegate! {
     struct RmbDownloadsButton {}
-    impl ViewDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 30, height: 32 }
+        }
+    }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             ui_windows::open_downloads_window();
@@ -7489,6 +8762,9 @@ wrap_window_delegate! {
             };
             let is_main = self.root.borrow().is_some();
             if is_main {
+                MAIN_WINDOW.with(|cell| {
+                    *cell.borrow_mut() = Some(window.clone());
+                });
                 let root = self.root.borrow();
                 if let Some(root) = root.as_ref() {
                     let mut view = View::from(root);
@@ -7555,6 +8831,16 @@ wrap_window_delegate! {
             1
         }
 
+        // Main window is frameless (ego-style): tabs and window buttons share one white row,
+        // which removes the native title bar row. Popups keep the normal OS frame.
+        fn is_frameless(&self, _window: Option<&mut Window>) -> i32 {
+            if self.root.borrow().is_some() { 1 } else { 0 }
+        }
+
+        fn with_standard_window_buttons(&self, _window: Option<&mut Window>) -> i32 {
+            if self.root.borrow().is_some() { 0 } else { 1 }
+        }
+
         fn on_window_closing(&self, _window: Option<&mut Window>) {
             if self.root.borrow().is_some() {
                 // Main window is going away; close helper windows and stop tab bookkeeping
@@ -7562,6 +8848,7 @@ wrap_window_delegate! {
                 close_vault_window();
                 close_bookmark_manager();
                 close_space_dialog();
+                close_space_preview_window();
                 close_history_panel();
                 ui_windows::close_all_helper_windows();
                 EXTRA_WINDOWS.with(|cell| {
@@ -8654,62 +9941,69 @@ wrap_browser_process_handler! {
             // browser was started normally (then the "启动时" setting decides what to open).
             let cmd_url = startup_url_from(&command_line);
 
-            // --- toolbar widgets: back / forward / reload + address bar ---
+            // --- toolbar widgets: back / forward / reload + address bar (ego-style outline icons) ---
             let mut back_delegate = RmbBackButton::new();
             let back = label_button_create(
                 Some(&mut back_delegate),
-                Some(&CefString::from("←")),
+                Some(&CefString::from("")),
             )
             .expect("create back button");
-            back.set_tooltip_text(Some(&CefString::from("Back")));
+            back.set_tooltip_text(Some(&CefString::from("后退")));
+            set_icon_states(&back, 0xE72B, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
 
             let mut forward_delegate = RmbForwardButton::new();
             let forward = label_button_create(
                 Some(&mut forward_delegate),
-                Some(&CefString::from("→")),
+                Some(&CefString::from("")),
             )
             .expect("create forward button");
-            forward.set_tooltip_text(Some(&CefString::from("Forward")));
+            forward.set_tooltip_text(Some(&CefString::from("前进")));
+            set_icon_states(&forward, 0xE72A, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
 
             let mut reload_delegate = RmbReloadButton::new();
             let reload = label_button_create(
                 Some(&mut reload_delegate),
-                Some(&CefString::from("↻")),
+                Some(&CefString::from("")),
             )
             .expect("create reload button");
-            reload.set_tooltip_text(Some(&CefString::from("Reload")));
+            reload.set_tooltip_text(Some(&CefString::from("刷新")));
+            set_icon_states(&reload, 0xE72C, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
 
             let mut address_delegate = RmbAddressDelegate::new();
             let address =
                 textfield_create(Some(&mut address_delegate)).expect("create address bar");
-            address.set_placeholder_text(Some(&CefString::from("Search or enter address")));
+            address.set_placeholder_text(Some(&CefString::from("搜索或输入网址")));
+            address.set_background_color(COLOR_ADDRESS_BG);
 
             let mut star_delegate = RmbBookmarkStarButton::new();
             let star_button =
-                label_button_create(Some(&mut star_delegate), Some(&CefString::from("☆")))
+                label_button_create(Some(&mut star_delegate), Some(&CefString::from("")))
                     .expect("create bookmark star");
-            star_button.set_tooltip_text(Some(&CefString::from("Bookmark this page (Ctrl+D)")));
+            star_button.set_tooltip_text(Some(&CefString::from("收藏此页 (Ctrl+D)")));
+            set_icon_states(&star_button, 0xE734, ICON_DARK, ICON_DARK, ICON_DARK, 16);
 
             let mut key_delegate = RmbVaultOpenButton::new();
             let key_button =
-                label_button_create(Some(&mut key_delegate), Some(&CefString::from("🔑")))
+                label_button_create(Some(&mut key_delegate), Some(&CefString::from("")))
                     .expect("create password vault button");
-            key_button.set_tooltip_text(Some(&CefString::from("Password vault")));
+            key_button.set_tooltip_text(Some(&CefString::from("密码库")));
+            set_icon_states(&key_button, 0xE8D7, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
 
             let mut dl_delegate = RmbDownloadsButton::new();
             let download_button =
-                label_button_create(Some(&mut dl_delegate), Some(&CefString::from("⇩")))
+                label_button_create(Some(&mut dl_delegate), Some(&CefString::from("")))
                     .expect("create downloads button");
             download_button.set_tooltip_text(Some(&CefString::from("下载内容 (Ctrl+J)")));
+            set_icon_states(&download_button, 0xE896, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
 
             let toolbar = panel_create(None).expect("create toolbar panel");
             toolbar.set_background_color(COLOR_TOOLBAR);
             let toolbar_layout = toolbar
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
-                    between_child_spacing: 4,
-                    inside_border_horizontal_spacing: 8,
-                    inside_border_vertical_spacing: 6,
+                    between_child_spacing: 0,
+                    inside_border_horizontal_spacing: 6,
+                    inside_border_vertical_spacing: 2,
                     cross_axis_alignment: AxisAlignment::CENTER,
                     default_flex: 0,
                     ..Default::default()
@@ -8754,37 +10048,13 @@ wrap_browser_process_handler! {
                 *cell.borrow_mut() = settings::load(&profile_dir);
             });
 
-            // --- leading chips of the tab bar: compact Space icon + left mode button ---
-            // (no separate Space row any more: `● ▾` opens the Space menu, ▾/▴/✕ is the
-            //  history & search / incognito button)
-            let mut space_button_delegate = RmbSpaceMenuButton::new();
-            let space_button = menu_button_create(
-                Some(&mut space_button_delegate),
-                Some(&CefString::from("● ▾")),
-            )
-            .expect("create space menu button");
-            let space_chip = panel_create(None).expect("create space chip");
-            space_chip.set_background_color(COLOR_TAB_BAR);
-            space_chip
-                .set_to_box_layout(Some(&BoxLayoutSettings {
-                    horizontal: 1,
-                    between_child_spacing: 0,
-                    inside_border_horizontal_spacing: 2,
-                    inside_border_vertical_spacing: 2,
-                    cross_axis_alignment: AxisAlignment::CENTER,
-                    default_flex: 0,
-                    ..Default::default()
-                }))
-                .expect("space chip layout");
-            {
-                let mut v = View::from(&space_button);
-                space_chip.add_child_view(Some(&mut v));
-            }
-
+            // --- tab-bar controls (ego layout) ---
+            // Left: [mode ▾] tabs… [+]   Right: [tab ▾][drag][藏][▦][—][□][×]
             let mut mode_delegate = RmbModeButton::new();
             let mode_button =
-                label_button_create(Some(&mut mode_delegate), Some(&CefString::from("▾")))
+                label_button_create(Some(&mut mode_delegate), Some(&CefString::from("")))
                     .expect("create mode button");
+            set_icon_states(&mode_button, 0xE70D, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
             let mode_chip = panel_create(None).expect("create mode chip");
             mode_chip.set_background_color(COLOR_TAB_BAR);
             mode_chip
@@ -8802,16 +10072,150 @@ wrap_browser_process_handler! {
                 let mut v = View::from(&mode_button);
                 mode_chip.add_child_view(Some(&mut v));
             }
+
+            let mut hide_bm_delegate = RmbHideBmButton::new();
+            let hide_bm_button =
+                label_button_create(Some(&mut hide_bm_delegate), Some(&CefString::from("藏")))
+                    .expect("create hide bookmarks button");
+            hide_bm_button.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
+            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                hide_bm_button.set_text_color(state, COLOR_ICON);
+            }
+            hide_bm_button.set_text_color(ButtonState::HOVERED, COLOR_ICON_HOVER);
+            let hide_bm_chip = make_bar_chip(
+                &hide_bm_button,
+                2,
+                2,
+                COLOR_TAB_BAR,
+                COLOR_HOVER_NEUTRAL,
+                COLOR_PRESSED_NEUTRAL,
+            )
+            .expect("create hide bookmarks chip");
+
+            let mut space_button_delegate = RmbSpaceGridButton::new();
+            let space_button =
+                label_button_create(Some(&mut space_button_delegate), Some(&CefString::from("")))
+                    .expect("create space grid button");
+            set_icon_states(&space_button, 0xE8A9, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+            let space_chip = make_bar_chip(
+                &space_button,
+                2,
+                2,
+                COLOR_TAB_BAR,
+                COLOR_HOVER_NEUTRAL,
+                COLOR_PRESSED_NEUTRAL,
+            )
+            .expect("create space chip");
+
+            let mut wmin_delegate = RmbWinMinButton::new();
+            let win_min_button =
+                label_button_create(Some(&mut wmin_delegate), Some(&CefString::from("")))
+                    .expect("create minimize button");
+            win_min_button.set_tooltip_text(Some(&CefString::from("最小化")));
+            set_icon_states(&win_min_button, 0xE921, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+            let win_min_chip = make_bar_chip(
+                &win_min_button,
+                0,
+                0,
+                COLOR_TAB_BAR,
+                COLOR_HOVER_NEUTRAL,
+                COLOR_PRESSED_NEUTRAL,
+            )
+            .expect("create minimize chip");
+
+            let mut wmax_delegate = RmbWinMaxButton::new();
+            let win_max_button =
+                label_button_create(Some(&mut wmax_delegate), Some(&CefString::from("")))
+                    .expect("create maximize button");
+            win_max_button.set_tooltip_text(Some(&CefString::from("最大化")));
+            set_icon_states(&win_max_button, 0xE922, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+            let win_max_chip = make_bar_chip(
+                &win_max_button,
+                0,
+                0,
+                COLOR_TAB_BAR,
+                COLOR_HOVER_NEUTRAL,
+                COLOR_PRESSED_NEUTRAL,
+            )
+            .expect("create maximize chip");
+
+            let mut wclose_delegate = RmbWinCloseButton::new();
+            let win_close_button =
+                label_button_create(Some(&mut wclose_delegate), Some(&CefString::from("")))
+                    .expect("create close button");
+            win_close_button.set_tooltip_text(Some(&CefString::from("关闭")));
+            set_icon_states(&win_close_button, 0xE8BB, ICON_GRAY, ICON_RED, ICON_RED, 16);
+            let win_close_chip = make_bar_chip(
+                &win_close_button,
+                0,
+                0,
+                COLOR_TAB_BAR,
+                0xFFFC_E8E6,
+                0xFFF6_D5D2,
+            )
+            .expect("create close chip");
+
+            let mut drag_delegate = RmbDragHandle::new();
+            let drag_strip = label_button_create(
+                Some(&mut drag_delegate),
+                Some(&CefString::from("")),
+            )
+            .expect("create drag strip");
+            drag_strip.set_background_color(COLOR_TAB_BAR);
+            drag_strip.set_tooltip_text(None);
+
+            // --- Space overview (click the grid button): light-grey page with space cards ---
+            let mut ov_title_delegate = RmbOverviewTitleLabel::new();
+            let overview_title =
+                label_button_create(Some(&mut ov_title_delegate), Some(&CefString::from("1 Space")))
+                    .expect("create overview title");
+            overview_title.set_font_list(Some(&CefString::from(UI_FONT)));
+            overview_title.set_background_color(COLOR_TAB_BAR);
+            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                overview_title.set_text_color(state, COLOR_TEXT_ACTIVE);
+            }
+
+            let mut ov_refresh_delegate = RmbOverviewRefreshButton::new();
+            let overview_refresh = label_button_create(
+                Some(&mut ov_refresh_delegate),
+                Some(&CefString::from("")),
+            )
+            .expect("create overview refresh");
+            overview_refresh.set_tooltip_text(Some(&CefString::from("刷新空间总览")));
+            set_icon_states(&overview_refresh, 0xE72C, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+            let overview_refresh_chip = make_bar_chip(
+                &overview_refresh,
+                2,
+                2,
+                COLOR_TAB_BAR,
+                COLOR_HOVER_NEUTRAL,
+                COLOR_PRESSED_NEUTRAL,
+            )
+            .expect("create overview refresh chip");
+
+            let mut ov_spacer_delegate = RmbOverviewSpacer::new();
+            let overview_spacer =
+                label_button_create(Some(&mut ov_spacer_delegate), Some(&CefString::from("")))
+                    .expect("create overview spacer");
+            overview_spacer.set_background_color(COLOR_TAB_BAR);
+
+            let overview_panel = panel_create(None).expect("create space overview panel");
+            overview_panel.set_background_color(0xFF_F5F5_F6);
+            overview_panel
+                .set_to_box_layout(Some(&BoxLayoutSettings {
+                    horizontal: 0,
+                    between_child_spacing: 24,
+                    inside_border_horizontal_spacing: 28,
+                    inside_border_vertical_spacing: 24,
+                    inside_border_insets: Insets { top: 24, left: 28, bottom: 24, right: 28 },
+                    cross_axis_alignment: AxisAlignment::CENTER,
+                    default_flex: 0,
+                    ..Default::default()
+                }))
+                .expect("overview panel layout");
+            overview_panel.set_visible(0);
+
             {
-                let space_chip_view = View::from(&space_chip);
-                register_hover(
-                    true,
-                    &space_chip_view,
-                    &space_chip,
-                    COLOR_TAB_BAR,
-                    COLOR_MODE_HOVER,
-                    COLOR_MODE_PRESSED,
-                );
                 let mode_chip_view = View::from(&mode_chip);
                 register_mode_hover(&mode_chip_view, &mode_chip);
             }
@@ -8819,7 +10223,7 @@ wrap_browser_process_handler! {
             // --- tab bar ---
             let tab_bar = panel_create(None).expect("create tab bar panel");
             tab_bar.set_background_color(COLOR_TAB_BAR);
-            tab_bar
+            let tab_bar_layout = tab_bar
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
                     between_child_spacing: 2,
@@ -8836,7 +10240,11 @@ wrap_browser_process_handler! {
                 Some(&CefString::from("+")),
             )
             .expect("create new tab button");
-            new_tab_button.set_tooltip_text(Some(&CefString::from("New tab (Ctrl+T)")));
+            new_tab_button.set_tooltip_text(Some(&CefString::from("新建标签页 (Ctrl+T)")));
+            new_tab_button.set_font_list(Some(&CefString::from(UI_FONT)));
+            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                new_tab_button.set_text_color(state, COLOR_ICON_HOVER);
+            }
 
             // --- bookmarks bar: one chip per bookmark, hidden while empty ---
             let bookmarks_bar = panel_create(None).expect("create bookmarks bar");
@@ -8844,9 +10252,9 @@ wrap_browser_process_handler! {
             bookmarks_bar
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
-                    between_child_spacing: 4,
-                    inside_border_horizontal_spacing: 6,
-                    inside_border_vertical_spacing: 3,
+                    between_child_spacing: 2,
+                    inside_border_horizontal_spacing: 8,
+                    inside_border_vertical_spacing: 2,
                     cross_axis_alignment: AxisAlignment::CENTER,
                     default_flex: 0,
                     ..Default::default()
@@ -8858,12 +10266,13 @@ wrap_browser_process_handler! {
             let mut tab_menu_delegate = RmbTabMenuButton::new();
             let tab_menu_button = menu_button_create(
                 Some(&mut tab_menu_delegate),
-                Some(&CefString::from("▾")),
+                Some(&CefString::from("")),
             )
             .expect("create tab menu button");
             tab_menu_button.set_tooltip_text(Some(&CefString::from(
                 "标签页操作：固定 / 关闭其他 / 关闭右侧 / 移动",
             )));
+            set_icon_states(&tab_menu_button, 0xE70D, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
             let saved_bookmarks = bookmarks::load(&profile_dir);
             let mut initial_bookmarks = saved_bookmarks.clone();
             let mut initial_meta = bookmarks::load_meta(&profile_dir);
@@ -8918,8 +10327,25 @@ wrap_browser_process_handler! {
                     space_chip: space_chip.clone(),
                     mode_button: mode_button.clone(),
                     mode_chip: mode_chip.clone(),
+                    hide_bm_button: hide_bm_button.clone(),
+                    hide_bm_chip: hide_bm_chip.clone(),
+                    win_min_button: win_min_button.clone(),
+                    win_max_button: win_max_button.clone(),
+                    win_close_button: win_close_button.clone(),
+                    win_min_chip: win_min_chip.clone(),
+                    win_max_chip: win_max_chip.clone(),
+                    win_close_chip: win_close_chip.clone(),
+                    drag_strip: drag_strip.clone(),
+                    overview_open: false,
+                    toolbar: toolbar.clone(),
+                    overview_panel: overview_panel.clone(),
+                    overview_title: overview_title.clone(),
+                    overview_refresh: overview_refresh.clone(),
+                    overview_refresh_chip: overview_refresh_chip.clone(),
+                    overview_spacer: overview_spacer.clone(),
                     panel_open: false,
                     tab_bar: tab_bar.clone(),
+                    tab_bar_layout,
                     content: content.clone(),
                     content_layout,
                     address: address.clone(),
@@ -8954,7 +10380,9 @@ wrap_browser_process_handler! {
             // First tab(s) — explicit URL, else the configured startup mode.
             open_startup_tabs(&cmd_url);
 
-            // --- root layout: tab bar (with Space icon + mode button), toolbar, bookmarks, content ---
+            // --- root layout: top border, tab bar, toolbar, find bar, bookmarks, content ---
+            // Ego draws a border around the whole window; we keep only this 1px top border and
+            // let the page run edge-to-edge without a frame.
             let root = panel_create(None).expect("create root panel");
             let root_layout = root
                 .set_to_box_layout(Some(&BoxLayoutSettings {
@@ -8964,6 +10392,12 @@ wrap_browser_process_handler! {
                     ..Default::default()
                 }))
                 .expect("root box layout");
+            let mut border_delegate = RmbTopBorder::new();
+            let top_border = label_button_create(Some(&mut border_delegate), Some(&CefString::from("")))
+                .expect("create top border");
+            top_border.set_background_color(COLOR_TOP_BORDER);
+            let mut border_view = View::from(&top_border);
+            root.add_child_view(Some(&mut border_view));
             let mut tab_bar_view = View::from(&tab_bar);
             root.add_child_view(Some(&mut tab_bar_view));
             let mut toolbar_view = View::from(&toolbar);
@@ -8972,9 +10406,13 @@ wrap_browser_process_handler! {
             root.add_child_view(Some(&mut find_bar_view));
             let mut bookmarks_view = View::from(&bookmarks_bar);
             root.add_child_view(Some(&mut bookmarks_view));
+            let mut overview_view = View::from(&overview_panel);
+            root.add_child_view(Some(&mut overview_view));
             let mut content_view = View::from(&content);
             root.add_child_view(Some(&mut content_view));
             root_layout.set_flex_for_view(Some(&mut content_view), 1);
+            let mut overview_flex = View::from(&overview_panel);
+            root_layout.set_flex_for_view(Some(&mut overview_flex), 1);
 
             let mut window_delegate = RmbWindowDelegate::new(
                 RefCell::new(None),
