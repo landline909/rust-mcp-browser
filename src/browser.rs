@@ -34,7 +34,35 @@ pub enum Action {
 // ------------------------------------------------------------ user takeover (rmb-shell)
 
 /// Message returned to the model while the user holds manual control of the browser.
-pub const USER_TAKEOVER_MSG: &str = "user_takeover: 用户已手动接手浏览器（点了窗口右下角的「接手」），AI 操作已暂停。请等用户在浏览器窗口点击「交还 AI」后再继续，不要重试本操作。";
+pub const USER_TAKEOVER_MSG: &str = "user_takeover: 用户已手动接管浏览器（点了窗口底部任务条的「接管」），AI 操作已暂停。请等用户在浏览器窗口点击「交还 AI」后再继续，不要重试本操作。";
+/// Message returned to the model after the user pressed 「终止任务」 on the browser task bar.
+pub const TASK_STOPPED_MSG: &str = "task_stopped: 用户已终止当前任务（点了窗口底部任务条的「终止任务」），AI 操作已停止。请停止继续操作并等待用户指示，不要重试本操作；用户点击「恢复 AI」后才可以继续调用工具。";
+
+/// What rmb-shell's control endpoint reports back: whether the user took over or stopped the task.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ControlAck {
+    pub taken_over: bool,
+    pub stopped: bool,
+}
+
+fn parse_ack(v: &Value) -> ControlAck {
+    ControlAck {
+        taken_over: v.get("takenOver").and_then(|b| b.as_bool()).unwrap_or(false),
+        stopped: v.get("stopped").and_then(|b| b.as_bool()).unwrap_or(false),
+    }
+}
+
+/// Percent-encode a query value (UTF-8 bytes as %XX).
+fn query_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
 
 fn control_port() -> Option<u16> {
     match std::env::var("RMB_CONTROL_PORT") {
@@ -65,18 +93,56 @@ fn control_http(method: &str, path: &str) -> Option<Value> {
     serde_json::from_str(body).ok()
 }
 
-/// Tell rmb-shell the AI is driving the browser now; returns Some(true) when the user has
-/// taken over. None when no shell endpoint answers (launch mode, or an older shell).
-pub fn control_touch(tool: &str) -> Option<bool> {
+/// Tell rmb-shell the AI is driving the browser now; returns the user's takeover / stop flags.
+/// None when no shell endpoint answers (launch mode, or an older shell).
+pub fn control_touch(tool: &str) -> Option<ControlAck> {
     let v = control_http("POST", &format!("/control/activity?tool={tool}"))?;
-    Some(v.get("takenOver").and_then(|b| b.as_bool()).unwrap_or(false))
+    Some(parse_ack(&v))
 }
 
-/// Whether the user currently holds manual control (without refreshing activity).
-pub fn control_taken_over() -> bool {
-    control_http("GET", "/control/state")
-        .and_then(|v| v.get("takenOver").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
+/// Whether the user currently holds manual control or stopped the task (without refreshing activity).
+pub fn control_state_ack() -> Option<ControlAck> {
+    control_http("GET", "/control/state").map(|v| parse_ack(&v))
+}
+
+/// Announce / finish a named AI task on the shell's bottom task bar.
+pub fn control_task(op: &str, title: Option<&str>) -> Option<ControlAck> {
+    let mut path = format!("/control/task?op={op}");
+    if let Some(t) = title {
+        if !t.is_empty() {
+            path.push_str(&format!("&title={}", query_encode(t)));
+        }
+    }
+    let v = control_http("POST", &path)?;
+    Some(parse_ack(&v))
+}
+
+/// Show the shell's action bubble ("Clicking element") next to a viewport point (CSS px).
+/// Best-effort: ignored when no shell endpoint answers or the user holds control.
+pub fn control_pointer(x: f64, y: f64, label: &str) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    let _ = control_http(
+        "POST",
+        &format!("/control/pointer?x={:.1}&y={:.1}&label={}", x, y, query_encode(label)),
+    );
+}
+
+/// Refusal error for a tool call / step when the user took over or stopped the task.
+pub fn control_block(step: Option<usize>) -> Option<anyhow::Error> {
+    let ack = control_state_ack()?;
+    let msg = if ack.stopped {
+        TASK_STOPPED_MSG
+    } else if ack.taken_over {
+        USER_TAKEOVER_MSG
+    } else {
+        return None;
+    };
+    Some(match step {
+        Some(i) => anyhow!("{msg}（已在第 {i} 步前停止）"),
+        None => anyhow!("{msg}"),
+    })
 }
 
 /// Ask `rmb-shell` to import bookmarks / passwords from the other browsers on this PC.
@@ -496,6 +562,8 @@ const FILL_JS: &str = r#"(() => {
   if (!el) return { ok: false, error: 'element not found: ' + t };
   el.scrollIntoView({ block: 'center', inline: 'center' });
   el.focus();
+  const rect = el.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
   const tag = el.tagName.toLowerCase();
   if (tag === 'input' || tag === 'textarea') {
     const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -504,12 +572,12 @@ const FILL_JS: &str = r#"(() => {
     setter.call(el, text);
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
-    return { ok: true, value: el.value };
+    return { ok: true, value: el.value, x: cx, y: cy };
   }
   if (el.isContentEditable) {
     el.innerText = text;
     el.dispatchEvent(new Event('input', { bubbles: true }));
-    return { ok: true };
+    return { ok: true, x: cx, y: cy };
   }
   return { ok: false, error: 'element is not fillable: ' + tag };
 })()"#;
@@ -1392,8 +1460,8 @@ impl BrowserSession {
         }
         let mut done = Vec::new();
         for (i, action) in actions.iter().enumerate() {
-            if control_taken_over() {
-                return Err(anyhow!("{}（已在第 {i} 步前停止）", USER_TAKEOVER_MSG));
+            if let Some(err) = control_block(Some(i)) {
+                return Err(err);
             }
             match action {
                 Action::Wait { ms } => {
@@ -1421,6 +1489,7 @@ impl BrowserSession {
                         .get("y")
                         .and_then(|n| n.as_f64())
                         .ok_or_else(|| anyhow!("step {i}: click point missing y"))?;
+                    control_pointer(x, y, "Clicking element");
                     tab.click(x, y)
                         .await
                         .with_context(|| format!("step {i} mouse click at ({x}, {y})"))?;
@@ -1443,6 +1512,12 @@ impl BrowserSession {
                     let v = tab.eval(&js).await?;
                     if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
                         return Err(anyhow!("step {i} fill failed: {v}"));
+                    }
+                    if let (Some(x), Some(y)) = (
+                        v.get("x").and_then(|n| n.as_f64()),
+                        v.get("y").and_then(|n| n.as_f64()),
+                    ) {
+                        control_pointer(x, y, "Typing text");
                     }
                     done.push(json!({ "step": i, "op": "fill", "ok": true, "target": target }));
                 }

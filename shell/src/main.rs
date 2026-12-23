@@ -18,6 +18,7 @@
 mod backup;
 mod backup_ui;
 mod bookmarks;
+mod bubble;
 mod downloads;
 mod history;
 mod import;
@@ -814,22 +815,54 @@ fn start_hover_poller() {
 //
 // The MCP server talks to the shell over a tiny HTTP endpoint on 127.0.0.1
 // (RMB_CONTROL_PORT, default 9223; set 0 to disable):
-//   POST /control/activity?tool=<name>  the AI is driving the browser right now
-//   GET  /control/state                 { busy, takenOver, tool }
+//   POST /control/activity?tool=<name>[&title=<task>]  the AI is driving the browser right now
+//   POST /control/task?op=start|end[&title=<task>]     announce / finish a named AI task
+//   POST /control/pointer?x=<px>&y=<px>&label=<text>   show the action bubble next to an element
+//   GET  /control/state                 { busy, takenOver, stopped, tool, task }
 //   POST /control/takeover              user takes manual control (AI calls are refused)
+//   POST /control/stop                  user aborts the task (AI calls are refused until resumed)
 //   POST /control/resume                user hands control back to the AI
 //
-// While the AI is active the main window shows a bottom-right pill with a "接手"
-// button; once the user clicks it the pill flips to "你已接手 · AI 已暂停 / 交还 AI"
-// and stays visible until the user hands control back.
+// While the AI is active the main window shows a dark task bar at the bottom centre:
+//   [✦] Agent 任务 / Agent 正在控制   │ 接管  终止任务
+// 「接管」 flips it to "你已接管 · AI 已暂停 / 交还 AI"; 「终止任务」 flips it to
+// "任务已终止 · AI 已暂停 / 恢复 AI". Both stay visible until the user hands control back.
+// Each element action also shows a small "Clicking element" bubble next to the target.
 
 const DEFAULT_CONTROL_PORT: u16 = 9223;
 const CONTROL_BUSY_MS: u64 = 10_000;
+/// How long an action bubble stays on screen after the last pointer update.
+const POINTER_BUBBLE_MS: u64 = 1_800;
+
+/// One action bubble request (viewport CSS px of the target element + caption).
+#[derive(Clone)]
+struct PointerMark {
+    seq: u64,
+    x: f64,
+    y: f64,
+    label: String,
+}
 
 struct ControlState {
     /// `control_now_ms()` timestamp of the last AI activity (None = never / cleared).
     last_activity_ms: Option<u64>,
     taken_over: bool,
+    /// User pressed 「终止任务」: every AI call is refused until 「恢复 AI」.
+    stopped: bool,
+    tool: String,
+    /// Title shown on the task bar (empty = default "Agent 任务").
+    task_title: String,
+    pointer: Option<PointerMark>,
+    pointer_seq: u64,
+}
+
+/// Snapshot for the task-bar poller.
+#[derive(Clone, PartialEq, Eq)]
+struct ControlSnap {
+    busy: bool,
+    taken_over: bool,
+    stopped: bool,
+    title: String,
     tool: String,
 }
 
@@ -844,28 +877,44 @@ fn control_state() -> &'static Mutex<ControlState> {
         Mutex::new(ControlState {
             last_activity_ms: None,
             taken_over: false,
+            stopped: false,
             tool: String::new(),
+            task_title: String::new(),
+            pointer: None,
+            pointer_seq: 0,
         })
     })
 }
 
-/// (busy, taken_over): busy means the AI touched the browser within the lease window.
-fn control_snapshot() -> (bool, bool) {
-    let st = control_state().lock().unwrap();
-    let busy = st
-        .last_activity_ms
+fn control_busy(st: &ControlState) -> bool {
+    st.last_activity_ms
         .map(|t| control_now_ms().saturating_sub(t) < CONTROL_BUSY_MS)
-        .unwrap_or(false);
-    (busy, st.taken_over)
+        .unwrap_or(false)
+}
+
+/// busy means the AI touched the browser within the lease window.
+fn control_snapshot() -> ControlSnap {
+    let st = control_state().lock().unwrap();
+    ControlSnap {
+        busy: control_busy(&st),
+        taken_over: st.taken_over,
+        stopped: st.stopped,
+        title: st.task_title.clone(),
+        tool: st.tool.clone(),
+    }
 }
 
 fn control_state_json() -> String {
     let st = control_state().lock().unwrap();
-    let busy = st
-        .last_activity_ms
-        .map(|t| control_now_ms().saturating_sub(t) < CONTROL_BUSY_MS)
-        .unwrap_or(false);
-    serde_json::json!({ "busy": busy, "takenOver": st.taken_over, "tool": st.tool }).to_string()
+    let busy = control_busy(&st);
+    serde_json::json!({
+        "busy": busy,
+        "takenOver": st.taken_over,
+        "stopped": st.stopped,
+        "tool": st.tool,
+        "task": st.task_title,
+    })
+    .to_string()
 }
 
 fn query_param(query: &str, name: &str) -> Option<String> {
@@ -893,24 +942,119 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
         ("POST", "/control/activity") => {
             {
                 let mut st = control_state().lock().unwrap();
-                st.last_activity_ms = Some(control_now_ms());
-                if let Some(tool) = query_param(query, "tool") {
-                    st.tool = tool;
+                if !st.stopped {
+                    st.last_activity_ms = Some(control_now_ms());
+                    if let Some(tool) = query_param(query, "tool") {
+                        st.tool = tool;
+                    }
+                    if let Some(t) = query_param(query, "title") {
+                        let t = settings::percent_decode(&t);
+                        if !t.trim().is_empty() {
+                            st.task_title = t;
+                        }
+                    }
                 }
             }
             ("200 OK", control_state_json())
         }
+        // Named AI task: start announces its title, end clears the bar.
+        ("POST", "/control/task") => {
+            let op = query_param(query, "op").unwrap_or_default();
+            {
+                let mut st = control_state().lock().unwrap();
+                if op == "end" {
+                    if !st.taken_over && !st.stopped {
+                        st.last_activity_ms = None;
+                        st.task_title.clear();
+                        st.pointer = None;
+                    }
+                } else if op == "start" && !st.stopped && !st.taken_over {
+                    st.last_activity_ms = Some(control_now_ms());
+                    st.tool = "browser_task".to_string();
+                    if let Some(t) = query_param(query, "title") {
+                        let t = settings::percent_decode(&t);
+                        if !t.trim().is_empty() {
+                            st.task_title = t;
+                        }
+                    }
+                }
+            }
+            let mut task = RmbControlRefreshTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+            ("200 OK", control_state_json())
+        }
+        // Action bubble: x/y are viewport CSS px of the element being acted on.
+        ("POST", "/control/pointer") => {
+            let x = query_param(query, "x").and_then(|v| v.parse::<f64>().ok());
+            let y = query_param(query, "y").and_then(|v| v.parse::<f64>().ok());
+            let label = query_param(query, "label")
+                .map(|v| settings::percent_decode(&v))
+                .unwrap_or_default();
+            match (x, y) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
+                    let mark = {
+                        let mut st = control_state().lock().unwrap();
+                        st.pointer_seq = st.pointer_seq.wrapping_add(1);
+                        if st.stopped || st.taken_over || st.last_activity_ms.is_none() {
+                            None
+                        } else {
+                            let m = PointerMark {
+                                seq: st.pointer_seq,
+                                x,
+                                y,
+                                label: if label.is_empty() { "Working".to_string() } else { label },
+                            };
+                            st.pointer = Some(m.clone());
+                            Some(m)
+                        }
+                    };
+                    if let Some(m) = mark {
+                        let mut task = RmbPointerTask::new(m.seq, m.x, m.y, m.label.clone());
+                        post_task(ThreadId::UI, Some(&mut task));
+                    }
+                    ("200 OK", "{\"ok\":true}".to_string())
+                }
+                _ => ("400 Bad Request", "{\"ok\":false,\"error\":\"x and y required\"}".to_string()),
+            }
+        }
         ("POST", "/control/takeover") => {
-            control_state().lock().unwrap().taken_over = true;
+            {
+                let mut st = control_state().lock().unwrap();
+                if !st.stopped {
+                    st.taken_over = true;
+                    st.pointer = None;
+                }
+            }
+            let mut task = RmbControlRefreshTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+            ("200 OK", control_state_json())
+        }
+        ("POST", "/control/stop") => {
+            {
+                let mut st = control_state().lock().unwrap();
+                if st.last_activity_ms.is_some() || st.taken_over {
+                    st.stopped = true;
+                    st.taken_over = false;
+                    st.last_activity_ms = None;
+                    st.pointer = None;
+                }
+            }
+            let mut task = RmbControlRefreshTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
             ("200 OK", control_state_json())
         }
         ("POST", "/control/resume") => {
             {
                 let mut st = control_state().lock().unwrap();
                 st.taken_over = false;
-                // Returning control resets the lease so the pill disappears right away.
+                st.stopped = false;
+                // Returning control resets the lease so the task bar disappears right away.
                 st.last_activity_ms = None;
+                st.task_title.clear();
+                st.pointer = None;
             }
+            let mut task = RmbControlRefreshTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
             ("200 OK", control_state_json())
         }
         // Import bookmarks / passwords from the other browsers on this PC (runs on the UI
@@ -1105,15 +1249,44 @@ wrap_task! {
 }
 
 /// Click on the pill: flip between "AI is in control" and "user took over".
-fn toggle_manual_takeover() {
+/// Task-bar primary button: 接管 (busy) → 交还 AI (taken) / 恢复 AI (stopped).
+fn pill_primary_action() {
     {
         let mut st = control_state().lock().unwrap();
-        st.taken_over = !st.taken_over;
-        if !st.taken_over {
+        if st.stopped || st.taken_over {
+            st.stopped = false;
+            st.taken_over = false;
             st.last_activity_ms = None;
+            st.task_title.clear();
+            st.pointer = None;
+        } else {
+            st.taken_over = true;
+            st.pointer = None;
         }
     }
     apply_control_ui();
+}
+
+/// 「终止任务」: abort the running task and refuse further AI calls until the user clicks 恢复 AI.
+fn pill_stop_action() {
+    {
+        let mut st = control_state().lock().unwrap();
+        if st.last_activity_ms.is_none() && !st.taken_over {
+            return;
+        }
+        st.stopped = true;
+        st.taken_over = false;
+        st.last_activity_ms = None;
+        st.pointer = None;
+    }
+    apply_control_ui();
+}
+
+fn pill_action(action: pill::PillAction) {
+    match action {
+        pill::PillAction::Primary => pill_primary_action(),
+        pill::PillAction::Stop => pill_stop_action(),
+    }
 }
 
 /// Stamp our own application icon (resource id 1 in rmb-shell.exe) onto the main window's
@@ -1169,14 +1342,121 @@ fn init_control_ui(window: &mut Window) -> Option<()> {
     let hwnd = window.window_handle().0 as isize;
     MAIN_WINDOW_HWND.store(hwnd, Ordering::Relaxed);
     apply_exe_icon(hwnd);
-    pill::init(hwnd, toggle_manual_takeover);
+    pill::init(hwnd, pill_action);
+    bubble::init(hwnd);
     Some(())
 }
 
-/// Sync the pill with the control state. UI thread only.
+/// Sync the task bar with the control state. UI thread only.
 fn apply_control_ui() {
-    let (busy, taken_over) = control_snapshot();
-    pill::update(busy || taken_over, taken_over);
+    let snap = control_snapshot();
+    let visible = snap.busy || snap.taken_over || snap.stopped;
+    let mode = if snap.stopped {
+        pill::PillMode::Stopped
+    } else if snap.taken_over {
+        pill::PillMode::Taken
+    } else {
+        pill::PillMode::Busy
+    };
+    let title = if snap.title.trim().is_empty() { pill::TITLE_BUSY } else { snap.title.as_str() };
+    let status = match mode {
+        pill::PillMode::Busy => pill::STATUS_BUSY,
+        pill::PillMode::Taken => pill::STATUS_TAKEN,
+        pill::PillMode::Stopped => pill::STATUS_STOPPED,
+    };
+    pill::update(visible, mode, title, status);
+    if !visible {
+        bubble::hide();
+    }
+}
+
+/// Place the action bubble next to the target element (viewport CSS px) inside the page view.
+fn show_pointer_bubble(vx: f64, vy: f64, label: &str) {
+    let geo = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let tab = ui.active_tab()?;
+        let win = tab.browser_view.window()?;
+        let b = View::from(&tab.browser_view).bounds_in_screen();
+        let c = win.client_area_bounds_in_screen();
+        Some((b.x - c.x, b.y - c.y, b.width, b.height))
+    });
+    let Some((ox, oy, pw, ph)) = geo else {
+        return;
+    };
+    if pw <= 0 || ph <= 0 {
+        return;
+    }
+    let (bw, bh) = bubble::measure(label);
+    let mut x = ox + vx.round() as i32 + 16;
+    let mut y = oy + vy.round() as i32 + 20;
+    let max_x = ox + pw - bw - 6;
+    let max_y = oy + ph - bh - 6;
+    if x > max_x {
+        x = max_x;
+    }
+    if y > max_y {
+        y = max_y;
+    }
+    if x < ox + 6 {
+        x = ox + 6;
+    }
+    if y < oy + 6 {
+        y = oy + 6;
+    }
+    dbg_ui!("[rmb-pointer] bubble at x={x} y={y} label={label} page=({ox},{oy} {pw}x{ph}) v=({vx},{vy})");
+    bubble::show(x, y, label);
+}
+
+wrap_task! {
+    struct RmbPointerTask {
+        seq: u64,
+        x: f64,
+        y: f64,
+        label: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            let alive = {
+                let st = control_state().lock().unwrap();
+                !st.stopped && !st.taken_over && st.pointer.as_ref().map(|p| p.seq) == Some(self.seq)
+            };
+            if !alive {
+                return;
+            }
+            show_pointer_bubble(self.x, self.y, &self.label);
+            let seq = self.seq;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(POINTER_BUBBLE_MS));
+                let mut task = RmbPointerHideTask::new(seq);
+                post_task(ThreadId::UI, Some(&mut task));
+            });
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbPointerHideTask {
+        seq: u64,
+    }
+    impl Task {
+        fn execute(&self) {
+            let hide = {
+                let mut st = control_state().lock().unwrap();
+                let cur = st.pointer.as_ref().map(|p| p.seq);
+                if cur == Some(self.seq) {
+                    st.pointer = None;
+                    true
+                } else {
+                    // A newer pointer request replaced ours: keep the bubble for that one.
+                    cur.is_none() || st.stopped || st.taken_over
+                }
+            };
+            if hide {
+                bubble::hide();
+            }
+        }
+    }
 }
 
 wrap_task! {
@@ -1193,13 +1473,16 @@ wrap_task! {
 /// (A lease has to expire on its own after the last AI call, so this cannot be push-only.)
 fn start_control_poller() {
     std::thread::spawn(move || {
-        let mut last: Option<(bool, bool, i32, i32)> = None;
+        let mut last: Option<(ControlSnap, i32, i32, bool)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(200));
-            let (busy, taken_over) = control_snapshot();
+            let snap = control_snapshot();
             let (cw, ch) = pill::client_size().unwrap_or((0, 0));
-            let cur = (busy, taken_over, cw, ch);
-            if last != Some(cur) {
+            // CEF's render widget may be raised above our child windows again (e.g. on
+            // navigation); re-run the sync so the task bar climbs back to the top.
+            let covered = pill::covered_by_sibling();
+            let cur = (snap, cw, ch, covered);
+            if last.as_ref() != Some(&cur) {
                 last = Some(cur);
                 let mut task = RmbControlRefreshTask::new();
                 post_task(ThreadId::UI, Some(&mut task));

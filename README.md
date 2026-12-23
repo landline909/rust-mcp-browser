@@ -2,11 +2,17 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-## 当前状态（0.6.2 + 离线取字 browser_ocr）
+## 当前状态（0.7.0：离线取字 + Ego 风格界面 + AI 任务条与动作气泡）
 
 RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-browser`**，定位「无广告 · 无捆绑推荐 · 默认本地」。
 
 - **界面与内核**：原生窗口、工具栏（后退/前进/刷新 + 地址栏）、多标签栏、Space 隔离（独立 Cookie / 缓存，`spaces.json` 持久化）、无痕浏览（内存上下文，不写历史）、历史与搜索面板（`Ctrl+Shift+A`）。
+- **Ego 风格界面（0.7.0）**：内嵌 PNG 图标；顶栏圆角卡片、打开的页面无边框；空间按钮（四宫格）悬停弹出圆角预览卡、点击进入 `#F5F5F6` 画布的全边框空间总览页（新建空间卡 + 居中 `N Space ⟳`）；收藏栏行在空间按钮左侧加「藏」按钮，一键收起/展开收藏栏。
+- **AI 控制可视化（0.7.0）**：AI 通过 MCP 操作页面时，窗口底部居中显示深色任务条（星形图标 + 任务名 + 状态 + 按钮），不抢鼠标（CDP 输入不移动系统光标）：
+  - `Agent 正在控制`（蓝）→ `[接管]` `[终止任务]`；点 `[接管]` → `你已接管 · AI 已暂停` + `[交还 AI]`；点 `[终止任务]` → `任务已终止 · AI 已暂停` + `[恢复 AI]`。
+  - MCP 侧守卫：接管后任何工具调用返回 `-32600 user_takeover`；终止后返回 `-32600 task_stopped`（进行中的 `browser_act` 在下一步前停下并注明「已在第 N 步前停止」），直到用户点 `[恢复 AI]`。
+  - 动作气泡：`click` / `fill` 时在目标元素旁显示带鼠标箭头的白色圆角气泡 `Clicking element` / `Typing text`，1.8 秒自动消失；气泡点击穿透（`WM_NCHITTEST=HTTRANSPARENT`），不挡页面、不抢鼠标。
+  - `browser_task`：AI 用 `action: start` + `title` 命名任务（任务条显示该名称），结束时 `action: end`。
 - **收藏与密码**：书签栏与 360 风格收藏夹管理（新建、重命名、移动、删除、搜索；Edge 同步会保留本地改动和删除记录）；AES-256-GCM + DPAPI 密码库（过滤、保存、删除、`Fill`、登录页自动填充；0.5.1 起支持跨域登录 iframe）。
 - **多账号选择与密码管理（0.6.2）**：同一站点保存了多个账号时，登录页不再擅自填某一个，而是在账号名输入框上方弹出「选择要填充的账号」列表（用户名 + 站点/备注，点一下填入该账号的账号密码；隐藏的跨域登录 iframe 也能用，列表显示在顶层页面不会被小 iframe 裁掉）。选择器右上角「管理」按钮直接打开密码库窗口并按当前站点过滤，可删除 / 修改已保存的账号密码。保存密码提示改为登录成功后才问：只在提交登录表单且主页面真的跳转 / 换页（URL 路径或域名变化）后提示保存或更新；登录失败留在原页面（如提示密码错误）不再弹提示。
 - **渲染与崩溃修复（0.6.1）**：Windows 远程桌面 / 虚拟显示驱动（OrayIddDriver、Todesk、RDP）/ 部分显卡环境下 GPU 进程启动即崩（`GPU process exited unexpectedly` → 浏览器 `STATUS_BREAKPOINT 0x80000003` → Windows「应用程序错误」弹窗或黑框报错 / 窗口空白）。0.6.1 在 `RmbApp::on_before_command_line_processing` 里默认追加 `--disable-gpu`（软件渲染，不依赖显卡驱动）；需要 GPU 加速时设 `RMB_ENABLE_GPU=1`。并安装 VEH 崩溃护栏（`crash_guard`）：`STATUS_BREAKPOINT` 立即静默结束进程、访问违例等写入数据目录 `crash.log`（异常码 / 模块+偏移 / 进程类型），不再弹系统错误框；安装器快捷方式保留 `--disable-gpu` 作双保险。
@@ -14,7 +20,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 - **自动填充修复（0.5.1）**：登录表单嵌在 iframe 的站点（如阿里云 `account.aliyun.com` 页里的 `passport.aliyun.com` 登录框）现在也会匹配并填入；SPA 晚渲染的输入框最多等待约 12 秒再填；密码库 `Fill` 同样会填进同站登录 iframe。
 - **内置导入（0.3.0）**：启动时自动、也可在按钮或 `browser_import` 工具里手动触发，在本机导入 Edge / Chrome / 360 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹与已保存密码；`v20` 系统加密密码用浏览器导出的 CSV 补导。
 - **账号备份（0.4.0，0.4.1 加固）**：把收藏夹网址对应的已存账号密码导出成同一份 CSV，可发到已验证邮箱（`rmb-mail` 中继，6 位验证码 / 30 天有效）或一键导出到本地；会员方案 ¥1 / 年、¥9.9 / 终身（推荐）为一次性、不自动续费的占位记录（不扣款、不限功能）。
-- **MCP 工具**：`browser_open/snapshot/act/eval/screenshot/tabs/key/cookies/dialog/downloads/upload/network/import`；AI 驱动时用户可点右下角「接手」暂停（本机控制口 `127.0.0.1:9223`）。
+- **MCP 工具**：`browser_open/snapshot/act/eval/screenshot/tabs/key/cookies/dialog/downloads/upload/network/import/ocr/task`；AI 驱动时窗口底部显示任务条（接管 / 终止任务 / 交还 AI / 恢复 AI）与动作气泡（本机控制口 `127.0.0.1:9223`，`RMB_CONTROL_PORT` 可改，`0` 关闭）。
 - **更新与下载页（0.5.0）**：启动自动检查，空间菜单 `● ▾` 里可手动「检查更新…」；清单可带 `page`（下载页）、`sha256`、`size`，安装包下载后校验 SHA-256；没有直链或升级失败时打开下载引导页（`site/index.html`，占位地址 `http://10.126.126.2/rmb/`）。
 - **分发**：GUI 子系统无黑框、自绘图标、NSIS 安装包（每用户安装，免管理员）；安装目录带 `CREDITS.html`、`LICENSE`、`THIRD_PARTY_NOTICES.txt`。
 - **已知限制**：CEF 不支持 Chrome 扩展；更新渠道与安装包还没有签名校验；备份发信仍走内网 HTTP 占位，真实发信 / 收费前必须补 HTTPS 与合规前置。
@@ -29,7 +35,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 > **无广告 · 无捆绑推荐 · 默认本地**：没有广告位、没有捆绑推荐、没有账号绑定；书签、空间、历史记录、密码库默认只存在你自己的电脑上。**唯一会把数据发到本机之外的出口**是你在「账号备份」里主动点击「发送到我的邮箱」时——备份 CSV 会经自建邮件中继 `rmb-mail` 发到你已验证的邮箱；「一键导出到本地」、导入、浏览都不经过它。
 
-1. **安装**：打开下载页 `http://10.126.126.2/rmb/`（占位地址，域名定了再换），或直接双击 `RMB-Browser-Setup-0.6.2.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。旧版本在应用内点「是」升级（或空间菜单 → 检查更新…），书签 / 空间 / 历史 / 密码都保留。首次双击若弹出「Windows 已保护你的电脑」（SmartScreen 拦截未签名程序），点「更多信息」→「仍要运行」即可；从浏览器下载若提示不常见，在下载列表里选「保留」。
+1. **安装**：打开下载页 `http://10.126.126.2/rmb/`（占位地址，域名定了再换），或直接双击 `RMB-Browser-Setup-0.7.0.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。旧版本在应用内点「是」升级（或空间菜单 → 检查更新…），书签 / 空间 / 历史 / 密码都保留。首次双击若弹出「Windows 已保护你的电脑」（SmartScreen 拦截未签名程序），点「更多信息」→「仍要运行」即可；从浏览器下载若提示不常见，在下载列表里选「保留」。
 2. **接入 WorkBuddy**：完全退出并重新启动 WorkBuddy → 打开「连接器」→「自定义连接器」→ 在 `rmb-browser` 旁点「信任」即可。对应 `~/.workbuddy/mcp.json` 里的 `"rmb-browser": {"command": "…\\rust-mcp-browser.exe"}`（见下方「接入 MCP 客户端」）。
 3. **自动导入收藏和账号密码（内置，0.3.0 起）**：装好第一次打开 RMB 浏览器时，会自动在本机读取 Edge / Chrome / 360 极速 / 360 安全 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹和已保存密码：收藏夹按来源浏览器名归到独立文件夹（如 `360极速浏览器`）出现在书签栏（Edge 的仍按原目录结构同步为 `360收藏夹` / `观客来` 等），密码进加密密码库。也可以手动触发：① 点书签栏 `✎ 管理收藏夹` → 窗口顶部 `⇣ 导入其它浏览器`；② 点工具栏 `🔑` 打开密码库 → 顶部 `Import`；③ 在 WorkBuddy 里直接让 AI 调 `browser_import`。全程只在本机完成、不上传。Edge / Chrome 的 `v20`（App-Bound）加密密码第三方无法离线解密，导入报告会提示数量——在浏览器「设置 → 密码 → 导出密码」存成 CSV 放进下载目录（`%USERPROFILE%\Downloads`）后再点一次导入即可自动读入。
 4. **账号备份（0.4.0 起，邮箱验证 + 一键导出本地）**：点工具栏 `🔑` 打开密码库 → 表头 `Backup`（或点书签栏 `✎ 管理收藏夹` → 表头 `备份账号`）打开「账号备份 · 邮箱 / 本地导出」窗口。窗口顶部列出可备份条目（`文件夹 · 标题 · 账号 · ••••••`，不显示明文密码）。① **验证邮箱**：填邮箱 → `发送验证码` → 填 6 位验证码 → `验证邮箱`（验证后 30 天内有效；未验证不能发邮件）；② **导出**：`发送到我的邮箱` 把备份 CSV 作为附件发到已验证邮箱；`一键导出到本地` 把同一份 CSV 写进下载文件夹（同名不覆盖，自动加 `-2`、`-3`…），可直接用 Excel / WPS 打开；③ **会员方案**：`¥1 / 年`、`¥9.9 / 终身（推荐）` 均为一次性付费、不自动续费；内测期间免费，点一下只记下选择，不扣款，全部功能照常可用。
@@ -46,6 +52,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 | `browser_act` | 按顺序执行步骤：`click`、`fill`、`scroll`、`wait`；`target` 用快照 `ref` 或 CSS 选择器 |
 | `browser_eval` | 在页面上下文执行 JS 表达式并返回 JSON 值 |
 | `browser_screenshot` | 截 PNG 存本地文件（可全页） |
+| `browser_task` | **AI 任务条**（0.7.0 起）：`action: "start"` + `title` 开始一个命名任务（窗口底部任务条显示任务名与 `Agent 正在控制`），`action: "end"` 结束。任务被用户「终止」后返回 `-32600 task_stopped`，被「接管」后返回 `-32600 user_takeover`；用户点「恢复 AI」/「交还 AI」后恢复可用 |
 | `browser_ocr` | **离线取字**（0.7.0 起）：内置 RapidOCR 识别图片文字，不联网。`image`（本地图片路径）/ `image_base64`（可带 `data:` 前缀）/ 都不给则对当前标签截图识字（`full_page: true` 整页）；返回 `{ok, source, engine, count, text, lines?}`，`include_boxes: true` 时带每行 `text/score/box` |
 | `browser_tabs` | 标签页管理：`list` / `new` / `switch` / `close`；`list` 会自动纳入页面自己弹出的 `window.open` / `target=_blank` 新标签 |
 | `browser_key` | 发送键盘按键或直接输入文本：`key`（如 `Enter` / `Control+A` / `Shift+B` / `ArrowLeft` / `Backspace`，或单字符）、`text`（逐字符键入，支持换行/制表）、`repeat`、`delay_ms` |
@@ -56,7 +63,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 | `browser_import` | 让 `rmb-shell` 把本机其它浏览器的收藏夹与已保存密码导入 RMB 浏览器（等同于界面里的导入按钮 / 启动自动导入）。`what` 可选 `all`（默认）/ `bookmarks` / `passwords`；返回 `{ok, report:{bookmarks_added, bookmarks_skipped, passwords_added, passwords_existing, passwords_app_bound, passwords_failed, notes}}` |
 | `browser_network` | 网络控制与观测：`block`/`unblock`（URL 模式，`*`/`?` 通配，纯文本按子串匹配；`unblock` 省略 `urls` 清空全部）、`headers`/`clear_headers`（附加请求头）、`offline`/`online`（离线，所有请求失败）、`mock`/`unmock`（按 URL 模式本地回包：`pattern`/`status`/`body`/`content_type`/`response_headers`，自动补 CORS 头，并对 `OPTIONS` 预检回 204）、`log`/`clear_log`（最近请求/响应/失败/mock/blocked 事件，可按 `filter` 过滤、`limit` 截取）、`reset`、`info` |
 
-典型循环：`browser_open` → `browser_snapshot` → `browser_act`（用快照里的 ref）→ `browser_snapshot`。
+典型循环：`browser_open` → `browser_task`（`start`，给任务起名）→ `browser_snapshot` → `browser_act`（用快照里的 ref）→ `browser_snapshot` → `browser_task`（`end`）。
 快照 ref 在下一次 `browser_snapshot` 之前保持有效；点击使用真实鼠标事件（CDP `Input`），填表用原生 value setter 并派发 `input`/`change`。
 
 ### 离线取字 OCR（0.7.0 起）

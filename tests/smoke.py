@@ -85,6 +85,7 @@ def main() -> int:
         print("tools:", names)
         expected = sorted(
             [
+                "browser_task",
                 "browser_open",
                 "browser_snapshot",
                 "browser_act",

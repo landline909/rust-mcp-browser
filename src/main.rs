@@ -94,6 +94,15 @@ impl ActStep {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct TaskParams {
+    /// "start" announces a new task (its title appears on the browser's bottom task bar),
+    /// "end" finishes the task and hides the task bar.
+    action: String,
+    /// Task title shown on the task bar (start only; default "Agent 任务").
+    title: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ActParams {
     /// Ordered list of steps to run on the active tab.
     steps: Vec<ActStep>,
@@ -229,14 +238,20 @@ fn mcp_err(e: anyhow::Error) -> ErrorData {
     ErrorData::internal_error(format!("{e:#}"), None)
 }
 
-/// Refuse AI browser calls while the user holds manual control (rmb-shell "接手" pill).
-/// No-op when no shell control endpoint answers (launch mode / older shell).
+/// Refuse AI browser calls while the user holds manual control (「接管」) or has aborted the
+/// task (「终止任务」) on rmb-shell's bottom task bar. No-op when no shell control endpoint
+/// answers (launch mode / older shell).
 fn guard_takeover(tool: &str) -> Result<(), ErrorData> {
-    if browser::control_touch(tool) == Some(true) {
-        return Err(ErrorData::invalid_request(
-            browser::USER_TAKEOVER_MSG.to_string(),
-            None,
-        ));
+    if let Some(ack) = browser::control_touch(tool) {
+        if ack.stopped {
+            return Err(ErrorData::invalid_request(browser::TASK_STOPPED_MSG.to_string(), None));
+        }
+        if ack.taken_over {
+            return Err(ErrorData::invalid_request(
+                browser::USER_TAKEOVER_MSG.to_string(),
+                None,
+            ));
+        }
     }
     Ok(())
 }
@@ -264,6 +279,33 @@ impl BrowserServer {
         let v = browser::control_import(&what)
             .map_err(|e| ErrorData::internal_error(e, None))?;
         pretty(v)
+    }
+
+    #[tool(
+        description = "Announce or finish a named AI task on the browser's bottom task bar. action=start (optional title, default \"Agent 任务\") shows the bar with the title, \"Agent 正在控制\" and the 接管 / 终止任务 buttons; action=end hides it. Every other browser_* tool also keeps the bar alive while the task runs. If the user clicked 接管 or 终止任务, start is refused with user_takeover / task_stopped."
+    )]
+    async fn browser_task(&self, Parameters(p): Parameters<TaskParams>) -> Result<String, ErrorData> {
+        let op = p.action.trim().to_ascii_lowercase();
+        if op != "start" && op != "end" {
+            return Err(ErrorData::invalid_params("action must be start or end", None));
+        }
+        let title = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        if let Some(ack) = browser::control_task(&op, title) {
+            if ack.stopped {
+                return Err(ErrorData::invalid_request(browser::TASK_STOPPED_MSG.to_string(), None));
+            }
+            if ack.taken_over && op == "start" {
+                return Err(ErrorData::invalid_request(
+                    browser::USER_TAKEOVER_MSG.to_string(),
+                    None,
+                ));
+            }
+        }
+        pretty(serde_json::json!({
+            "ok": true,
+            "action": op,
+            "task": title.unwrap_or("Agent 任务"),
+        }))
     }
 
     #[tool(
