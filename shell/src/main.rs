@@ -22,6 +22,7 @@ mod bubble;
 mod downloads;
 mod history;
 mod import;
+mod overview_page;
 mod pill;
 mod perms;
 mod platform;
@@ -32,7 +33,7 @@ mod update;
 mod vault;
 
 use cef::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -41,19 +42,24 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Foundation::{POINT, RECT};
 #[cfg(windows)]
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON};
 #[cfg(windows)]
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowLongPtrW, GetCursorPos, MessageBoxW, SetWindowLongPtrW,
-    SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    GetForegroundWindow, GetWindowLongPtrW, GetCursorPos, GetWindowPlacement, GetWindowRect,
+    IsZoomed, MessageBoxW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, HTCAPTION, HWND_TOPMOST, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL, SW_MAXIMIZE, SW_RESTORE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPLACEMENT, WM_NCLBUTTONDOWN,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
@@ -307,6 +313,7 @@ struct UiHandles {
     overview_open: bool,
     toolbar: Panel,
     overview_panel: Panel,
+    overview_panel_layout: BoxLayout,
     overview_title: LabelButton,
     overview_refresh: LabelButton,
     overview_refresh_chip: Panel,
@@ -434,37 +441,128 @@ thread_local! {
     /// CEF handle of the main window (UI thread only): drives the custom min/max/close buttons.
     static MAIN_WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
 }
-/// Last draggable region sent to CEF (client-relative x, y, w, h); avoids redundant calls.
-static LAST_DRAG_RECT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-
-/// Mark the empty tab-bar strip as the drag area of the frameless window.
-fn sync_drag_regions() {
-    let info = UI.with(|cell| {
-        let borrow = cell.borrow();
-        let ui = borrow.as_ref()?;
-        let drag = &ui.drag_strip;
-        let win = drag.window()?;
-        let b = View::from(drag).bounds_in_screen();
-        let client = win.client_area_bounds_in_screen();
-        Some((win, b.x - client.x, b.y - client.y, b.width, b.height))
-    });
-    let Some((win, x, y, w, h)) = info else {
-        return;
-    };
-    if w <= 0 || h <= 0 {
-        return;
+/// Start a native window drag from the tab bar's empty strip. CEF's own draggable regions
+/// proved inert on the frameless Windows window, so the hover poller detects the press and
+/// hands the drag to the OS (`HTCAPTION`) — this also gives native snap and restore-on-drag.
+#[cfg(windows)]
+fn begin_window_drag() {
+    let Some(hwnd) = main_window_hwnd() else { return };
+    unsafe {
+        ReleaseCapture();
+        // lParam must be 0 here: WM_NCLBUTTONDOWN forwards it to WM_SYSCOMMAND / SC_MOVE, and a
+        // non-zero lParam makes DefWindowProc return without entering the move loop.
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
     }
-    let key = ((x as i64 & 0xFFFF) << 48) | ((y as i64 & 0xFFFF) << 32) | ((w as i64 & 0xFFFF) << 16) | (h as i64 & 0xFFFF);
-    if LAST_DRAG_RECT.swap(key, Ordering::Relaxed) == key {
-        return;
-    }
-    let regions = [DraggableRegion {
-        bounds: Rect { x, y, width: w, height: h },
-        draggable: 1,
-    }];
-    win.set_draggable_regions(Some(&regions));
-    dbg_ui!("[rmb-ui] drag region x={x} y={y} w={w} h={h}");
 }
+
+/// A press on the strip of a maximized window only becomes a drag after the pointer moves a
+/// few pixels: restore the window under the cursor and hand over to the native move loop.
+#[cfg(windows)]
+fn restore_and_drag() {
+    let Some(hwnd) = main_window_hwnd() else { return };
+    let mut pt = POINT::default();
+    unsafe {
+        GetCursorPos(&mut pt);
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc);
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut wp) != 0 {
+            let nw = (wp.rcNormalPosition.right - wp.rcNormalPosition.left).max(240);
+            let nh = (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top).max(160);
+            let max_w = (rc.right - rc.left).max(1);
+            let ratio = ((pt.x - rc.left) as f32 / max_w as f32).clamp(0.0, 1.0);
+            let new_x = pt.x - (nw as f32 * ratio).round() as i32;
+            let strip_off = (16.0 * pill::dpi_scale()).round() as i32;
+            let new_y = (pt.y - strip_off).max(rc.top + 4);
+            ShowWindow(hwnd, SW_RESTORE);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                new_x,
+                new_y,
+                nw,
+                nh,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            refresh_max_button();
+        }
+        begin_window_drag();
+    }
+}
+
+/// Main-window handle for native state queries / ShowWindow.
+#[cfg(windows)]
+fn main_window_hwnd() -> Option<windows_sys::Win32::Foundation::HWND> {
+    MAIN_WINDOW.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|w| w.window_handle().0 as isize as windows_sys::Win32::Foundation::HWND)
+    })
+}
+
+/// True when the DIP screen point lies on the empty strip of the tab bar.
+fn drag_strip_contains(x: i32, y: i32) -> bool {
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return false;
+        };
+        let b = View::from(&ui.drag_strip).bounds_in_screen();
+        b.width > 0 && b.height > 0 && x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
+    })
+}
+
+thread_local! {
+    /// Last press on the drag strip: a quick second press toggles maximize/restore.
+    static LAST_DRAG_PRESS: Cell<Option<(Instant, i32, i32)>> = const { Cell::new(None) };
+    /// A press on a maximized window's strip waiting for pointer movement before restoring.
+    static PENDING_RESTORE_DRAG: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+}
+
+fn toggle_maximize_restore() {
+    // Drive the native zoom state directly: CEF's Window::maximize() can no-op when called
+    // from a poller task while the mouse button is still held, whereas ShowWindow is reliable.
+    #[cfg(windows)]
+    if let Some(hwnd) = main_window_hwnd() {
+        unsafe {
+            let zoomed = IsZoomed(hwnd) != 0;
+            dbg_ui!("[rmb-drag] toggle zoomed={}", zoomed as i32);
+            ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+        }
+    }    refresh_max_button();
+}
+
+/// A press on the tab-bar drag strip: double-click toggles maximize, single press drags.
+#[cfg(windows)]
+fn handle_drag_strip_press(x: i32, y: i32) {
+    let dbl = LAST_DRAG_PRESS.with(|c| {
+        if let Some((t, px, py)) = c.get() {
+            if t.elapsed() < Duration::from_millis(450) && (px - x).abs() <= 6 && (py - y).abs() <= 6 {
+                return true;
+            }
+        }
+        false
+    });
+    dbg_ui!("[rmb-drag] press x={} y={} dbl={}", x, y, dbl);
+    if dbl {
+        LAST_DRAG_PRESS.with(|c| c.set(None));
+        PENDING_RESTORE_DRAG.with(|c| c.set(None));
+        toggle_maximize_restore();
+        return;
+    }
+    LAST_DRAG_PRESS.with(|c| c.set(Some((Instant::now(), x, y))));
+    let zoomed = main_window_hwnd().map(|h| unsafe { IsZoomed(h) != 0 }).unwrap_or(false);
+    if zoomed {
+        // Wait for movement: a plain click (or the first half of a double-click) must not
+        // restore the window; see the pending check in RmbHoverTask::execute.
+        PENDING_RESTORE_DRAG.with(|c| c.set(Some((x, y))));
+        return;
+    }
+    PENDING_RESTORE_DRAG.with(|c| c.set(None));
+    begin_window_drag();
+}
+
 /// Normalized profile data dir of this process (set in `main`); the control endpoint only
 /// accepts `/control/open` for the same profile so two profiles never cross-open URLs.
 static DATA_DIR: OnceLock<String> = OnceLock::new();
@@ -750,7 +848,21 @@ wrap_task! {
                 (-100_000, -100_000)
             };
             let pressed = self.pressed != 0;
+            let was_pressed = LAST_CURSOR.with(|c| c.get().2);
             LAST_CURSOR.with(|c| c.set((x, y, pressed)));
+            if pressed && !was_pressed && self.inside != 0 && drag_strip_contains(x, y) {
+                #[cfg(windows)]
+                handle_drag_strip_press(x, y);
+            }
+            if self.pressed == 0 {
+                PENDING_RESTORE_DRAG.with(|c| c.set(None));
+            } else if let Some((px, py)) = PENDING_RESTORE_DRAG.with(|c| c.get()) {
+                if (px - x).abs() >= 4 || (py - y).abs() >= 4 {
+                    PENDING_RESTORE_DRAG.with(|c| c.set(None));
+                    #[cfg(windows)]
+                    restore_and_drag();
+                }
+            }
             apply_hover(x, y, pressed, self.force != 0);
             if self.force != 0 {
                 // Window just gained foreground: re-apply tab colours now that views are painted.
@@ -760,7 +872,6 @@ wrap_task! {
                     }
                 });
             }
-            sync_drag_regions();
             update_space_preview(x, y, self.inside != 0);
         }
     }
@@ -1102,6 +1213,19 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             let what = query_param(query, "what").unwrap_or_default();
             let arg = query_param(query, "arg").unwrap_or_default();
             let mut task = RmbDevOpenTask::new(what, arg);
+            post_task(ThreadId::UI, Some(&mut task));
+            ("200 OK", "{\"ok\":true}".to_string())
+        }
+        // Debug-only: open / close / refresh the Space overview for automated checks.
+        ("POST", "/control/dev/overview") if debug_ui() => {
+            let op = query_param(query, "op").unwrap_or_default();
+            let action = match op.as_str() {
+                "close" => "close",
+                "refresh" => "refresh",
+                "diag" => "diag",
+                _ => "open",
+            };
+            let mut task = RmbOverviewActionTask::new(action.to_string());
             post_task(ThreadId::UI, Some(&mut task));
             ("200 OK", "{\"ok\":true}".to_string())
         }
@@ -3986,11 +4110,9 @@ fn set_space_overview(open: bool) {
         if open {
             ui.find_bar.set_visible(0);
             ui.bookmarks_bar.set_visible(0);
-            rebuild_space_overview(ui);
         }
         rebuild_tab_bar(ui);
         update_tab_styles(ui);
-        apply_overview_paints();
         true
     });
     if !changed {
@@ -3998,220 +4120,184 @@ fn set_space_overview(open: bool) {
     }
     if open {
         close_space_preview();
+        ensure_overview_page();
     } else {
         rebuild_bookmarks_bar_now();
+        focus_active_page();
     }
-    schedule_overview_repaint();
     refresh_hover_now();
-    schedule_main_hit_log();
     dbg_ui!("[rmb-space] overview open={open}");
 }
 
-/// Rebuild the card grid shown in Space overview (one bordered preview card per Space plus
-/// the "+" card that opens the 新建空间 dialog).
-fn rebuild_space_overview(ui: &mut UiHandles) {
-    clear_children(&ui.overview_panel);
-    OVERVIEW_PAINTS.with(|c| c.borrow_mut().clear());
-    paint_overview_view(View::from(&ui.overview_panel), 0xFF_F5F5_F6);
-    let snapshot: Vec<(usize, String, u32, usize, String)> = ui
-        .spaces
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let title = s
-                .tabs
-                .iter()
-                .find(|t| Some(t.id) == s.active_id)
-                .or_else(|| s.tabs.first())
-                .map(|t| t.title.clone())
-                .unwrap_or_else(|| "空空间".to_string());
-            (i, s.name.clone(), s.color, s.tabs.len(), title)
-        })
-        .collect();
-    let mut items: Vec<Panel> = Vec::new();
-    for (idx, name, color, tabs, title) in &snapshot {
-        if let Some(card) = make_overview_space_card(*idx, name, *color, *tabs, title) {
-            items.push(card);
-        }
-    }
-    if let Some(add) = make_overview_add_card() {
-        items.push(add);
-    }
-    // Two cards per row.
-    for chunk in items.chunks(2) {
-        let row = panel_create(None).expect("overview row");
-        row.set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 1,
-            between_child_spacing: 24,
-            cross_axis_alignment: AxisAlignment::START,
-            default_flex: 0,
-            ..Default::default()
-        }))
-        .expect("overview row layout");
-        for item in chunk {
-            let mut v = View::from(item);
-            row.add_child_view(Some(&mut v));
-        }
-        let mut rv = View::from(&row);
-        ui.overview_panel.add_child_view(Some(&mut rv));
-        paint_overview_view(rv, 0xFF_F5F5_F6);
-    }
-    apply_overview_paints();
-}
-
 thread_local! {
-    /// Every view created for the current overview build paired with its intended background.
-    /// CEF Views drops colours assigned before a view is attached/visible, and LabelButtons paint
-    /// an opaque themed fill over their parent panel, so the colours are re-applied at runtime
-    /// (after the overview becomes visible) and each view is invalidated.
-    static OVERVIEW_PAINTS: RefCell<Vec<(View, u32)>> = const { RefCell::new(Vec::new()) };
+    /// The embedded HTML view that renders the Space overview (built lazily on first open).
+    static OVERVIEW_VIEW: RefCell<Option<BrowserView>> = const { RefCell::new(None) };
 }
 
-fn paint_overview_view<V: Into<View>>(v: V, color: u32) {
-    let v: View = v.into();
-    v.set_background_color(color);
-    v.invalidate_layout();
-    OVERVIEW_PAINTS.with(|c| c.borrow_mut().push((v, color)));
+/// Snapshot of all Spaces for the overview page (active tab title / URL per Space).
+fn overview_snapshot() -> Vec<overview_page::OverviewSpace> {
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return Vec::new();
+        };
+        let current = ui.active_space;
+        ui.spaces
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let active_tab = s
+                    .active_id
+                    .and_then(|id| s.tabs.iter().find(|t| t.id == id))
+                    .or_else(|| s.tabs.first());
+                overview_page::OverviewSpace {
+                    name: s.name.clone(),
+                    color: s.color,
+                    tabs: s.tabs.len(),
+                    title: active_tab.map(|t| t.title.clone()).unwrap_or_default(),
+                    url: active_tab.map(|t| t.url.clone()).unwrap_or_default(),
+                    active: i == current,
+                }
+            })
+            .collect()
+    })
 }
 
-/// Re-apply every overview background colour and invalidate each view.
-fn apply_overview_paints() {
-    OVERVIEW_PAINTS.with(|c| {
-        for (v, color) in c.borrow().iter() {
-            v.set_background_color(*color);
-            v.invalidate_layout();
-        }
+fn overview_data_url() -> String {
+    let html = overview_page::render(&overview_snapshot());
+    format!(
+        "data:text/html;charset=utf-8;base64,{}",
+        B64.encode(html.as_bytes())
+    )
+}
+
+fn focus_active_page() {
+    let view = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|ui| ui.active_tab().map(|t| t.browser_view.clone()))
     });
+    if let Some(view) = view {
+        View::from(&view).request_focus();
+    }
+}
+
+/// Show the overview: create the embedded page view on first use, or reload it with a
+/// fresh snapshot of the Spaces every time the overview opens / refreshes.
+fn ensure_overview_page() {
+    let url = overview_data_url();
+    let existing = OVERVIEW_VIEW.with(|cell| cell.borrow().clone());
+    if let Some(view) = existing {
+        if let Some(frame) = view.browser().and_then(|b| b.main_frame()) {
+            frame.load_url(Some(&CefString::from(url.as_str())));
+            dbg_ui!("[rmb-overview] reload html data-url bytes={}", url.len());
+            return;
+        }
+    }
+    let context = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|ui| ui.spaces.first().and_then(|s| s.context.clone()))
+    });
+    let Some(view) = create_browser_view(&url, context.as_ref()) else {
+        dbg_ui!("[rmb-overview] create view failed");
+        return;
+    };
+    let attached = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return false;
+        };
+        let mut v = View::from(&view);
+        ui.overview_panel.add_child_view(Some(&mut v));
+        ui.overview_panel_layout.set_flex_for_view(Some(&mut v), 1);
+        ui.overview_panel.set_background_color(0xFF_F5F6_F9);
+        View::from(&ui.overview_panel).invalidate_layout();
+        let pb = View::from(&ui.overview_panel).bounds();
+        let vb = View::from(&view).bounds();
+        dbg_ui!(
+            "[rmb-overview] attached panel=({},{},{}x{}) view=({},{},{}x{})",
+            pb.x, pb.y, pb.width, pb.height, vb.x, vb.y, vb.width, vb.height
+        );
+        true
+    });
+    if attached {
+        OVERVIEW_VIEW.with(|cell| *cell.borrow_mut() = Some(view));
+        dbg_ui!("[rmb-overview] built html data-url bytes={}", url.len());
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(450));
+            let mut t = RmbOverviewActionTask::new("diag".to_string());
+            post_task(ThreadId::UI, Some(&mut t));
+        });
+    }
+}
+
+fn reload_overview_page() {
+    ensure_overview_page();
 }
 
 wrap_task! {
-    struct RmbOverviewPaintTask {}
+    struct RmbOverviewActionTask {
+        action: String,
+    }
     impl Task {
         fn execute(&self) {
-            UI.with(|cell| {
-                if let Some(ui) = cell.borrow().as_ref() {
-                    if ui.overview_open {
-                        apply_overview_paints();
+            dbg_ui!("[rmb-overview] action {}", self.action);
+            match self.action.as_str() {
+                "refresh" => reload_overview_page(),
+                "close" => set_space_overview(false),
+                "open" => set_space_overview(true),
+                "diag" => {
+                    UI.with(|cell| {
+                        let borrow = cell.borrow();
+                        let Some(ui) = borrow.as_ref() else { return };
+                        let pb = View::from(&ui.overview_panel).bounds();
+                        dbg_ui!("[rmb-overview] diag panel=({},{},{}x{}) visible={}", pb.x, pb.y, pb.width, pb.height, ui.overview_panel.is_visible());
+                        if let Some(v) = OVERVIEW_VIEW.with(|c| c.borrow().clone()) {
+                            let vb = View::from(&v).bounds();
+                            dbg_ui!("[rmb-overview] diag view=({},{},{}x{}) browser={}", vb.x, vb.y, vb.width, vb.height, v.browser().is_some());
+                        }
+                        for i in 0..ui.overview_panel.child_view_count() {
+                            if let Some(c) = ui.overview_panel.child_view_at(i as i32) {
+                                let b = c.bounds();
+                                dbg_ui!("[rmb-overview] diag child {i} =({},{},{}x{}) visible={}", b.x, b.y, b.width, b.height, c.is_visible());
+                            }
+                        }
+                        let db = View::from(&ui.drag_strip).bounds_in_screen();
+                        dbg_ui!(
+                            "[rmb-overview] diag drag_strip screen=({},{},{}x{}) inside(30)={}",
+                            db.x,
+                            db.y,
+                            db.width,
+                            db.height,
+                            drag_strip_contains(db.x + 30, db.y + db.height / 2)
+                        );
+                    });
+                }
+                "new" => {
+                    set_space_overview(false);
+                    open_space_dialog(SpaceDialogMode::New);
+                }
+                other => {
+                    if let Some(idx) = other
+                        .strip_prefix("space/")
+                        .and_then(|rest| rest.parse::<usize>().ok())
+                    {
+                        let exists = UI.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .map(|ui| idx < ui.spaces.len())
+                                .unwrap_or(false)
+                        });
+                        if exists {
+                            set_space_overview(false);
+                            switch_space_index(idx);
+                        }
                     }
                 }
-            });
+            }
         }
     }
-}
-
-/// Re-apply the overview colours shortly after it is shown (twice, to catch the first paint).
-fn schedule_overview_repaint() {
-    std::thread::spawn(|| {
-        for ms in [60u64, 220] {
-            std::thread::sleep(Duration::from_millis(ms));
-            let mut task = RmbOverviewPaintTask::new();
-            post_task(ThreadId::UI, Some(&mut task));
-        }
-    });
-}
-
-/// One Space card: a 1px full-bordered white preview (coloured preview area with the current
-/// page title) and the Space name below it, like ego's overview tiles.
-fn make_overview_space_card(
-    idx: usize,
-    name: &str,
-    color: u32,
-    tabs: usize,
-    title: &str,
-) -> Option<Panel> {
-    let mut delegate = RmbOverviewSpaceButton::new(idx);
-    let preview_text = if title == "空空间" {
-        format!("空空间 · {tabs} 个标签")
-    } else {
-        format!("{title}  ·  {tabs} 个标签")
-    };
-    let preview = label_button_create(Some(&mut delegate), Some(&CefString::from(preview_text.as_str())))?;
-    preview.set_font_list(Some(&CefString::from("Microsoft YaHei UI, 14px")));
-    preview.set_horizontal_alignment(HorizontalAlignment::CENTER);
-    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        preview.set_text_color(state, 0xFFFF_FFFF);
-    }
-    paint_overview_view(View::from(&preview), color);
-    let border = panel_create(None)?;
-    paint_overview_view(View::from(&border), COLOR_PANEL_BORDER);
-    border.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 0,
-        inside_border_horizontal_spacing: 1,
-        inside_border_vertical_spacing: 1,
-        inside_border_insets: Insets { top: 1, left: 1, bottom: 1, right: 1 },
-        cross_axis_alignment: AxisAlignment::STRETCH,
-        default_flex: 0,
-        ..Default::default()
-    }))?;
-    let mut pv = View::from(&preview);
-    border.add_child_view(Some(&mut pv));
-
-    let mut label_delegate = RmbOverviewCardLabel::new();
-    let label = label_button_create(Some(&mut label_delegate), Some(&CefString::from(name)))?;
-    label.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
-    paint_overview_view(View::from(&label), 0xFF_F5F5_F6);
-    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        label.set_text_color(state, COLOR_TEXT_INACTIVE);
-    }
-
-    let item = panel_create(None)?;
-    paint_overview_view(View::from(&item), 0xFF_F5F5_F6);
-    item.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 0,
-        between_child_spacing: 8,
-        cross_axis_alignment: AxisAlignment::START,
-        default_flex: 0,
-        ..Default::default()
-    }))?;
-    let mut bv = View::from(&border);
-    item.add_child_view(Some(&mut bv));
-    let mut lv = View::from(&label);
-    item.add_child_view(Some(&mut lv));
-    Some(item)
-}
-
-/// The "+" tile at the end of the overview: opens the 新建空间 dialog.
-fn make_overview_add_card() -> Option<Panel> {
-    let mut delegate = RmbOverviewAddButton::new();
-    let plus = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
-    plus.set_horizontal_alignment(HorizontalAlignment::CENTER);
-    set_icon(&plus, 0xE710, ICON_LIGHT, 24);
-    paint_overview_view(View::from(&plus), 0xFF_ECED_EF);
-    let border = panel_create(None)?;
-    paint_overview_view(View::from(&border), 0xFF_E1E3_E6);
-    border.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 0,
-        inside_border_horizontal_spacing: 1,
-        inside_border_vertical_spacing: 1,
-        inside_border_insets: Insets { top: 1, left: 1, bottom: 1, right: 1 },
-        cross_axis_alignment: AxisAlignment::STRETCH,
-        default_flex: 0,
-        ..Default::default()
-    }))?;
-    let mut pv = View::from(&plus);
-    border.add_child_view(Some(&mut pv));
-
-    let mut label_delegate = RmbOverviewCardLabel::new();
-    let label = label_button_create(Some(&mut label_delegate), Some(&CefString::from("新建空间")))?;
-    label.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
-    paint_overview_view(View::from(&label), 0xFF_F5F5_F6);
-    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        label.set_text_color(state, COLOR_TEXT_INACTIVE);
-    }
-    let item = panel_create(None)?;
-    paint_overview_view(View::from(&item), 0xFF_F5F5_F6);
-    item.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 0,
-        between_child_spacing: 8,
-        cross_axis_alignment: AxisAlignment::START,
-        default_flex: 0,
-        ..Default::default()
-    }))?;
-    let mut bv = View::from(&border);
-    item.add_child_view(Some(&mut bv));
-    let mut lv = View::from(&label);
-    item.add_child_view(Some(&mut lv));
-    Some(item)
 }
 
 // ---------------------------------------------------------------- Space hover preview card
@@ -4745,43 +4831,10 @@ wrap_window_delegate! {
 }
 
 wrap_button_delegate! {
-    struct RmbOverviewSpaceButton {
-        idx: usize,
-    }
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 430, height: 240 }
-        }
-    }
-    impl ButtonDelegate {
-        fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            dbg_ui!("[rmb-space] overview pick idx={}", self.idx);
-            switch_space_index(self.idx);
-            set_space_overview(false);
-        }
-    }
-}
-
-wrap_button_delegate! {
-    struct RmbOverviewAddButton {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 430, height: 240 }
-        }
-    }
-    impl ButtonDelegate {
-        fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            set_space_overview(false);
-            open_space_dialog(SpaceDialogMode::New);
-        }
-    }
-}
-
-wrap_button_delegate! {
     struct RmbOverviewTitleLabel {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 72, height: 28 }
+            Size { width: 92, height: 28 }
         }
     }
     impl ButtonDelegate {}
@@ -4798,16 +4851,6 @@ wrap_button_delegate! {
 }
 
 wrap_button_delegate! {
-    struct RmbOverviewCardLabel {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 432, height: 20 }
-        }
-    }
-    impl ButtonDelegate {}
-}
-
-wrap_button_delegate! {
     struct RmbOverviewRefreshButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
@@ -4816,14 +4859,8 @@ wrap_button_delegate! {
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            UI.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                if let Some(ui) = borrow.as_mut() {
-                    if ui.overview_open {
-                        rebuild_space_overview(ui);
-                    }
-                }
-            });
+            let mut task = RmbOverviewActionTask::new("refresh".to_string());
+            post_task(ThreadId::UI, Some(&mut task));
         }
     }
 }
@@ -4877,12 +4914,10 @@ wrap_button_delegate! {
 
 /// Update the maximize/restore glyph to match the current window state.
 fn refresh_max_button() {
-    let maximized = MAIN_WINDOW.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|w| w.is_maximized() != 0)
-            .unwrap_or(false)
-    });
+    #[cfg(windows)]
+    let maximized = main_window_hwnd().map(|h| unsafe { IsZoomed(h) != 0 }).unwrap_or(false);
+    #[cfg(not(windows))]
+    let maximized = false;
     UI.with(|cell| {
         if let Some(ui) = cell.borrow().as_ref() {
             let glyph = if maximized { 0xE923u32 } else { 0xE922u32 };
@@ -4903,16 +4938,7 @@ wrap_button_delegate! {
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            MAIN_WINDOW.with(|cell| {
-                if let Some(win) = cell.borrow().as_ref() {
-                    if win.is_maximized() != 0 {
-                        win.restore();
-                    } else {
-                        win.maximize();
-                    }
-                }
-            });
-            refresh_max_button();
+            toggle_maximize_restore();
         }
     }
 }
@@ -4921,7 +4947,7 @@ wrap_button_delegate! {
     struct RmbWinCloseButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 32, height: 32 }
+            Size { width: 36, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -9719,6 +9745,29 @@ wrap_request_handler! {
     struct RmbRequestHandler;
 
     impl RequestHandler {
+        /// Links inside the built-in Space overview page use `rmb-overview://…`; cancel the
+        /// navigation and run the matching UI action instead.
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: i32,
+            _is_redirect: i32,
+        ) -> i32 {
+            let Some(req) = request else {
+                return 0;
+            };
+            let url = CefString::from(&req.url()).to_string();
+            if let Some(rest) = url.strip_prefix("rmb-overview://") {
+                let action = rest.trim_end_matches('/').to_string();
+                let mut task = RmbOverviewActionTask::new(action);
+                post_task(ThreadId::UI, Some(&mut task));
+                return 1;
+            }
+            0
+        }
+
         /// Local devices (routers, NAS boxes, printers, intranet panels) almost always serve
         /// a self-signed certificate and many of them redirect their plain http page to
         /// https. Chromium's default is to stop on "Your connection is not private" with no
@@ -10003,6 +10052,19 @@ wrap_keyboard_handler! {
             };
             if ev.type_ != KeyEventType::KEYDOWN && ev.type_ != KeyEventType::RAWKEYDOWN {
                 return 0;
+            }
+            if ev.windows_key_code == 0x1B {
+                let overview = UI.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|ui| ui.overview_open)
+                        .unwrap_or(false)
+                });
+                if overview {
+                    let mut task = RmbOverviewActionTask::new("close".to_string());
+                    post_task(ThreadId::UI, Some(&mut task));
+                    return 1;
+                }
             }
             let mods = ev.modifiers;
             let ctrl = mods & 4 != 0;
@@ -10360,14 +10422,14 @@ wrap_browser_process_handler! {
             let hide_bm_button =
                 label_button_create(Some(&mut hide_bm_delegate), Some(&CefString::from("藏")))
                     .expect("create hide bookmarks button");
-            hide_bm_button.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
+            hide_bm_button.set_font_list(Some(&CefString::from(UI_FONT)));
             for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
                 hide_bm_button.set_text_color(state, COLOR_ICON);
             }
             hide_bm_button.set_text_color(ButtonState::HOVERED, COLOR_ICON_HOVER);
             let hide_bm_chip = make_bar_chip(
                 &hide_bm_button,
-                2,
+                5,
                 2,
                 COLOR_TAB_BAR,
                 COLOR_HOVER_NEUTRAL,
@@ -10427,14 +10489,14 @@ wrap_browser_process_handler! {
                 label_button_create(Some(&mut wclose_delegate), Some(&CefString::from("")))
                     .expect("create close button");
             win_close_button.set_tooltip_text(Some(&CefString::from("关闭")));
-            set_icon_states(&win_close_button, 0xE8BB, ICON_GRAY, ICON_RED, ICON_RED, 16);
+            set_icon_states(&win_close_button, 0xE8BB, ICON_GRAY, ICON_WHITE, ICON_WHITE, 16);
             let win_close_chip = make_bar_chip(
                 &win_close_button,
                 0,
                 0,
                 COLOR_TAB_BAR,
-                0xFFFC_E8E6,
-                0xFFF6_D5D2,
+                0xFFE8_1123,
+                0xFFC5_0F1F,
             )
             .expect("create close chip");
 
@@ -10452,7 +10514,7 @@ wrap_browser_process_handler! {
             let overview_title =
                 label_button_create(Some(&mut ov_title_delegate), Some(&CefString::from("1 Space")))
                     .expect("create overview title");
-            overview_title.set_font_list(Some(&CefString::from(UI_FONT)));
+            overview_title.set_font_list(Some(&CefString::from("Microsoft YaHei UI, Bold 13px")));
             overview_title.set_background_color(COLOR_TAB_BAR);
             for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
                 overview_title.set_text_color(state, COLOR_TEXT_ACTIVE);
@@ -10483,16 +10545,15 @@ wrap_browser_process_handler! {
             overview_spacer.set_background_color(COLOR_TAB_BAR);
 
             let overview_panel = panel_create(None).expect("create space overview panel");
-            overview_panel.set_background_color(0xFF_F5F5_F6);
-            overview_panel
+            overview_panel.set_background_color(0xFF_F5F6_F9);
+            let overview_panel_layout = overview_panel
                 .set_to_box_layout(Some(&BoxLayoutSettings {
-                    horizontal: 0,
-                    between_child_spacing: 24,
-                    inside_border_horizontal_spacing: 28,
-                    inside_border_vertical_spacing: 24,
-                    inside_border_insets: Insets { top: 24, left: 28, bottom: 24, right: 28 },
-                    cross_axis_alignment: AxisAlignment::CENTER,
-                    default_flex: 0,
+                    horizontal: 1,
+                    between_child_spacing: 0,
+                    inside_border_horizontal_spacing: 0,
+                    inside_border_vertical_spacing: 0,
+                    cross_axis_alignment: AxisAlignment::STRETCH,
+                    default_flex: 1,
                     ..Default::default()
                 }))
                 .expect("overview panel layout");
@@ -10622,6 +10683,7 @@ wrap_browser_process_handler! {
                     overview_open: false,
                     toolbar: toolbar.clone(),
                     overview_panel: overview_panel.clone(),
+                    overview_panel_layout,
                     overview_title: overview_title.clone(),
                     overview_refresh: overview_refresh.clone(),
                     overview_refresh_chip: overview_refresh_chip.clone(),
