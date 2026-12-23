@@ -29,6 +29,9 @@ for f in en-US.pak zh-CN.pak zh-TW.pak; do cp "$REL_DIR/locales/$f" "$PAYLOAD/lo
 cp "$REL_DIR/CREDITS.html" "$PAYLOAD/CREDITS.html"
 cp "$HERE/../LICENSE" "$PAYLOAD/LICENSE"
 cp "$HERE/../THIRD_PARTY_NOTICES.txt" "$PAYLOAD/THIRD_PARTY_NOTICES.txt"
+# Offline OCR runtime (RapidOCR-json + PP-OCRv4 models, ~30 MB): extracted next to rmb-shell.exe
+# as <install dir>\ocr\. The MCP server (browser_ocr) finds it there or at RMB_OCR_ENGINE.
+cp -r "$HERE/../ocr" "$PAYLOAD/ocr"
 
 export PATH="/d/AI/workbuddy/tools/msys64/mingw64/bin:$PATH"
 cd "$HERE"

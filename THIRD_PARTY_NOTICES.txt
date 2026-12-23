@@ -229,3 +229,22 @@ zerovec 0.11.9 — Unicode-3.0
 zerovec-derive 0.11.7 — Unicode-3.0
 zlib-rs 0.6.10 — Zlib
 zmij 1.0.23 — MIT
+
+4. 离线取字 OCR 引擎（随安装包 ocr/ 目录分发）
+------------------------------------------------
+
+本软件安装包的 ocr/ 目录随附离线文字识别组件，全部在本机运行、不联网：
+
+- RapidOCR-json v1.1.0 — MIT License，Copyright (c) 2023 hiroi-sora
+  https://github.com/hiroi-sora/RapidOCR-json
+  许可全文见 ocr/LICENSE-RapidOCR-json.txt（安装后在 <安装目录>\ocr\ 中）。
+- RapidOCR — Apache License 2.0，Copyright (c) RapidAI
+  https://github.com/RapidAI/RapidOCR
+- ONNX Runtime — MIT License，Copyright (c) Microsoft Corporation
+  https://github.com/microsoft/onnxruntime（已编译进 RapidOCR-json.exe）
+- PP-OCR 模型（ch_PP-OCRv3_det_infer、ch_ppocr_mobile_v2.0_cls_infer、
+  rec_ch_PP-OCRv4_infer、dict_chinese）— Apache License 2.0，
+  Copyright (c) PaddlePaddle Authors
+  https://github.com/PaddlePaddle/PaddleOCR
+
+以上组件未作修改，仅以独立可执行文件与模型文件形式随附。

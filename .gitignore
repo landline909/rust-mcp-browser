@@ -6,3 +6,5 @@
 *.pdb
 /shell/target
 /shell/dist
+/target-xwin
+/ocr/*.pdb

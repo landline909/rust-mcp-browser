@@ -1,5 +1,6 @@
 mod browser;
 mod cdp;
+mod ocr;
 
 use browser::{Action, BrowserSession, CookieOp, CookieSpec, NetCmd};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
@@ -110,6 +111,18 @@ struct ShotParams {
     path: Option<String>,
     /// Capture the full scrollable page instead of the viewport (default false).
     full_page: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct OcrParams {
+    /// OCR a local image file (PNG/JPG/BMP/WebP) instead of the active tab.
+    image: Option<String>,
+    /// OCR image bytes given as base64 (a `data:image/...;base64,` prefix is allowed).
+    image_base64: Option<String>,
+    /// When OCRing the active tab: capture the whole scrollable page (default false = visible viewport).
+    full_page: Option<bool>,
+    /// Include per-line bounding boxes and confidence scores in `lines` (default false).
+    include_boxes: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -333,6 +346,27 @@ impl BrowserServer {
     }
 
     #[tool(
+        description = "Offline OCR (取字): read text from an image with the bundled RapidOCR engine — no network, nothing leaves this PC. Use it for images, <canvas>/charts and CAPTCHA screenshots that browser_snapshot cannot read. Give `image` (local file path) or `image_base64` (a data: URL is fine); with neither it takes a screenshot of the active tab and OCRs it (full_page=true for the whole scrollable page). Returns { ok, source, engine, count, text (lines joined by newline), lines? (per-line text/score/box when include_boxes=true) }. Handles Chinese, English and digits."
+    )]
+    async fn browser_ocr(
+        &self,
+        Parameters(p): Parameters<OcrParams>,
+    ) -> Result<String, ErrorData> {
+        guard_takeover("browser_ocr")?;
+        let v = self
+            .session
+            .ocr(
+                p.image.as_deref(),
+                p.image_base64.as_deref(),
+                p.full_page.unwrap_or(false),
+                p.include_boxes.unwrap_or(false),
+            )
+            .await
+            .map_err(mcp_err)?;
+        pretty(v)
+    }
+
+    #[tool(
         description = "Manage tabs. op=list | new | switch | close. index selects the tab for switch/close; url is optional for new."
     )]
     async fn browser_tabs(
@@ -487,7 +521,7 @@ impl BrowserServer {
 impl ServerHandler for BrowserServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Local Chromium browser driven over CDP from Rust. Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_upload for file inputs, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_network for request blocking/mocking/headers/offline/logging, browser_import to pull bookmarks and saved passwords from other browsers installed on this PC, browser_eval for custom JS and browser_screenshot for visuals.",
+            "Local Chromium browser driven over CDP from Rust. Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_upload for file inputs, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_network for request blocking/mocking/headers/offline/logging, browser_import to pull bookmarks and saved passwords from other browsers installed on this PC, browser_eval for custom JS, browser_screenshot for visuals and browser_ocr for offline text recognition (images / canvas / CAPTCHA screenshots / page screenshots).",
         )
     }
 }

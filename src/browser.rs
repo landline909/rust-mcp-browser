@@ -1326,6 +1326,65 @@ impl BrowserSession {
         }))
     }
 
+    /// Offline OCR ("取字"): recognize text in a local image, base64 image bytes, or a
+    /// fresh screenshot of the active tab (viewport by default, whole page with full_page).
+    pub async fn ocr(
+        &self,
+        image: Option<&str>,
+        image_base64: Option<&str>,
+        full_page: bool,
+        include_boxes: bool,
+    ) -> Result<Value> {
+        let image = image.map(str::trim).filter(|s| !s.is_empty());
+        let image_base64 = image_base64.map(str::trim).filter(|s| !s.is_empty());
+        let (bytes, source) = if let Some(path) = image {
+            if image_base64.is_some() {
+                return Err(anyhow!("pass either image or image_base64, not both"));
+            }
+            let pb = PathBuf::from(path);
+            let b = std::fs::read(&pb).with_context(|| format!("read image {}", pb.display()))?;
+            (b, format!("file:{}", pb.display()))
+        } else if let Some(raw) = image_base64 {
+            // Accept a data: URL prefix (`data:image/png;base64,...`) as a convenience.
+            let payload = if raw.starts_with("data:") {
+                raw.split_once(',').map(|(_, rest)| rest).unwrap_or(raw)
+            } else {
+                raw
+            };
+            let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+            let b = base64::engine::general_purpose::STANDARD
+                .decode(cleaned)
+                .context("image_base64 is not valid base64")?;
+            (b, "base64".to_string())
+        } else {
+            let tab = self.active_tab().await?;
+            if let Some(d) = tab.open_dialog() {
+                return Err(dialog_open_error(&d));
+            }
+            let b = tab.screenshot_png(full_page).await?;
+            (
+                b,
+                if full_page { "full_page".to_string() } else { "viewport".to_string() },
+            )
+        };
+        let v = tokio::task::spawn_blocking(move || {
+            crate::ocr::recognize(&bytes, Duration::from_secs(45))
+        })
+        .await
+        .context("OCR task panicked")??;
+        let mut out = json!({
+            "ok": true,
+            "source": source,
+            "engine": v.get("engine").cloned().unwrap_or(Value::Null),
+            "count": v.get("count").cloned().unwrap_or(Value::Null),
+            "text": v.get("text").cloned().unwrap_or(Value::Null),
+        });
+        if include_boxes {
+            out["lines"] = v.get("lines").cloned().unwrap_or(Value::Null);
+        }
+        Ok(out)
+    }
+
     pub async fn act(&self, actions: &[Action]) -> Result<Value> {
         let tab = self.active_tab().await?;
         if let Some(d) = tab.open_dialog() {

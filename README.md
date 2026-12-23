@@ -2,7 +2,7 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-## 当前状态（0.6.2）
+## 当前状态（0.6.2 + 离线取字 browser_ocr）
 
 RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-browser`**，定位「无广告 · 无捆绑推荐 · 默认本地」。
 
@@ -46,6 +46,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 | `browser_act` | 按顺序执行步骤：`click`、`fill`、`scroll`、`wait`；`target` 用快照 `ref` 或 CSS 选择器 |
 | `browser_eval` | 在页面上下文执行 JS 表达式并返回 JSON 值 |
 | `browser_screenshot` | 截 PNG 存本地文件（可全页） |
+| `browser_ocr` | **离线取字**（0.7.0 起）：内置 RapidOCR 识别图片文字，不联网。`image`（本地图片路径）/ `image_base64`（可带 `data:` 前缀）/ 都不给则对当前标签截图识字（`full_page: true` 整页）；返回 `{ok, source, engine, count, text, lines?}`，`include_boxes: true` 时带每行 `text/score/box` |
 | `browser_tabs` | 标签页管理：`list` / `new` / `switch` / `close`；`list` 会自动纳入页面自己弹出的 `window.open` / `target=_blank` 新标签 |
 | `browser_key` | 发送键盘按键或直接输入文本：`key`（如 `Enter` / `Control+A` / `Shift+B` / `ArrowLeft` / `Backspace`，或单字符）、`text`（逐字符键入，支持换行/制表）、`repeat`、`delay_ms` |
 | `browser_cookies` | Cookie 管理：`list`（可按 `url` 过滤）、`set`（`name`+`value`，可带 `url`/`domain`/`path`/`secure`/`http_only`/`same_site`/`expires`；未给 `url`/`domain` 时用当前页面）、`delete`、`clear` |
@@ -57,6 +58,14 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 典型循环：`browser_open` → `browser_snapshot` → `browser_act`（用快照里的 ref）→ `browser_snapshot`。
 快照 ref 在下一次 `browser_snapshot` 之前保持有效；点击使用真实鼠标事件（CDP `Input`），填表用原生 value setter 并派发 `input`/`change`。
+
+### 离线取字 OCR（0.7.0 起）
+
+- **`browser_ocr`**：读网页上的图片 / `<canvas>` / 验证码截图 / 整页截图里的文字。引擎是随包分发的 **RapidOCR-json 1.1.0**（PP-OCRv4 ONNX 模型，中文 + 英文 + 数字），在 `ocr/` 目录里离线运行，不联网、不上传。
+- **参数**：`image`（本地图片路径）或 `image_base64`（可带 `data:image/png;base64,` 前缀）二选一；都不给就对当前标签页截图再识字（`full_page` 可选整页）；`include_boxes: true` 返回每行坐标与置信度。
+- **返回**：`{ ok, source: "viewport"|"full_page"|"file:…"|"base64", engine, count, text, lines? }`，`text` 为按行拼接的纯文本。
+- **引擎定位**：`RMB_OCR_ENGINE`（exe 或目录）→ 程序旁的 `ocr/`（安装后 `%LOCALAPPDATA%\Programs\RMB Browser\ocr`）→ 当前目录 / 仓库 `ocr/`。每次调用启动一次引擎（约 0.3 s 初始化 + 0.1 s 识别），超时 45 s；引擎缺失会明确报错提示修复安装。
+- **许可**：RapidOCR-json 为 MIT，RapidOCR / PP-OCR 模型为 Apache-2.0，ONNX Runtime 为 MIT，详见 `THIRD_PARTY_NOTICES.txt` 与 `ocr/LICENSE-RapidOCR-json.txt`。
 
 ### 对话框、下载与弹窗（P3）
 
