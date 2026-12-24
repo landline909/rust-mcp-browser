@@ -48,7 +48,7 @@ use base64::Engine as _;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{POINT, RECT};
 #[cfg(windows)]
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 #[cfg(windows)]
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
@@ -56,10 +56,10 @@ use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowLongPtrW, GetCursorPos, GetWindowPlacement, GetWindowRect,
-    IsZoomed, MessageBoxW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWL_EXSTYLE, HTCAPTION, HWND_TOPMOST, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
+    IsZoomed, MessageBoxW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, HWND_TOPMOST, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
     MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL, SW_MAXIMIZE, SW_RESTORE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPLACEMENT, WM_NCLBUTTONDOWN,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPLACEMENT,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
@@ -441,22 +441,77 @@ thread_local! {
     /// CEF handle of the main window (UI thread only): drives the custom min/max/close buttons.
     static MAIN_WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
 }
-/// Start a native window drag from the tab bar's empty strip. CEF's own draggable regions
-/// proved inert on the frameless Windows window, so the hover poller detects the press and
-/// hands the drag to the OS (`HTCAPTION`) — this also gives native snap and restore-on-drag.
+/// Cursor + window origin (physical screen px) captured when a title-strip drag starts.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct DragState {
+    cx: i32,
+    cy: i32,
+    wx: i32,
+    wy: i32,
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// Active title-strip drag: while the button is held, each poll tick moves the window by
+    /// the cursor delta from this anchor.
+    static WINDOW_DRAG: Cell<Option<DragState>> = const { Cell::new(None) };
+}
+
+/// Start following the cursor ourselves. Handing the drag to the OS via
+/// `WM_NCLBUTTONDOWN`/`HTCAPTION` does nothing for the CEF frameless window while it sits at
+/// the top-left corner `(0, 0)` (the default launch position) or at negative screen
+/// coordinates — which is exactly how the browser opens, so dragging appeared dead.
 #[cfg(windows)]
 fn begin_window_drag() {
     let Some(hwnd) = main_window_hwnd() else { return };
     unsafe {
-        ReleaseCapture();
-        // lParam must be 0 here: WM_NCLBUTTONDOWN forwards it to WM_SYSCOMMAND / SC_MOVE, and a
-        // non-zero lParam makes DefWindowProc return without entering the move loop.
-        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return;
+        }
+        WINDOW_DRAG.with(|c| {
+            c.set(Some(DragState {
+                cx: pt.x,
+                cy: pt.y,
+                wx: rc.left,
+                wy: rc.top,
+            }))
+        });
+        dbg_ui!("[rmb-drag] begin at ({},{})", rc.left, rc.top);
+    }
+}
+
+/// One poll tick while the button is held: move the window by the cursor delta.
+#[cfg(windows)]
+fn drive_window_drag() {
+    let Some(hwnd) = main_window_hwnd() else { return };
+    let Some(d) = WINDOW_DRAG.with(|c| c.get()) else { return };
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
+        let nx = d.wx + (pt.x - d.cx);
+        let ny = d.wy + (pt.y - d.cy);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            nx,
+            ny,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
 /// A press on the strip of a maximized window only becomes a drag after the pointer moves a
-/// few pixels: restore the window under the cursor and hand over to the native move loop.
+/// few pixels: restore the window under the cursor and start the cursor-driven drag.
 #[cfg(windows)]
 fn restore_and_drag() {
     let Some(hwnd) = main_window_hwnd() else { return };
@@ -548,6 +603,8 @@ fn handle_drag_strip_press(x: i32, y: i32) {
     if dbl {
         LAST_DRAG_PRESS.with(|c| c.set(None));
         PENDING_RESTORE_DRAG.with(|c| c.set(None));
+        #[cfg(windows)]
+        WINDOW_DRAG.with(|c| c.set(None));
         toggle_maximize_restore();
         return;
     }
@@ -856,12 +913,17 @@ wrap_task! {
             }
             if self.pressed == 0 {
                 PENDING_RESTORE_DRAG.with(|c| c.set(None));
+                #[cfg(windows)]
+                WINDOW_DRAG.with(|c| c.set(None));
             } else if let Some((px, py)) = PENDING_RESTORE_DRAG.with(|c| c.get()) {
                 if (px - x).abs() >= 4 || (py - y).abs() >= 4 {
                     PENDING_RESTORE_DRAG.with(|c| c.set(None));
                     #[cfg(windows)]
                     restore_and_drag();
                 }
+            } else {
+                #[cfg(windows)]
+                drive_window_drag();
             }
             apply_hover(x, y, pressed, self.force != 0);
             if self.force != 0 {
