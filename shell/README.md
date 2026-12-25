@@ -43,6 +43,32 @@ curl http://127.0.0.1:9222/json/version
 
 The MCP server can attach to it with `RMB_CDP_PORT=9222` (or a full `RMB_CDP_WS=ws://...` URL) instead of launching its own browser. Attach mode uses the raw CDP client in `src/cdp.rs` and drives CEF tabs end to end (navigate / snapshot / click / fill / eval / screenshot / tabs); the whole `tests/smoke.py` suite passes against `rmb-shell`. The MCP server never closes a browser it did not launch.
 
+## Headless screenshot (off-screen rendering)
+
+`rmb-shell.exe --headless [--headless=new] --screenshot=<out.png> [options] <url|--url=<url>>` renders one page with CEF's off-screen renderer — `Settings.windowless_rendering_enabled = 1`, `WindowInfo::set_as_windowless`, `RenderHandler::on_paint` (premultiplied BGRA buffer converted to unpremultiplied RGBA and composited over the requested background), `LoadHandler::on_load_end` — writes a PNG with the pure-Rust `png` crate and exits. No window is created; it never forwards to a running instance, never starts the control server / CDP port / hover poller, and never loads the browser UI. The `--headless` switch is stripped from the CEF command line (Chromium's own headless mode would otherwise suppress OSR painting).
+
+Options (aligned with Edge/Chrome headless):
+
+| Option | Behaviour |
+|---|---|
+| `--screenshot=<png>` | output path, required; parent directory must exist |
+| `--window-size=W,H` | viewport in pixels, default `1280,900`; DPR forced to 1 |
+| `--default-background-color=AARRGGBB` | background, default `FFFFFFFF`; `00000000` = transparent; others fill the opaque/semi-transparent colour |
+| `--user-data-dir=<dir>` | profile/cache directory; when omitted uses a private `%TEMP%\rmb-headless-<pid>` directory with an in-memory CEF cache and removes it before exiting (never touches the main `rmb-shell-data`) |
+| `--timeout-ms=<ms>` | total load + capture timeout, default `30000` |
+| `--virtual-time-budget=<ms>` | extra wait after the main frame loads before capture (not Chromium's virtual-time scheduler) |
+| `--url=<url>` / positional url | `http(s)://`, `file://`, `data:`, `rmb://` or a local file path (converted to a `file:///` URL with percent-encoding for Chinese characters / spaces) |
+| `--hide-scrollbars`, `--disable-gpu`, `--no-first-run`, `--no-default-browser-check`, `--use-mock-keychain`, `--password-store=basic`, `--disable-extensions` | accepted for compatibility (software rendering is always forced; unknown switches are ignored) |
+| `-h`, `--help` | print usage |
+
+Exit codes: `0` screenshot written, `1` general failure (load error, CEF init failure, write failure), `2` bad arguments, `3` timeout. Failures write a reason to stderr (best-effort; a GUI-subsystem process may have no stderr), never leave a partial PNG (the image is written to a `.tmp-<pid>` file and renamed), and clean up a temporary profile.
+
+```sh
+rmb-shell.exe --headless=new --disable-gpu --hide-scrollbars --default-background-color=00000000 \
+  --window-size=96,96 --timeout-ms=15000 --screenshot=out.png \
+  "file:///D:/project/render.html"
+```
+
 ## Build (Windows)
 
 CEF's Rust bindings need the C++ `libcef_dll_wrapper` (CMake + MSVC ABI). Requirements:

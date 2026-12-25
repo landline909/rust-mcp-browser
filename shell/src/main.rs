@@ -20,6 +20,7 @@ mod backup_ui;
 mod bookmarks;
 mod bubble;
 mod downloads;
+mod headless;
 mod history;
 mod import;
 mod overview_page;
@@ -11459,6 +11460,13 @@ fn main() {
         std::process::exit(if ret >= 0 { 0 } else { 1 });
     }
     assert_eq!(ret, -1, "CEF browser process initialization failed");
+
+    // Off-screen (headless) one-shot screenshot mode: never forwards to a running instance,
+    // never starts the control/CDP servers or the hover poller, creates no window.
+    if headless::requested() {
+        let code = headless::run(args.as_main_args());
+        std::process::exit(code);
+    }
 
     let debug_port = std::env::var("RMB_REMOTE_DEBUG_PORT")
         .ok()
