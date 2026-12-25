@@ -1900,8 +1900,9 @@ fn update_space_button(ui: &UiHandles) {
 /// Refresh the bookmarks-bar toggle (`藏` while the bar is visible, `显` while hidden).
 fn update_hide_bm_button(ui: &UiHandles) {
     let shown = settings_now().bookmarks_bar;
-    ui.hide_bm_button
-        .set_text(Some(&CefString::from(if shown { "藏" } else { "显" })));
+    // 精工图标代替「藏 / 显」文字：显示中 = 划线眼（点一下隐藏）；已隐藏 = 眼睛（点一下显示）
+    let glyph = if shown { 0xED1Au32 } else { 0xE7B3u32 };
+    set_icon_states(&ui.hide_bm_button, glyph, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
     ui.hide_bm_button.set_tooltip_text(Some(&CefString::from(
         if shown {
             "隐藏收藏栏"
@@ -1985,9 +1986,9 @@ fn update_tab_styles(ui: &UiHandles) {
             };
             for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
                 t.title_button.set_text_color(state, color);
-                t.close_button.set_text_color(state, color);
             }
-            t.close_button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+            let close_icon = if active { ICON_DARK } else { ICON_GRAY };
+            set_icon_states(&t.close_button, 0xE8BB, close_icon, ICON_DARK, ICON_DARK, 14);
         }
     }
 }
@@ -2115,6 +2116,34 @@ fn icon_png(glyph: u32, color: u32, size: u32) -> Option<&'static [u8]> {
         (0xE923, ICON_DARK, 16) => include_bytes!("icons/e923_1f1f1f_16.png"),
         (0xE710, ICON_LIGHT, 24) => include_bytes!("icons/e710_8a8f98_24.png"),
         (0xE774, ICON_GRAY, 12) => include_bytes!("icons/e774_5f6368_12.png"),
+        // --- 补齐「文字符号按钮」用的图标（V4 精工同套；键名沿用历史字形码）---
+        // 16 号键 = 44×44（22 逻辑 px）；14 号键 = 28×28（14 逻辑 px）；12 号键 = 24×24（12 逻辑 px）
+        (0xE8BB, ICON_DARK, 16) => include_bytes!("icons/e8bb_1f1f1f_16.png"),
+        (0xE70E, ICON_GRAY, 16) => include_bytes!("icons/e70e_5f6368_16.png"),
+        (0xE710, ICON_GRAY, 16) => include_bytes!("icons/e710_5f6368_16.png"),
+        (0xE710, ICON_DARK, 16) => include_bytes!("icons/e710_1f1f1f_16.png"),
+        (0xE7B3, ICON_GRAY, 16) => include_bytes!("icons/e7b3_5f6368_16.png"),
+        (0xE7B3, ICON_DARK, 16) => include_bytes!("icons/e7b3_1f1f1f_16.png"),
+        (0xED1A, ICON_GRAY, 16) => include_bytes!("icons/ed1a_5f6368_16.png"),
+        (0xED1A, ICON_DARK, 16) => include_bytes!("icons/ed1a_1f1f1f_16.png"),
+        (0xE70F, ICON_GRAY, 14) => include_bytes!("icons/e70f_5f6368_14.png"),
+        (0xE70F, ICON_DARK, 14) => include_bytes!("icons/e70f_1f1f1f_14.png"),
+        (0xE895, ICON_GRAY, 14) => include_bytes!("icons/e895_5f6368_14.png"),
+        (0xE895, ICON_DARK, 14) => include_bytes!("icons/e895_1f1f1f_14.png"),
+        (0xE8B7, ICON_GRAY, 14) => include_bytes!("icons/e8b7_5f6368_14.png"),
+        (0xE8B7, ICON_DARK, 14) => include_bytes!("icons/e8b7_1f1f1f_14.png"),
+        (0xE777, ICON_GRAY, 14) => include_bytes!("icons/e777_5f6368_14.png"),
+        (0xE777, ICON_DARK, 14) => include_bytes!("icons/e777_1f1f1f_14.png"),
+        (0xE715, ICON_GRAY, 14) => include_bytes!("icons/e715_5f6368_14.png"),
+        (0xE715, ICON_DARK, 14) => include_bytes!("icons/e715_1f1f1f_14.png"),
+        (0xE8BB, ICON_GRAY, 14) => include_bytes!("icons/e8bb_5f6368_14.png"),
+        (0xE8BB, ICON_DARK, 14) => include_bytes!("icons/e8bb_1f1f1f_14.png"),
+        (0xE70E, ICON_GRAY, 14) => include_bytes!("icons/e70e_5f6368_14.png"),
+        (0xE70E, ICON_DARK, 14) => include_bytes!("icons/e70e_1f1f1f_14.png"),
+        (0xE70D, ICON_GRAY, 14) => include_bytes!("icons/e70d_5f6368_14.png"),
+        (0xE70D, ICON_DARK, 14) => include_bytes!("icons/e70d_1f1f1f_14.png"),
+        (0xE8BB, ICON_GRAY, 12) => include_bytes!("icons/e8bb_5f6368_12.png"),
+        (0xE8BB, ICON_DARK, 12) => include_bytes!("icons/e8bb_1f1f1f_12.png"),
         _ => return None,
     })
 }
@@ -2184,12 +2213,9 @@ fn make_bookmark_chip(title: &str, url: &str) -> Option<Panel> {
 
     let mut remove_delegate = RmbBookmarkRemoveButton::new(url.to_string());
     let remove_button =
-        label_button_create(Some(&mut remove_delegate), Some(&CefString::from("×")))?;
+        label_button_create(Some(&mut remove_delegate), Some(&CefString::from("")))?;
     remove_button.set_tooltip_text(Some(&CefString::from("Remove bookmark")));
-    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        remove_button.set_text_color(state, COLOR_TEXT_INACTIVE);
-    }
-    remove_button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+    set_icon_states(&remove_button, 0xE8BB, ICON_GRAY, ICON_DARK, ICON_DARK, 12);
 
     let chip = panel_create(None)?;
     chip.set_background_color(COLOR_BOOKMARKS_BAR);
@@ -2273,7 +2299,8 @@ fn rebuild_bookmarks_bar_now() {
 /// Chip at the end of the bar that opens the bookmark manager (360-style editing).
 fn make_manager_chip() -> Option<Panel> {
     let mut delegate = RmbManagerOpenButton::new();
-    let button = label_button_create(Some(&mut delegate), Some(&CefString::from("✎ 管理收藏夹")))?;
+    let button = label_button_create(Some(&mut delegate), Some(&CefString::from("管理收藏夹")))?;
+    set_icon_states(&button, 0xE70F, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
     button.set_tooltip_text(Some(&CefString::from(
         "管理收藏夹：新建 / 重命名 / 编辑网址 / 移动到文件夹 / 删除",
     )));
@@ -2302,9 +2329,10 @@ fn make_manager_chip() -> Option<Panel> {
 /// Dropdown chip for a top-level Edge folder (e.g. `▾ 360收藏夹`); clicking opens a native menu
 /// with the folder's subfolders and bookmarks.
 fn make_folder_chip(folder: &str) -> Option<(Panel, MenuButton)> {
-    let label = format!("▾ {}", truncate_label(folder, 34));
+    let label = truncate_label(folder, 34);
     let mut delegate = RmbFolderMenuButton::new(folder.to_string());
     let button = menu_button_create(Some(&mut delegate), Some(&CefString::from(label.as_str())))?;
+    set_icon_states(&button, 0xE70D, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
     button.set_tooltip_text(Some(&CefString::from(
         format!("打开「{folder}」收藏夹（来自 Edge）").as_str(),
     )));
@@ -2332,7 +2360,8 @@ fn make_folder_chip(folder: &str) -> Option<(Panel, MenuButton)> {
 /// Chip at the end of the bar that re-reads Edge's favourites file on demand.
 fn make_sync_chip() -> Option<Panel> {
     let mut delegate = RmbSyncBookmarksButton::new();
-    let button = label_button_create(Some(&mut delegate), Some(&CefString::from("⟳ 同步收藏夹")))?;
+    let button = label_button_create(Some(&mut delegate), Some(&CefString::from("同步收藏夹")))?;
+    set_icon_states(&button, 0xE895, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
     button.set_tooltip_text(Some(&CefString::from(
         "重新从 Edge 同步收藏夹（本浏览器里添加的书签会保留）",
     )));
@@ -3033,29 +3062,33 @@ fn open_bookmark_manager(preset: BmPreset) {
     let mut new_bookmark_delegate = RmbBmNewBookmarkButton::new();
     let new_bookmark_button = label_button_create(
         Some(&mut new_bookmark_delegate),
-        Some(&CefString::from("＋ 新建书签")),
+        Some(&CefString::from("新建书签")),
     )
     .expect("bm new bookmark");
+    set_icon_states(&new_bookmark_button, 0xE710, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
     new_bookmark_button.set_tooltip_text(Some(&CefString::from("新建一条书签（可指定文件夹）")));
 
     let mut new_folder_delegate = RmbBmNewFolderButton::new();
     let new_folder_button = label_button_create(
         Some(&mut new_folder_delegate),
-        Some(&CefString::from("＋ 新建文件夹")),
+        Some(&CefString::from("新建文件夹")),
     )
     .expect("bm new folder");
+    set_icon_states(&new_folder_button, 0xE710, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
     new_folder_button.set_tooltip_text(Some(&CefString::from("新建一个文件夹")));
 
     let mut import_delegate = RmbBmImportButton::new();
     let import_button = label_button_create(
         Some(&mut import_delegate),
-        Some(&CefString::from("⇣ 导入其它浏览器")),
+        Some(&CefString::from("导入其它浏览器")),
     )
     .expect("bm import");
+    set_icon_states(&import_button, 0xE896, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
     import_button.set_tooltip_text(Some(&CefString::from(
         "从其它浏览器导入收藏和已存密码，只在本机完成",
     )));
     let backup_button = backup_ui::make_bm_backup_button().expect("bm backup button");
+    set_icon_states(&backup_button, 0xE715, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
 
     let list = panel_create(None).expect("bm list");
     list.set_background_color(0xFF_F7F8FA);
@@ -3911,12 +3944,10 @@ fn hist_add_row(list: &Panel, row: &HistRowView) {
         if let HistAction::OpenTab { tab_id, .. } = row.action {
             let mut close_delegate = RmbHistCloseButton::new(tab_id);
             if let Some(close_btn) =
-                label_button_create(Some(&mut close_delegate), Some(&CefString::from("×")))
+                label_button_create(Some(&mut close_delegate), Some(&CefString::from("")))
             {
                 close_btn.set_tooltip_text(Some(&CefString::from("关闭这个标签页")));
-                for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-                    close_btn.set_text_color(state, 0xFF_5F6368);
-                }
+                set_icon_states(&close_btn, 0xE8BB, ICON_GRAY, ICON_DARK, ICON_DARK, 12);
                 let mut v = View::from(&close_btn);
                 row_panel.add_child_view(Some(&mut v));
             }
@@ -5976,8 +6007,9 @@ fn make_tab_widgets(id: u64, title: &str, pinned: bool) -> Option<(Panel, LabelB
 
     let mut close_delegate = RmbTabCloseButton::new(id);
     let close_button =
-        label_button_create(Some(&mut close_delegate), Some(&CefString::from("×")))?;
+        label_button_create(Some(&mut close_delegate), Some(&CefString::from("")))?;
     close_button.set_tooltip_text(Some(&CefString::from("Close tab")));
+    set_icon_states(&close_button, 0xE8BB, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
     if pinned {
         close_button.set_visible(0);
     }
@@ -10197,6 +10229,7 @@ wrap_browser_process_handler! {
                 "检查更新（也可在标签栏 ▾ 菜单或设置里找到）",
             )));
             update_button.set_font_list(Some(&CefString::from(UI_FONT)));
+            set_icon_states(&update_button, 0xE777, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
             for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
                 update_button.set_text_color(state, COLOR_ICON);
             }
@@ -10285,13 +10318,10 @@ wrap_browser_process_handler! {
 
             let mut hide_bm_delegate = RmbHideBmButton::new();
             let hide_bm_button =
-                label_button_create(Some(&mut hide_bm_delegate), Some(&CefString::from("藏")))
+                label_button_create(Some(&mut hide_bm_delegate), Some(&CefString::from("")))
                     .expect("create hide bookmarks button");
-            hide_bm_button.set_font_list(Some(&CefString::from(UI_FONT)));
-            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-                hide_bm_button.set_text_color(state, COLOR_ICON);
-            }
-            hide_bm_button.set_text_color(ButtonState::HOVERED, COLOR_ICON_HOVER);
+            // 图标随状态在 update_hide_bm_button() 里设置（眼睛 / 划线眼）
+            set_icon_states(&hide_bm_button, 0xED1A, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
             let hide_bm_chip = make_bar_chip(
                 &hide_bm_button,
                 5,
@@ -10411,6 +10441,7 @@ wrap_browser_process_handler! {
             .expect("create overview update");
             overview_update.set_tooltip_text(Some(&CefString::from("检查更新（不用退出空间总览）")));
             overview_update.set_font_list(Some(&CefString::from(UI_FONT)));
+            set_icon_states(&overview_update, 0xE777, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
             for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
                 overview_update.set_text_color(state, COLOR_ICON);
             }
@@ -10468,14 +10499,11 @@ wrap_browser_process_handler! {
             let mut new_tab_delegate = RmbNewTabButton::new();
             let new_tab_button = label_button_create(
                 Some(&mut new_tab_delegate),
-                Some(&CefString::from("+")),
+                Some(&CefString::from("")),
             )
             .expect("create new tab button");
             new_tab_button.set_tooltip_text(Some(&CefString::from("新建标签页 (Ctrl+T)")));
-            new_tab_button.set_font_list(Some(&CefString::from(UI_FONT)));
-            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-                new_tab_button.set_text_color(state, COLOR_ICON_HOVER);
-            }
+            set_icon_states(&new_tab_button, 0xE710, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
 
             // --- bookmarks bar: one chip per bookmark, hidden while empty ---
             let bookmarks_bar = panel_create(None).expect("create bookmarks bar");
