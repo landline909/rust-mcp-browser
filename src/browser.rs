@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -64,6 +65,28 @@ fn query_encode(s: &str) -> String {
     out
 }
 
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Explicit `RMB_SHOW_WINDOW=1` restores the old visible-window behaviour (debugging / user
+/// opening a window on purpose). Default is quiet: reuse or launch rmb-shell without showing a
+/// window and falling back to a headless Edge/Chrome.
+fn show_window_mode() -> bool {
+    env_truthy("RMB_SHOW_WINDOW")
+}
+
+/// True when the fallback Edge/Chrome launch must be headless. `RMB_HEADLESS` keeps its old
+/// meaning (force headless); otherwise only `RMB_SHOW_WINDOW=1` opts into a visible window.
+fn headless_mode() -> bool {
+    env_truthy("RMB_HEADLESS") || !show_window_mode()
+}
+
+/// Control port of the rmb-shell this session attached to or launched (0 = none chosen yet).
+static ACTIVE_CONTROL_PORT: AtomicU16 = AtomicU16::new(0);
+
 fn control_port() -> Option<u16> {
     match std::env::var("RMB_CONTROL_PORT") {
         Ok(v) => match v.trim().parse::<u16>() {
@@ -71,14 +94,30 @@ fn control_port() -> Option<u16> {
             Ok(p) => Some(p),
             Err(_) => Some(9223),
         },
-        Err(_) => Some(9223),
+        Err(_) => {
+            // Only talk to the control endpoint of the rmb-shell this session actually
+            // attached to / launched; a headless Edge/Chrome fallback has none.
+            let active = ACTIVE_CONTROL_PORT.load(AtomicOrdering::Relaxed);
+            if active != 0 {
+                Some(active)
+            } else {
+                None
+            }
+        }
     }
 }
 
-/// Tiny blocking HTTP round-trip to rmb-shell's control endpoint (127.0.0.1 only).
-fn control_http(method: &str, path: &str) -> Option<Value> {
+/// CDP port parsed from a `ws://host:port/devtools/...` URL.
+fn ws_port(ws: &str) -> Option<u16> {
+    let rest = ws.split("://").nth(1)?;
+    let hostport = rest.split('/').next()?;
+    let (_, p) = hostport.rsplit_once(':')?;
+    p.parse().ok()
+}
+
+/// Tiny blocking HTTP round-trip to an rmb-shell control endpoint (127.0.0.1 only).
+fn control_http_on(port: u16, method: &str, path: &str) -> Option<Value> {
     use std::io::{Read, Write};
-    let port = control_port()?;
     let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
     stream.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
@@ -91,6 +130,31 @@ fn control_http(method: &str, path: &str) -> Option<Value> {
     stream.read_to_string(&mut buf).ok()?;
     let body = buf.split_once("\r\n\r\n")?.1;
     serde_json::from_str(body).ok()
+}
+
+fn control_http(method: &str, path: &str) -> Option<Value> {
+    control_http_on(control_port()?, method, path)
+}
+
+/// `GET /control/state` answered with rmb-shell's `{busy, takenOver, stopped, ...}` shape:
+/// the fingerprint that separates our CEF shell from an arbitrary Chrome/Edge debug port.
+fn is_rmb_shell_control(port: u16) -> bool {
+    match control_http_on(port, "GET", "/control/state") {
+        Some(v) => {
+            v.get("busy").map(|x| x.is_boolean()).unwrap_or(false)
+                && v.get("takenOver").map(|x| x.is_boolean()).unwrap_or(false)
+                && v.get("stopped").map(|x| x.is_boolean()).unwrap_or(false)
+        }
+        None => false,
+    }
+}
+
+/// Ask the attached rmb-shell to open `url` in a new tab in its own window (instead of
+/// `Target.createTarget`, which makes CEF pop a separate default browser window).
+pub fn control_open_url(url: &str) -> bool {
+    control_http("POST", &format!("/control/open?url={}", query_encode(url)))
+        .and_then(|v| v.get("ok").and_then(|x| x.as_bool()))
+        .unwrap_or(false)
 }
 
 /// Tell rmb-shell the AI is driving the browser now; returns the user's takeover / stop flags.
@@ -448,14 +512,42 @@ impl Tab {
     }
 }
 
+/// Create a tab on an attached rmb-shell. `Target.createTarget` on CEF opens a separate
+/// default browser window, so prefer the shell's own control endpoint (a real tab in its
+/// window) and learn the new target id by diffing `Target.getTargets`. Falls back to
+/// `Target.createTarget` for non-shell CDP endpoints.
+async fn create_attached_tab(client: &Arc<CdpClient>, url: &str) -> Result<RawTab> {
+    let before: Vec<String> = client.page_targets().await.unwrap_or_default();
+    if control_open_url(url) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut last_err: Option<anyhow::Error> = None;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            let Ok(targets) = client.page_targets().await else {
+                continue;
+            };
+            for tid in targets.iter().filter(|t| !before.contains(t)) {
+                match Attached::new(client.clone()).attach(tid).await {
+                    Ok(tab) => return Ok(tab),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+        return Err(anyhow!(
+            "rmb-shell opened a tab but its CDP target never became attachable{}",
+            last_err.map(|e| format!(": {e:#}")).unwrap_or_default()
+        ));
+    }
+    Attached::new(client.clone()).create_tab(url).await
+}
+
 async fn open_tab(st: &State, url: &str) -> Result<Tab> {
     let tab = if let Some(b) = &st.browser {
         let page = b.new_page(url).await.context("open new tab")?;
         ox_tab(page, st.net.clone()).await
     } else if let Some(c) = &st.raw {
         Tab::Raw(
-            Attached::new(c.clone())
-                .create_tab(url)
+            create_attached_tab(c, url)
                 .await
                 .context("open new tab")?,
         )
@@ -658,8 +750,13 @@ async fn attach_target() -> Result<Option<String>> {
 }
 
 async fn resolve_browser_ws(port: u16) -> Result<String> {
+    fetch_version_ws(port, Duration::from_secs(5), Duration::from_secs(3)).await
+}
+
+/// Fetch `/json/version` from a CDP port with caller-chosen timeouts (short for probing).
+async fn fetch_version_ws(port: u16, connect_timeout: Duration, read_timeout: Duration) -> Result<String> {
     let addr = format!("127.0.0.1:{port}");
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(&addr))
+    let mut stream = tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&addr))
         .await
         .map_err(|_| anyhow!("timed out connecting to CDP port {port}"))?
         .with_context(|| format!("connect to CDP port {port} (is rmb-shell running?)"))?;
@@ -669,7 +766,7 @@ async fn resolve_browser_ws(port: u16) -> Result<String> {
     stream.write_all(req.as_bytes()).await?;
     let mut buf = Vec::new();
     // Some embedded Chromium builds keep the HTTP connection open; do not wait forever.
-    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut buf)).await;
+    let _ = tokio::time::timeout(read_timeout, stream.read_to_end(&mut buf)).await;
     let text = String::from_utf8_lossy(&buf);
     let body = text
         .split_once("\r\n\r\n")
@@ -681,6 +778,45 @@ async fn resolve_browser_ws(port: u16) -> Result<String> {
         .and_then(|x| x.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow!("no webSocketDebuggerUrl from CDP port {port}"))
+}
+
+/// CDP ports to probe for an already running rmb-shell. Default 9222; an explicit list can be
+/// passed via `RMB_CDP_PROBE_PORTS=9222,9300` (also the starting point for a quiet launch).
+fn probe_ports() -> Vec<u16> {
+    if let Ok(v) = std::env::var("RMB_CDP_PROBE_PORTS") {
+        let list: Vec<u16> = v
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u16>().ok())
+            .filter(|p| *p != 0)
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    vec![9222]
+}
+
+/// Probe one CDP port and only accept it when the matching control endpoint answers like
+/// rmb-shell (so a random Chrome/Edge DevTools port is never mistaken for our shell).
+async fn probe_rmb_shell(port: u16) -> Option<(String, u16)> {
+    let ws = fetch_version_ws(port, Duration::from_millis(400), Duration::from_millis(800))
+        .await
+        .ok()?;
+    let mut control_candidates = Vec::new();
+    if let Some(next) = port.checked_add(1) {
+        if next != 0 {
+            control_candidates.push(next);
+        }
+    }
+    if port != 9222 {
+        control_candidates.push(9223);
+    }
+    for ctl in control_candidates {
+        if is_rmb_shell_control(ctl) {
+            return Some((ws, ctl));
+        }
+    }
+    None
 }
 
 struct KeySpec {
@@ -992,14 +1128,17 @@ pub enum CookieOp {
 
 fn find_browser() -> Result<PathBuf> {
     if let Ok(p) = std::env::var("RMB_BROWSER_PATH") {
-        let p = PathBuf::from(p.trim());
-        if p.is_file() {
-            return Ok(p);
+        let raw = p.trim();
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            if p.is_file() {
+                return Ok(p);
+            }
+            eprintln!(
+                "[rust-mcp-browser] warn: RMB_BROWSER_PATH does not point to a file: {}; looking for a system browser instead",
+                p.display()
+            );
         }
-        return Err(anyhow!(
-            "RMB_BROWSER_PATH does not point to a file: {}",
-            p.display()
-        ));
     }
     let candidates: Vec<PathBuf> = if cfg!(target_os = "windows") {
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
@@ -1046,6 +1185,123 @@ fn find_browser() -> Result<PathBuf> {
         .ok_or_else(|| {
             anyhow!("no Chromium-based browser found; set RMB_BROWSER_PATH to chrome/msedge/chromium")
         })
+}
+
+fn is_rmb_shell_name(p: &Path) -> bool {
+    p.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("rmb-shell"))
+        .unwrap_or(false)
+}
+
+/// Locate `rmb-shell.exe`: explicit `RMB_SHELL_PATH`, `RMB_BROWSER_PATH` when it names
+/// rmb-shell, Cargo/dev build outputs, or the installed RMB Browser. Among existing
+/// non-explicit candidates the newest file wins (a fresh dev build over an older install,
+/// and vice versa once the installed app is updated).
+fn find_rmb_shell() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("RMB_SHELL_PATH") {
+        let raw = p.trim();
+        if !raw.is_empty() {
+            let pb = PathBuf::from(raw);
+            if pb.is_file() {
+                return Some(pb);
+            }
+            eprintln!(
+                "[rust-mcp-browser] warn: RMB_SHELL_PATH does not point to a file: {}",
+                pb.display()
+            );
+        }
+    }
+    if let Ok(p) = std::env::var("RMB_BROWSER_PATH") {
+        let raw = p.trim();
+        if !raw.is_empty() {
+            let pb = PathBuf::from(raw);
+            if pb.is_file() && is_rmb_shell_name(&pb) {
+                return Some(pb);
+            }
+            // Explicit RMB_BROWSER_PATH that is not a usable rmb-shell (another browser, or a
+            // missing path): skip shell auto-discovery so the caller uses that browser or falls
+            // back to a headless system Chromium as instructed.
+            return None;
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if cfg!(target_os = "windows") {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(&local)
+                    .join("Programs")
+                    .join("RMB Browser")
+                    .join("rmb-shell.exe"),
+            );
+        }
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(pf) = std::env::var(var) {
+                candidates.push(PathBuf::from(&pf).join("RMB Browser").join("rmb-shell.exe"));
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..5 {
+            let Some(d) = dir else { break };
+            candidates.push(d.join("rmb-shell.exe"));
+            for rel in [
+                "shell/target/x86_64-pc-windows-msvc/release/rmb-shell.exe",
+                "shell/target/release/rmb-shell.exe",
+                "target/x86_64-pc-windows-msvc/release/rmb-shell.exe",
+            ] {
+                candidates.push(d.join(rel));
+            }
+            if let Some(parent) = d.parent() {
+                candidates.push(
+                    parent
+                        .join("tools")
+                        .join("cef-probe")
+                        .join("target")
+                        .join("x86_64-pc-windows-msvc")
+                        .join("release")
+                        .join("rmb-shell.exe"),
+                );
+            }
+            dir = d.parent().map(|p| p.to_path_buf());
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|p| p.is_file())
+        .max_by_key(|p| {
+            std::fs::metadata(p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(UNIX_EPOCH)
+        })
+}
+
+/// True when both `cdp` and `cdp + 1` (CDP + control, the rmb-shell convention) can be bound
+/// on 127.0.0.1 right now.
+fn shell_port_pair_free(cdp: u16) -> bool {
+    let Some(ctl) = cdp.checked_add(1) else {
+        return false;
+    };
+    let a = std::net::TcpListener::bind(("127.0.0.1", cdp));
+    let b = std::net::TcpListener::bind(("127.0.0.1", ctl));
+    matches!((a, b), (Ok(_), Ok(_)))
+}
+
+fn pick_shell_ports() -> Option<(u16, u16)> {
+    let start = probe_ports().into_iter().next().unwrap_or(9222).max(1024);
+    let mut p = start;
+    for _ in 0..300 {
+        if shell_port_pair_free(p) {
+            return Some((p, p + 1));
+        }
+        if p >= 65000 {
+            break;
+        }
+        p += 2;
+    }
+    None
 }
 
 fn normalize_url(input: &str) -> Result<String> {
@@ -1198,6 +1454,101 @@ impl BrowserSession {
         }
     }
 
+    /// Connect to an existing CDP endpoint (rmb-shell or fallback browser) and attach every
+    /// page target.
+    async fn attach_ws(&self, ws: String) -> Result<State> {
+        let client = CdpClient::connect_with_net(&ws, self.net.clone())
+            .await
+            .with_context(|| format!("attach to browser CDP at {ws}"))?;
+        eprintln!("[rust-mcp-browser] connected via CDP: {ws}");
+        let att = Attached::new(client.clone());
+        let mut tabs = Vec::new();
+        let target_ids = client.page_targets().await.context("list page targets")?;
+        for tid in &target_ids {
+            match att.attach(tid).await {
+                Ok(t) => tabs.push(Tab::Raw(t)),
+                Err(e) => eprintln!("[rust-mcp-browser] skip target {tid}: {e:#}"),
+            }
+        }
+        if tabs.is_empty() {
+            tabs.push(Tab::Raw(
+                create_attached_tab(&client, "about:blank")
+                    .await
+                    .context("open first tab")?,
+            ));
+        }
+        eprintln!(
+            "[rust-mcp-browser] attached to {ws} with {} tab(s)",
+            tabs.len()
+        );
+        Ok(State {
+            browser: None,
+            raw: Some(client),
+            handler_task: None,
+            tabs,
+            active: 0,
+            net: self.net.clone(),
+        })
+    }
+
+    /// Start our own rmb-shell on a free localhost port pair (CDP / control). With `hidden` it
+    /// gets `--hidden` so no window, taskbar button or focus change appears.
+    async fn launch_rmb_shell(&self, exe: &Path, hidden: bool) -> Result<(String, u16)> {
+        let (cdp, ctl) = pick_shell_ports()
+            .ok_or_else(|| anyhow!("no free localhost port pair for rmb-shell"))?;
+        let mut cmd = std::process::Command::new(exe);
+        if hidden {
+            cmd.arg("--hidden");
+        }
+        cmd.arg("--url=about:blank");
+        cmd.env("RMB_USER_DATA_DIR", &self.profile_dir);
+        cmd.env("RMB_REMOTE_DEBUG_PORT", cdp.to_string());
+        cmd.env("RMB_CONTROL_PORT", ctl.to_string());
+        // Empty RMB_UPDATE_URL disables the shell's startup update prompt (never pop a box).
+        cmd.env("RMB_UPDATE_URL", "");
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawn rmb-shell {}", exe.display()))?;
+        eprintln!(
+            "[rust-mcp-browser] starting rmb-shell{} pid {} on CDP {cdp} / control {ctl}: {}",
+            if hidden { " (hidden)" } else { "" },
+            child.id(),
+            exe.display()
+        );
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                return Err(anyhow!("rmb-shell did not open CDP port {cdp} within 25s"));
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(anyhow!(
+                    "rmb-shell exited early ({status}) before opening CDP port {cdp}"
+                ));
+            }
+            if let Ok(Ok(ws)) = tokio::time::timeout(
+                Duration::from_millis(700),
+                fetch_version_ws(cdp, Duration::from_millis(200), Duration::from_millis(400)),
+            )
+            .await
+            {
+                if is_rmb_shell_control(ctl) {
+                    eprintln!("[rust-mcp-browser] rmb-shell ready (pid {})", child.id());
+                    return Ok((ws, ctl));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+
     async fn ensure_started(&self) -> Result<()> {
         let mut guard = self.state.lock().await;
         if guard.is_some() {
@@ -1207,50 +1558,60 @@ impl BrowserSession {
         std::fs::create_dir_all(profile)
             .with_context(|| format!("create profile dir {}", profile.display()))?;
 
+        // 1) Explicit RMB_CDP_WS / RMB_CDP_PORT keeps its old priority.
         if let Some(ws) = attach_target().await? {
-            let client = CdpClient::connect_with_net(&ws, self.net.clone())
-                .await
-                .with_context(|| format!("attach to browser CDP at {ws}"))?;
-            eprintln!("[rust-mcp-browser] connected via CDP: {ws}");
-            let att = Attached::new(client.clone());
-            let mut tabs = Vec::new();
-            let target_ids = client.page_targets().await.context("list page targets")?;
-            for tid in &target_ids {
-                match att.attach(tid).await {
-                    Ok(t) => tabs.push(Tab::Raw(t)),
-                    Err(e) => eprintln!("[rust-mcp-browser] skip target {tid}: {e:#}"),
+            // If that CDP port is an rmb-shell (control at port+1 answers with its shape),
+            // remember the control endpoint so new tabs open in its own window.
+            if let Some(ctl) = ws_port(&ws).and_then(|p| p.checked_add(1)) {
+                if is_rmb_shell_control(ctl) {
+                    ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
                 }
             }
-            if tabs.is_empty() {
-                tabs.push(Tab::Raw(
-                    att.create_tab("about:blank").await.context("open first tab")?,
-                ));
-            }
-            eprintln!(
-                "[rust-mcp-browser] attached to {ws} with {} tab(s)",
-                tabs.len()
-            );
-            *guard = Some(State {
-                browser: None,
-                raw: Some(client),
-                handler_task: None,
-                tabs,
-                active: 0,
-                net: self.net.clone(),
-            });
+            *guard = Some(self.attach_ws(ws).await?);
             return Ok(());
         }
 
+        // 2) Quiet default: reuse an rmb-shell that is already running (main instance, or a
+        //    hidden instance another MCP session started). Verified via its control endpoint.
+        if !show_window_mode() {
+            for port in probe_ports() {
+                if let Some((ws, ctl)) = probe_rmb_shell(port).await {
+                    ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
+                    eprintln!(
+                        "[rust-mcp-browser] auto-attach rmb-shell on CDP port {port} (control {ctl})"
+                    );
+                    *guard = Some(self.attach_ws(ws).await?);
+                    return Ok(());
+                }
+            }
+        }
+
+        // 3) None running: start rmb-shell quietly (visible only with RMB_SHOW_WINDOW=1).
+        if let Some(exe) = find_rmb_shell() {
+            let hidden = !show_window_mode();
+            match self.launch_rmb_shell(&exe, hidden).await {
+                Ok((ws, ctl)) => {
+                    ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
+                    *guard = Some(self.attach_ws(ws).await?);
+                    return Ok(());
+                }
+                Err(e) => eprintln!(
+                    "[rust-mcp-browser] warn: could not start rmb-shell {}: {e:#}; falling back to a headless browser",
+                    exe.display()
+                ),
+            }
+        } else {
+            eprintln!("[rust-mcp-browser] rmb-shell not found; falling back to a headless browser");
+        }
+
+        // 4) Fallback: Edge/Chrome/Chromium, headless unless RMB_SHOW_WINDOW=1.
         let exe = find_browser()?;
         let mut builder = BrowserConfig::builder()
             .chrome_executable(&exe)
             .user_data_dir(profile)
             .window_size(1280, 900)
             .arg("--no-default-browser-check");
-        let headless = std::env::var("RMB_HEADLESS")
-            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-            .unwrap_or(false);
-        if !headless {
+        if !headless_mode() {
             builder = builder.with_head();
         }
         let config = builder
@@ -1637,7 +1998,11 @@ impl BrowserSession {
                 st.active = i;
                 let tab = st.tabs[i].clone();
                 drop(guard);
-                tab.bring_to_front().await;
+                // Only the explicit visible mode may raise a window; quiet/attach never calls
+                // Page.bringToFront (keeps the user's foreground window and focus untouched).
+                if show_window_mode() {
+                    tab.bring_to_front().await;
+                }
                 if let Some(d) = tab.open_dialog() {
                     return Ok(json!({ "tab": i, "url": Value::Null, "title": Value::Null, "dialog": d }));
                 }
