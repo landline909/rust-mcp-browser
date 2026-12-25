@@ -201,6 +201,8 @@ const TAB_MENU_MOVE_LEFT: i32 = 9105;
 const TAB_MENU_MOVE_RIGHT: i32 = 9106;
 const TAB_MENU_RESTORE: i32 = 9107;
 const TAB_MENU_NEW_WINDOW: i32 = 9108;
+const TAB_MENU_CHECK_UPDATE: i32 = 9109;
+const TAB_MENU_SETTINGS: i32 = 9110;
 
 /// Accent colours (ARGB, label, menu text) for Spaces — ego-style coloured dot + name.
 const SPACE_COLORS: [(u32, &str); 6] = [
@@ -317,6 +319,7 @@ struct UiHandles {
     overview_title: LabelButton,
     overview_refresh: LabelButton,
     overview_refresh_chip: Panel,
+    overview_update_chip: Panel,
     overview_spacer: LabelButton,
     /// True while the ego-style history & search panel is open.
     panel_open: bool,
@@ -1300,7 +1303,7 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             post_task(ThreadId::UI, Some(&mut task));
             ("200 OK", "{\"ok\":true}".to_string())
         }
-        // Debug-only: same as clicking 「检查更新…」 in the Space menu.
+        // Debug-only: same as clicking 「检查更新」 in the toolbar or tab menu.
         ("POST", "/control/dev/check-update") if debug_ui() => {
             start_manual_update_check();
             ("200 OK", "{\"ok\":true}".to_string())
@@ -2003,7 +2006,7 @@ const TAB_BAR_LEADING: i32 = 1;
 
 /// Rebuild the top bar (ego layout).
 /// Normal:  [mode ▾][tabs…][+][tab ▾][drag][藏][▦ Space][—][□][×]
-/// Overview:[spacer]["N Space"][⟳][drag][▦ Space][—][□][×]  (no tabs / address bar)
+/// Overview:[spacer]["N Space"][⟳][检查更新][drag][▦ Space][—][□][×]  (no tabs / address bar)
 fn rebuild_tab_bar(ui: &mut UiHandles) {
     clear_children(&ui.tab_bar);
     if ui.overview_open {
@@ -2016,6 +2019,8 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
         ui.tab_bar.add_child_view(Some(&mut title));
         let mut refresh = View::from(&ui.overview_refresh_chip);
         ui.tab_bar.add_child_view(Some(&mut refresh));
+        let mut update = View::from(&ui.overview_update_chip);
+        ui.tab_bar.add_child_view(Some(&mut update));
         let mut drag = View::from(&ui.drag_strip);
         ui.tab_bar.add_child_view(Some(&mut drag));
         ui.tab_bar_layout.set_flex_for_view(Some(&mut drag), 8);
@@ -4338,7 +4343,7 @@ wrap_task! {
                 }
                 "new" => {
                     set_space_overview(false);
-                    open_space_dialog(SpaceDialogMode::New);
+                    open_space_dialog();
                 }
                 other => {
                     if let Some(idx) = other
@@ -4928,6 +4933,20 @@ wrap_button_delegate! {
 }
 
 wrap_button_delegate! {
+    struct RmbOverviewUpdateButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 72, height: 28 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            start_manual_update_check();
+        }
+    }
+}
+
+wrap_button_delegate! {
     struct RmbHideBmButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
@@ -5176,189 +5195,12 @@ wrap_window_delegate! {
     }
 }
 
-const SPACE_MENU_BASE: i32 = 200; // ids 201..= are "switch to Space at index id-201"
-const SPACE_MENU_NEW: i32 = 250;
-const SPACE_MENU_RENAME: i32 = 251;
-const SPACE_MENU_DELETE: i32 = 252;
-const SPACE_MENU_CHECK_UPDATE: i32 = 253;
-const SPACE_MENU_COLOR_BASE: i32 = 260; // + preset colour index (0..6)
-const SPACE_MENU_SETTINGS: i32 = 270;
-const SPACE_MENU_HISTORY_PAGE: i32 = 271;
-const SPACE_MENU_DOWNLOADS: i32 = 272;
-const SPACE_MENU_NEW_WINDOW: i32 = 273;
-const SPACE_MENU_RESTORE_TAB: i32 = 274;
-const SPACE_MENU_BM_EXPORT: i32 = 275;
-const SPACE_MENU_BM_IMPORT: i32 = 276;
-const SPACE_MENU_FIND: i32 = 277;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SpaceDialogMode {
-    New,
-    Rename(u64),
-}
-
 struct SpaceDialogUi {
     window: Option<Window>,
-    mode: SpaceDialogMode,
     name: Textfield,
     preview: LabelButton,
     status: LabelButton,
     pending_color: u32,
-}
-
-fn open_space_menu(menu_button: Option<&mut MenuButton>, _screen_point: Option<&Point>) {
-    let Some(button) = menu_button else {
-        return;
-    };
-    let Some((snapshot, active)) = UI.with(|cell| {
-        let borrow = cell.borrow();
-        let ui = borrow.as_ref()?;
-        let snap: Vec<(usize, String, usize)> = ui
-            .spaces
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i, s.name.clone(), s.tabs.len()))
-            .collect();
-        Some((snap, ui.active_space))
-    }) else {
-        return;
-    };
-    let mut delegate = RmbSpaceMenuDelegate::new();
-    let Some(mut model) = menu_model_create(Some(&mut delegate)) else {
-        return;
-    };
-    let keep = Rc::new(RefCell::new(Vec::<MenuModel>::new()));
-    for (idx, name, tabs) in &snapshot {
-        if *idx - active.min(*idx) > 40 {
-            continue;
-        }
-        let label = if *idx == active {
-            format!("✓  ● {name}  （{tabs} 个标签）")
-        } else {
-            format!("     ● {name}  （{tabs} 个标签）")
-        };
-        model.add_item(SPACE_MENU_BASE + 1 + *idx as i32, Some(&CefString::from(label.as_str())));
-    }
-    model.add_separator();
-    model.add_item(SPACE_MENU_NEW, Some(&CefString::from("＋ 新建空间…")));
-    model.add_item(SPACE_MENU_RENAME, Some(&CefString::from("✎ 重命名当前空间…")));
-    if let Some(sub) = model.add_sub_menu(0, Some(&CefString::from("🎨 空间颜色"))) {
-        for (ci, (_, cname)) in SPACE_COLORS.iter().enumerate() {
-            sub.add_item(
-                SPACE_MENU_COLOR_BASE + ci as i32,
-                Some(&CefString::from(format!("● {cname}").as_str())),
-            );
-        }
-        keep.borrow_mut().push(sub.clone());
-    }
-    if snapshot.len() > 1 {
-        model.add_item(SPACE_MENU_DELETE, Some(&CefString::from("🗑 删除当前空间")));
-    }
-    model.add_separator();
-    model.add_item(SPACE_MENU_CHECK_UPDATE, Some(&CefString::from("⟳ 检查更新…")));
-    model.add_item(SPACE_MENU_SETTINGS, Some(&CefString::from("⚙ 设置…")));
-    model.add_separator();
-    model.add_item(SPACE_MENU_HISTORY_PAGE, Some(&CefString::from("🕘 历史记录… (Ctrl+H)")));
-    model.add_item(SPACE_MENU_DOWNLOADS, Some(&CefString::from("⇩ 下载内容… (Ctrl+J)")));
-    model.add_item(SPACE_MENU_NEW_WINDOW, Some(&CefString::from("新窗口 (Ctrl+N)")));
-    model.add_item(SPACE_MENU_RESTORE_TAB, Some(&CefString::from("↩ 恢复关闭的标签页 (Ctrl+Shift+T)")));
-    model.add_item(SPACE_MENU_FIND, Some(&CefString::from("🔍 在页面中查找… (Ctrl+F)")));
-    model.add_separator();
-    model.add_item(SPACE_MENU_BM_EXPORT, Some(&CefString::from("⤓ 导出书签为 HTML…")));
-    model.add_item(SPACE_MENU_BM_IMPORT, Some(&CefString::from("⤒ 从 HTML 导入书签…")));
-    keep.borrow_mut().push(model.clone());
-    MENU_KEEP.with(|cell| {
-        *cell.borrow_mut() = std::mem::take(&mut *keep.borrow_mut());
-    });
-    let bounds = View::from(&*button).bounds_in_screen();
-    let anchor = Point {
-        x: bounds.x,
-        y: bounds.y + bounds.height + 2,
-    };
-    dbg_ui!(
-        "[rmb-space] open menu spaces={} active={} anchor=({},{})",
-        snapshot.len(),
-        active,
-        anchor.x,
-        anchor.y
-    );
-    button.show_menu(Some(&mut model), Some(&anchor), MenuAnchorPosition::TOPLEFT);
-}
-
-wrap_menu_model_delegate! {
-    struct RmbSpaceMenuDelegate {}
-    impl MenuModelDelegate {
-        fn execute_command(
-            &self,
-            _menu_model: Option<&mut MenuModel>,
-            command_id: i32,
-            _event_flags: EventFlags,
-        ) {
-            dbg_ui!("[rmb-space] menu command={command_id}");
-            match command_id {
-                SPACE_MENU_NEW => open_space_dialog(SpaceDialogMode::New),
-                SPACE_MENU_RENAME => {
-                    let id = UI.with(|cell| {
-                        cell.borrow()
-                            .as_ref()
-                            .and_then(|ui| ui.active_space_ref().map(|s| s.id))
-                    });
-                    if let Some(id) = id {
-                        open_space_dialog(SpaceDialogMode::Rename(id));
-                    }
-                }
-                SPACE_MENU_DELETE => {
-                    let mut task = RmbRemoveSpaceTask::new();
-                    post_task(ThreadId::UI, Some(&mut task));
-                }
-                SPACE_MENU_CHECK_UPDATE => start_manual_update_check(),
-                SPACE_MENU_SETTINGS => ui_windows::open_settings_window(),
-                SPACE_MENU_HISTORY_PAGE => ui_windows::open_history_window(),
-                SPACE_MENU_DOWNLOADS => ui_windows::open_downloads_window(),
-                SPACE_MENU_NEW_WINDOW => open_extra_window("about:blank"),
-                SPACE_MENU_RESTORE_TAB => restore_closed_tab(),
-                SPACE_MENU_FIND => ui_windows::open_find_bar(),
-                SPACE_MENU_BM_EXPORT => export_bookmarks_html(),
-                SPACE_MENU_BM_IMPORT => import_bookmarks_html(),
-                id if id >= SPACE_MENU_COLOR_BASE && id < SPACE_MENU_COLOR_BASE + SPACE_COLORS.len() as i32 => {
-                    set_active_space_color((id - SPACE_MENU_COLOR_BASE) as usize);
-                }
-                id if id > SPACE_MENU_BASE && id < SPACE_MENU_NEW => {
-                    switch_space_index((id - SPACE_MENU_BASE - 1) as usize);
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-wrap_menu_button_delegate! {
-    struct RmbSpaceMenuButton {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 44, height: 24 }
-        }
-    }
-    impl ButtonDelegate {}
-    impl MenuButtonDelegate {
-        fn on_menu_button_pressed(
-            &self,
-            menu_button: Option<&mut MenuButton>,
-            screen_point: Option<&Point>,
-            _button_pressed_lock: Option<&mut MenuButtonPressedLock>,
-        ) {
-            open_space_menu(menu_button, screen_point);
-        }
-    }
-}
-
-wrap_task! {
-    struct RmbRemoveSpaceTask {}
-    impl Task {
-        fn execute(&self) {
-            remove_active_space_now();
-        }
-    }
 }
 
 wrap_task! {
@@ -5498,7 +5340,7 @@ fn space_dialog_pick_color(idx: usize) {
     });
 }
 
-fn open_space_dialog(mode: SpaceDialogMode) {
+fn open_space_dialog() {
     // Pre-fill values from the current state of the Spaces.
     let (name_text, color, next_name) = UI.with(|cell| {
         let borrow = cell.borrow();
@@ -5506,18 +5348,8 @@ fn open_space_dialog(mode: SpaceDialogMode) {
             return (String::new(), SPACE_COLORS[0].0, "Space 1".to_string());
         };
         let next_name = format!("Space {}", ui.next_space_id + 1);
-        match mode {
-            SpaceDialogMode::New => {
-                let color = SPACE_COLORS[ui.spaces.len() % SPACE_COLORS.len()].0;
-                (next_name.clone(), color, next_name)
-            }
-            SpaceDialogMode::Rename(id) => ui
-                .spaces
-                .iter()
-                .find(|s| s.id == id)
-                .map(|s| (s.name.clone(), s.color, next_name.clone()))
-                .unwrap_or((next_name.clone(), SPACE_COLORS[0].0, next_name)),
-        }
+        let color = SPACE_COLORS[ui.spaces.len() % SPACE_COLORS.len()].0;
+        (next_name.clone(), color, next_name)
     });
 
     let existing = SPACE_DIALOG.with(|cell| cell.borrow().as_ref().map(|u| u.window.clone()));
@@ -5525,18 +5357,13 @@ fn open_space_dialog(mode: SpaceDialogMode) {
         if win.is_closed() == 0 {
             SPACE_DIALOG.with(|cell| {
                 if let Some(ui) = cell.borrow_mut().as_mut() {
-                    ui.mode = mode;
                     ui.name.set_text(Some(&CefString::from(name_text.as_str())));
                     ui.pending_color = color;
                     space_dialog_set_preview(ui);
                     set_label_text(&ui.status, "");
                 }
             });
-            let title = match mode {
-                SpaceDialogMode::New => "新建空间",
-                SpaceDialogMode::Rename(_) => "重命名空间",
-            };
-            win.set_title(Some(&CefString::from(title)));
+            win.set_title(Some(&CefString::from("新建空间")));
             win.show();
             win.activate();
             SPACE_DIALOG.with(|cell| {
@@ -5657,7 +5484,6 @@ fn open_space_dialog(mode: SpaceDialogMode) {
     SPACE_DIALOG.with(|cell| {
         *cell.borrow_mut() = Some(SpaceDialogUi {
             window: None,
-            mode,
             name: name_field.clone(),
             preview: preview.clone(),
             status: status.clone(),
@@ -5671,17 +5497,13 @@ fn open_space_dialog(mode: SpaceDialogMode) {
     let mut delegate = RmbSpaceDialogWindowDelegate::new(RefCell::new(Some(root)));
     let win = window_create_top_level(Some(&mut delegate));
     if let Some(w) = win {
-        let title = match mode {
-            SpaceDialogMode::New => "新建空间",
-            SpaceDialogMode::Rename(_) => "重命名空间",
-        };
-        w.set_title(Some(&CefString::from(title)));
+        w.set_title(Some(&CefString::from("新建空间")));
         SPACE_DIALOG.with(|cell| {
             if let Some(ui) = cell.borrow_mut().as_mut() {
                 ui.window = Some(w.clone());
             }
         });
-        dbg_ui!("[rmb-space] dialog opened mode={:?}", mode);
+        dbg_ui!("[rmb-space] dialog opened");
     }
 }
 
@@ -5694,28 +5516,6 @@ fn space_dialog_close_now() {
     }
 }
 
-/// Recolour the active Space (menu "🎨 空间颜色" → swatch) and persist it.
-fn set_active_space_color(ci: usize) {
-    let Some((color, cname)) = SPACE_COLORS.get(ci) else {
-        return;
-    };
-    UI.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(ui) = borrow.as_mut() else {
-            return;
-        };
-        let idx = ui.active_space.min(ui.spaces.len().saturating_sub(1));
-        let Some(space) = ui.spaces.get_mut(idx) else {
-            return;
-        };
-        space.color = *color;
-        let name = space.name.clone();
-        save_spaces(ui);
-        update_space_button(ui);
-        dbg_ui!("[rmb-space] colour {cname} for space {name}");
-    });
-}
-
 fn space_dialog_set_status(text: &str) {    SPACE_DIALOG.with(|cell| {
         if let Some(ui) = cell.borrow().as_ref() {
             set_label_text(&ui.status, text);
@@ -5724,11 +5524,10 @@ fn space_dialog_set_status(text: &str) {    SPACE_DIALOG.with(|cell| {
 }
 
 fn space_dialog_save() {
-    let Some((mode, name, color)) = SPACE_DIALOG.with(|cell| {
+    let Some((name, color)) = SPACE_DIALOG.with(|cell| {
         let borrow = cell.borrow();
         let ui = borrow.as_ref()?;
         Some((
-            ui.mode,
             CefString::from(&ui.name.text()).to_string(),
             ui.pending_color,
         ))
@@ -5744,35 +5543,9 @@ fn space_dialog_save() {
         space_dialog_set_status("⚠ 名称太长了，最多 24 个字");
         return;
     }
-    match mode {
-        SpaceDialogMode::New => {
-            let mut task = RmbAddSpaceNamedTask::new(name, color);
-            post_task(ThreadId::UI, Some(&mut task));
-            space_dialog_close_now();
-        }
-        SpaceDialogMode::Rename(id) => {
-            let ok = UI.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let Some(ui) = borrow.as_mut() else {
-                    return false;
-                };
-                let Some(space) = ui.spaces.iter_mut().find(|s| s.id == id) else {
-                    return false;
-                };
-                space.name = name;
-                space.color = color;
-                save_spaces(ui);
-                update_space_button(ui);
-                true
-            });
-            if ok {
-                dbg_ui!("[rmb-space] renamed space id={id}");
-                space_dialog_close_now();
-            } else {
-                space_dialog_set_status("⚠ 空间不存在（可能已被删除）");
-            }
-        }
-    }
+    let mut task = RmbAddSpaceNamedTask::new(name, color);
+    post_task(ThreadId::UI, Some(&mut task));
+    space_dialog_close_now();
 }
 
 wrap_window_delegate! {
@@ -6687,6 +6460,9 @@ fn open_tab_menu(menu_button: Option<&mut MenuButton>, screen_point: Option<&Poi
         model.add_item(TAB_MENU_RESTORE, Some(&CefString::from("↩ 恢复关闭的标签页 (Ctrl+Shift+T)")));
     }
     model.add_item(TAB_MENU_NEW_WINDOW, Some(&CefString::from("新窗口 (Ctrl+N)")));
+    model.add_separator();
+    model.add_item(TAB_MENU_CHECK_UPDATE, Some(&CefString::from("⟳ 检查更新…")));
+    model.add_item(TAB_MENU_SETTINGS, Some(&CefString::from("⚙ 设置…")));
     MENU_KEEP.with(|cell| *cell.borrow_mut() = vec![model.clone()]);
     let bounds = View::from(&*button).bounds_in_screen();
     let anchor = screen_point
@@ -6766,6 +6542,15 @@ fn refresh_tab_pin_widgets(tab: &mut TabEntry) {
 }
 
 fn tab_menu_do(action: i32) {
+    // App-wide entries work even when the space has no active tab.
+    if action == TAB_MENU_CHECK_UPDATE {
+        start_manual_update_check();
+        return;
+    }
+    if action == TAB_MENU_SETTINGS {
+        ui_windows::open_settings_window();
+        return;
+    }
     let mut rebuild = false;
     let mut after: Option<Box<dyn FnOnce()>> = None;
     UI.with(|cell| {
@@ -7119,66 +6904,6 @@ fn add_space_now_named(name: String, color: u32) {
     });
     if created {
         open_new_tab("about:blank");
-    }
-}
-
-/// Close every browser of the active Space and drop the Space (menu "🗑 删除当前空间").
-fn remove_active_space_now() {
-    struct Closing {
-        browsers: Vec<(Option<Browser>, BrowserView)>,
-    }
-    let outcome: Option<(Closing, String, bool)> = UI.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(ui) = borrow.as_mut() else {
-            return None;
-        };
-        if ui.spaces.len() <= 1 {
-            dbg_ui!("[rmb-space] delete refused: only one space");
-            return None;
-        }
-        let idx = ui.active_space.min(ui.spaces.len() - 1);
-        let removed = ui.spaces.remove(idx);
-        let new_idx = idx.min(ui.spaces.len() - 1);
-        ui.active_space = new_idx;
-        // Detach the shown browser view if it belonged to the removed Space.
-        if let Some(shown) = ui.shown_tab {
-            if let Some(t) = removed.tabs.iter().find(|t| t.id == shown) {
-                let mut bv = View::from(&t.browser_view);
-                ui.content.remove_child_view(Some(&mut bv));
-            }
-            ui.shown_tab = None;
-        }
-        let mut browsers = Vec::new();
-        for t in removed.tabs.iter() {
-            browsers.push((t.browser_view.browser(), t.browser_view.clone()));
-        }
-        let name = ui.active_space_ref().map(|s| s.name.clone()).unwrap_or_default();
-        rebuild_tab_bar(ui);
-        update_tab_styles(ui);
-        save_spaces(ui);
-        let active = ui.active_space_ref().and_then(|s| s.active_id);
-        show_tab_in_content(ui, active);
-        let need_tab = active.is_none();
-        dbg_ui!(
-            "[rmb-space] removed space idx={idx} closed_tabs={} now={name} need_tab={need_tab}",
-            browsers.len()
-        );
-        Some((Closing { browsers }, name, need_tab))
-    });
-    if let Some((closing, _name, need_tab)) = outcome {
-        // Close browsers only after the UI borrow is released (close callbacks re-enter UI).
-        for (browser, _view) in closing.browsers.iter() {
-            let Some(host) = browser.as_ref().and_then(|b| b.host()) else {
-                continue;
-            };
-            if host.try_close_browser() == 0 {
-                host.close_browser(1);
-            }
-        }
-        drop(closing);
-        if need_tab {
-            open_new_tab("about:blank");
-        }
     }
 }
 
@@ -7671,6 +7396,20 @@ wrap_button_delegate! {
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             ui_windows::open_downloads_window();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbCheckUpdateButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 76, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            start_manual_update_check();
         }
     }
 }
@@ -10403,6 +10142,21 @@ wrap_browser_process_handler! {
             download_button.set_tooltip_text(Some(&CefString::from("下载内容 (Ctrl+J)")));
             set_icon_states(&download_button, 0xE896, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
 
+            let mut update_delegate = RmbCheckUpdateButton::new();
+            let update_button = label_button_create(
+                Some(&mut update_delegate),
+                Some(&CefString::from("检查更新")),
+            )
+            .expect("create check update button");
+            update_button.set_tooltip_text(Some(&CefString::from(
+                "检查更新（也可在标签栏 ▾ 菜单或设置里找到）",
+            )));
+            update_button.set_font_list(Some(&CefString::from(UI_FONT)));
+            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                update_button.set_text_color(state, COLOR_ICON);
+            }
+            update_button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+
             let toolbar = panel_create(None).expect("create toolbar panel");
             toolbar.set_background_color(COLOR_TOOLBAR);
             let toolbar_layout = toolbar
@@ -10435,6 +10189,10 @@ wrap_browser_process_handler! {
                 toolbar.add_child_view(Some(&mut cv));
             }
             if let Some(chip) = make_tool_chip(View::from(&download_button)) {
+                let mut cv = View::from(&chip);
+                toolbar.add_child_view(Some(&mut cv));
+            }
+            if let Some(chip) = make_tool_chip(View::from(&update_button)) {
                 let mut cv = View::from(&chip);
                 toolbar.add_child_view(Some(&mut cv));
             }
@@ -10600,6 +10358,28 @@ wrap_browser_process_handler! {
             )
             .expect("create overview refresh chip");
 
+            let mut ov_update_delegate = RmbOverviewUpdateButton::new();
+            let overview_update = label_button_create(
+                Some(&mut ov_update_delegate),
+                Some(&CefString::from("检查更新")),
+            )
+            .expect("create overview update");
+            overview_update.set_tooltip_text(Some(&CefString::from("检查更新（不用退出空间总览）")));
+            overview_update.set_font_list(Some(&CefString::from(UI_FONT)));
+            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                overview_update.set_text_color(state, COLOR_ICON);
+            }
+            overview_update.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+            let overview_update_chip = make_bar_chip(
+                &overview_update,
+                6,
+                2,
+                COLOR_TAB_BAR,
+                COLOR_HOVER_NEUTRAL,
+                COLOR_PRESSED_NEUTRAL,
+            )
+            .expect("create overview update chip");
+
             let mut ov_spacer_delegate = RmbOverviewSpacer::new();
             let overview_spacer =
                 label_button_create(Some(&mut ov_spacer_delegate), Some(&CefString::from("")))
@@ -10749,6 +10529,7 @@ wrap_browser_process_handler! {
                     overview_title: overview_title.clone(),
                     overview_refresh: overview_refresh.clone(),
                     overview_refresh_chip: overview_refresh_chip.clone(),
+                    overview_update_chip: overview_update_chip.clone(),
                     overview_spacer: overview_spacer.clone(),
                     panel_open: false,
                     tab_bar: tab_bar.clone(),
@@ -11275,7 +11056,8 @@ fn start_update_check() {
     spawn_update_check(false);
 }
 
-/// Manual check from the space menu: no 24h suppression, reports the result.
+/// Manual check from the toolbar 「检查更新」 button, the tab menu, the overview top bar or
+/// the settings window: no 24h suppression, reports the result.
 fn start_manual_update_check() {
     spawn_update_check(true);
 }

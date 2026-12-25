@@ -2,11 +2,12 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-## 当前状态（0.7.6：黑白牛标 r 牛头 + m 牛身 + 0.7.5/0.7.4 修复等）
+## 当前状态（0.7.7：找回「检查更新」入口 + 0.7.6 黑白牛标等）
 
 RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-browser`**，定位「无广告 · 无捆绑推荐 · 默认本地」。
 
 - **界面与内核**：原生窗口、工具栏（后退/前进/刷新 + 地址栏）、多标签栏、Space 隔离（独立 Cookie / 缓存，`spaces.json` 持久化）、无痕浏览（内存上下文，不写历史）、历史与搜索面板（`Ctrl+Shift+A`）。
+- **检查更新入口修复（0.7.7）**：0.7.2 顶栏改成 ego 布局后，原来的「空间菜单（`● ▾`）」不再显示（`RmbSpaceMenuButton` 成了没人实例化的死代码），里面的 `⟳ 检查更新…` 与 `⚙ 设置…` 跟着一起消失，设置窗口里的「检查更新」也没有入口可达。0.7.7 把入口接回并让它们指向同一个 `start_manual_update_check()`：① 工具栏最右端（`⇩` 右侧）新增文字按钮 **「检查更新」**；② 标签栏 `+` 右侧的 `▾` 菜单底部加回 **`⟳ 检查更新…`** 与 **`⚙ 设置…`**；③ 空间总览页顶栏（`N Space` 旁 `⟳` 右边）新增 **「检查更新」**；④ 设置窗口原有的「检查更新」按钮重新可达。同时清掉死掉的空间菜单/空间对话框模式代码（不再留两份互相打脸的入口）。
 - **品牌图标换新（0.7.6）**：应用图标、安装包、下载页与安装向导统一换成黑白**牛标**——小写 **r** 做牛头与长角（r 的竖是脸骨、右上钩拉成长角，低头前冲），小写 **m** 做身体（三根竖是三腿、两道拱是背，前高后低带肩峰），另加甩尾；近黑渐变圆角方底 + 白色字形剪影（斜切眼、鼻孔为镂空）；`shell/icon/make_icon.py` 改为纯几何自绘（2048px 超采样，无外部资源）生成 `rmb.ico`（16–256 共 9 个尺寸）与 `rmb-256/32/16.png`、`rmb-mark-white.png`，`installer/make_wizard_images.py` 同步出黑白向导位图；`site/index.html` 顶栏 logo 换成同一枚内联 SVG。
 - **上一版图标（0.7.5，已在 0.7.6 替换）**：靛蓝→紫渐变方底 + 白色连体 RM + 金色牛角 + 金色 B 徽章。
 - **窗口拖动修复（0.7.4）**：无边框窗口默认开在屏幕左上角 (0,0)，此前把拖动交给系统 `WM_NCLBUTTONDOWN/HTCAPTION` 移动循环，而这个 CEF 窗口在 (0,0)（以及负坐标）时该循环不生效，所以一启动就拖不动。0.7.4 改为由程序跟随光标调用 `SetWindowPos` 移动窗口，任意位置都能拖；最大化拖出还原、双击最大化/还原保持可用。
@@ -26,7 +27,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 - **内置导入（0.3.0）**：启动时自动、也可在按钮或 `browser_import` 工具里手动触发，在本机导入 Edge / Chrome / 360 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹与已保存密码；`v20` 系统加密密码用浏览器导出的 CSV 补导。
 - **账号备份（0.4.0，0.4.1 加固）**：把收藏夹网址对应的已存账号密码导出成同一份 CSV，可发到已验证邮箱（`rmb-mail` 中继，6 位验证码 / 30 天有效）或一键导出到本地；会员方案 ¥1 / 年、¥9.9 / 终身（推荐）为一次性、不自动续费的占位记录（不扣款、不限功能）。
 - **MCP 工具**：`browser_open/snapshot/act/eval/screenshot/tabs/key/cookies/dialog/downloads/upload/network/import/ocr/task`；AI 驱动时窗口底部显示任务条（接管 / 终止任务 / 交还 AI / 恢复 AI）与动作气泡（本机控制口 `127.0.0.1:9223`，`RMB_CONTROL_PORT` 可改，`0` 关闭）。
-- **更新与下载页（0.5.0）**：启动自动检查，空间菜单 `● ▾` 里可手动「检查更新…」；清单可带 `page`（下载页）、`sha256`、`size`，安装包下载后校验 SHA-256；没有直链或升级失败时打开下载引导页（`site/index.html`，占位地址 `http://10.126.126.2/rmb/`）。
+- **更新与下载页（0.5.0）**：启动自动检查，工具栏最右「检查更新」文字按钮、标签栏 `+` 右侧 `▾` 菜单里的 `⟳ 检查更新…`（同菜单底部还有 `⚙ 设置…`）、空间总览页顶栏「检查更新」、设置窗口里的「检查更新」 都可手动检查；清单可带 `page`（下载页）、`sha256`、`size`，安装包下载后校验 SHA-256；没有直链或升级失败时打开下载引导页（`site/index.html`，占位地址 `http://10.126.126.2/rmb/`）。
 - **分发**：GUI 子系统无黑框、自绘图标、NSIS 安装包（每用户安装，免管理员）；安装目录带 `CREDITS.html`、`LICENSE`、`COMMERCIAL-LICENSE.md`、`CLA.md`、`THIRD_PARTY_NOTICES.txt`。
 - **已知限制**：CEF 不支持 Chrome 扩展；更新渠道与安装包还没有签名校验；备份发信仍走内网 HTTP 占位，真实发信 / 收费前必须补 HTTPS 与合规前置。
 
@@ -40,11 +41,11 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 > **无广告 · 无捆绑推荐 · 默认本地**：没有广告位、没有捆绑推荐、没有账号绑定；书签、空间、历史记录、密码库默认只存在你自己的电脑上。**唯一会把数据发到本机之外的出口**是你在「账号备份」里主动点击「发送到我的邮箱」时——备份 CSV 会经自建邮件中继 `rmb-mail` 发到你已验证的邮箱；「一键导出到本地」、导入、浏览都不经过它。
 
-1. **安装**：打开下载页 `http://10.126.126.2/rmb/`（占位地址，域名定了再换），或直接双击 `RMB-Browser-Setup-0.7.6.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。旧版本在应用内点「是」升级（或空间菜单 → 检查更新…），书签 / 空间 / 历史 / 密码都保留。首次双击若弹出「Windows 已保护你的电脑」（SmartScreen 拦截未签名程序），点「更多信息」→「仍要运行」即可；从浏览器下载若提示不常见，在下载列表里选「保留」。
+1. **安装**：打开下载页 `http://10.126.126.2/rmb/`（占位地址，域名定了再换），或直接双击 `RMB-Browser-Setup-0.7.7.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。旧版本在应用内点「是」升级（或点工具栏最右「检查更新」/ 标签栏 `▾` 菜单 → `⟳ 检查更新…`），书签 / 空间 / 历史 / 密码都保留。首次双击若弹出「Windows 已保护你的电脑」（SmartScreen 拦截未签名程序），点「更多信息」→「仍要运行」即可；从浏览器下载若提示不常见，在下载列表里选「保留」。
 2. **接入 WorkBuddy**：完全退出并重新启动 WorkBuddy → 打开「连接器」→「自定义连接器」→ 在 `rmb-browser` 旁点「信任」即可。对应 `~/.workbuddy/mcp.json` 里的 `"rmb-browser": {"command": "…\\rust-mcp-browser.exe"}`（见下方「接入 MCP 客户端」）。
 3. **自动导入收藏和账号密码（内置，0.3.0 起）**：装好第一次打开 RMB 浏览器时，会自动在本机读取 Edge / Chrome / 360 极速 / 360 安全 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹和已保存密码：收藏夹按来源浏览器名归到独立文件夹（如 `360极速浏览器`）出现在书签栏（Edge 的仍按原目录结构同步为 `360收藏夹` / `观客来` 等），密码进加密密码库。也可以手动触发：① 点书签栏 `✎ 管理收藏夹` → 窗口顶部 `⇣ 导入其它浏览器`；② 点工具栏 `🔑` 打开密码库 → 顶部 `Import`；③ 在 WorkBuddy 里直接让 AI 调 `browser_import`。全程只在本机完成、不上传。Edge / Chrome 的 `v20`（App-Bound）加密密码第三方无法离线解密，导入报告会提示数量——在浏览器「设置 → 密码 → 导出密码」存成 CSV 放进下载目录（`%USERPROFILE%\Downloads`）后再点一次导入即可自动读入。
 4. **账号备份（0.4.0 起，邮箱验证 + 一键导出本地）**：点工具栏 `🔑` 打开密码库 → 表头 `Backup`（或点书签栏 `✎ 管理收藏夹` → 表头 `备份账号`）打开「账号备份 · 邮箱 / 本地导出」窗口。窗口顶部列出可备份条目（`文件夹 · 标题 · 账号 · ••••••`，不显示明文密码）。① **验证邮箱**：填邮箱 → `发送验证码` → 填 6 位验证码 → `验证邮箱`（验证后 30 天内有效；未验证不能发邮件）；② **导出**：`发送到我的邮箱` 把备份 CSV 作为附件发到已验证邮箱；`一键导出到本地` 把同一份 CSV 写进下载文件夹（同名不覆盖，自动加 `-2`、`-3`…），可直接用 Excel / WPS 打开；③ **会员方案**：`¥1 / 年`、`¥9.9 / 终身（推荐）` 均为一次性付费、不自动续费；内测期间免费，点一下只记下选择，不扣款，全部功能照常可用。
-5. **日常使用**：地址栏输入网址或搜索词回车；`Ctrl+L` 地址栏、`Ctrl+T` 新标签、`Ctrl+D` / `☆` 收藏、`🔑` 打开密码库、`Ctrl+Shift+A` 打开历史与搜索面板；空间菜单 `● ▾` → `检查更新…` 可手动检查新版本。
+5. **日常使用**：地址栏输入网址或搜索词回车；`Ctrl+L` 地址栏、`Ctrl+T` 新标签、`Ctrl+D` / `☆` 收藏、`🔑` 打开密码库、`Ctrl+Shift+A` 打开历史与搜索面板；点工具栏最右「检查更新」，或标签栏 `+` 右侧的 `▾` 菜单 → `⟳ 检查更新…`，可手动检查新版本。
 
 > 给普通用户的纯文本版（安装步骤、Windows 拦截怎么点、日常用法）：[`docs/RMB浏览器-安装与使用.txt`](docs/RMB浏览器-安装与使用.txt)（与共享盘 `Z:/AI工具推荐/rmb浏览器/RMB浏览器-安装与使用.txt` 同一份）。
 
@@ -140,7 +141,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 ## P1–P3：CEF 自研浏览器外壳（`shell/`）
 
-`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800），带后退 / 前进 / 刷新按钮和地址栏（回车导航，裸域名自动补 `https://`，内网/本机地址如 `192.168.x.x`、`localhost`、`*.local`、单标签主机名自动用 `http://`，无协议内容走搜索，Esc 恢复当前网址，地址栏跟随页面导航自动更新）；顶部单行标签栏最左侧是 Space 图标（ego 风格：当前空间显示为彩色 `● ▾` 按钮，右侧紧挨 `▾/▴/✕` 模式按钮，再往右是标签与 `+`；点 Space 图标弹出菜单：全部空间列表（当前项带 ✓）、`＋ 新建空间…`（可填名称并选 6 种颜色）、`✎ 重命名当前空间…`、`🎨 空间颜色`、`🗑 删除当前空间`；空间名称与颜色存 `<数据目录>/spaces.json`，重启恢复）和标签栏，支持 `+` 新建标签、点击标题切换、点 `×` 关闭（关闭当前标签自动切到相邻标签，关掉某个 Space 的最后一个标签会跳到其他还有页面的 Space，全部关完才退出），快捷键 Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+L / Ctrl+R / Ctrl+Shift+N（新 Space）/ Ctrl+1..9（切 Space），页面里 `target=_blank` / `window.open` 直接在标签栏新开标签（DevTools 才用独立窗口）；每个 Space 用独立的 CEF RequestContext，Cookie / localStorage / 缓存互不可见（落在 `<数据目录>/space-<id>` 独立 profile 里，重启后保留）。同时同步页面标题，并在 `127.0.0.1:9222` 暴露标准 CDP 接口。
+`shell/` 是独立的 Rust 小工程，用 [CEF 158](https://github.com/tauri-apps/cef-rs) 打开原生窗口（Views，1280×800），带后退 / 前进 / 刷新按钮和地址栏（回车导航，裸域名自动补 `https://`，内网/本机地址如 `192.168.x.x`、`localhost`、`*.local`、单标签主机名自动用 `http://`，无协议内容走搜索，Esc 恢复当前网址，地址栏跟随页面导航自动更新）；顶部单行标签栏是 ego 风格布局 `[模式 ▾][标签…][+][标签菜单 ▾][拖拽区][藏][▦ Space][—][□][×]`（最左 `▾/▴/✕` 是模式按钮：历史与搜索面板 / 无痕；`+` 右侧 `▾` 是标签菜单，底部带 `⟳ 检查更新…` 与 `⚙ 设置…`；`▦ Space` 打开卡片式空间总览页，页顶 `N Space` 旁有 `⟳` 刷新与「检查更新」；空间名称与颜色存 `<数据目录>/spaces.json`，重启恢复）和标签栏，支持 `+` 新建标签、点击标题切换、点 `×` 关闭（关闭当前标签自动切到相邻标签，关掉某个 Space 的最后一个标签会跳到其他还有页面的 Space，全部关完才退出），快捷键 Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+L / Ctrl+R / Ctrl+Shift+N（新 Space）/ Ctrl+1..9（切 Space），页面里 `target=_blank` / `window.open` 直接在标签栏新开标签（DevTools 才用独立窗口）；每个 Space 用独立的 CEF RequestContext，Cookie / localStorage / 缓存互不可见（落在 `<数据目录>/space-<id>` 独立 profile 里，重启后保留）。同时同步页面标题，并在 `127.0.0.1:9222` 暴露标准 CDP 接口。
 
 P2 能力：
 
@@ -155,7 +156,7 @@ P3 能力（外壳侧）：
 - **下载**：注册 CEF `DownloadHandler`，`on_before_download` 把文件保存到下载目录（`RMB_DOWNLOAD_DIR` 或 `%USERPROFILE%\Downloads`，文件名清理非法字符，Windows 路径统一反斜杠），`RMB_DEBUG_UI=1` 时可看到 `[rmb-download] updated …` 进度日志。
 - **配色统一（0.2.0）**：不管 Windows 的应用是浅色还是深色主题，启动时（`on_before_command_line_processing`）都给 Chromium 追加 `force-light-mode`，原生控件（菜单、输入框、滚动条、错误页、书签栏/工具栏底色）与手绘部分保持同一套浅色调色板，不会出现「一半深一半浅 / 白底方块按钮」。
 - **内网地址与自签名证书（0.2.0）**：`normalize_address` 对 IPv4 / IPv6 / `localhost` / 单标签主机名 / `.local`、`.lan`、`.internal` 等内网后缀默认补 `http://`（公网域名仍 `https://`）；很多路由器、NAS 会把 http 再 307 到 https 且用自签名证书，`RmbRequestHandler::on_certificate_error` 对本地主机的证书错误直接放行并加载页面（日志 `[rmb-cert] allow local self-signed cert`），公网域名的证书错误仍按默认拦截，不再卡在「Your connection is not private」。
-- **自动检查与手动检查更新（0.5.0）**：窗口出现约 2.5 秒后后台线程用 WinINet 依次拉取 `update.json`（OEC `http://10.126.126.2/update.json` → GitHub raw → jsDelivr；`RMB_UPDATE_URL` 可覆盖为分号分隔的地址列表，设为空关闭检查）；空间菜单 `● ▾` 末尾的 `⟳ 检查更新…` 立即检查一次（不做 24 小时去重，查到会提示已是最新版 / 连不上时可打开下载页）。发现新版本时弹窗询问，点「是」：① 清单 `file` 指向的本地安装包（如共享盘/映射盘）存在 → 复制到 `%TEMP%` 并运行；② 否则 `url` 是 `.exe` 直链 → 后台下载到 `%TEMP%`（清单带 `sha256` 时先校验，不一致就删掉并打开下载页），完成后启动安装程序（NSIS 先结束正在运行的 `rmb-shell.exe` 再覆盖安装，书签 / 空间 / 历史 / 密码保留）；③ `url` 是网页 → 新标签打开；④ 没有直链，或下载 / 启动失败 → 新标签打开下载引导页（清单 `page`，否则 `DOWNLOAD_GUIDE_URL`，`RMB_DOWNLOAD_PAGE` 可覆盖）。同一版本 24 小时内只提示一次（`<数据目录>/update-state.json`）。清单格式：`{"version":"0.5.1","url":"http://…/RMB-Browser-Setup-0.5.1.exe","file":"可选本地路径","page":"http://…/rmb/","sha256":"可选 64 位十六进制","size":132726830,"notes":"更新说明"}`；`page` / `sha256` / `size` 可省略。发布新版本时同步仓库根目录 `update.json`、OEC `/opt/portal/update.json` 与下载页。下载页源码在 `site/`（见 `site/README.md`）。
+- **自动检查与手动检查更新（0.5.0）**：窗口出现约 2.5 秒后后台线程用 WinINet 依次拉取 `update.json`（OEC `http://10.126.126.2/update.json` → GitHub raw → jsDelivr；`RMB_UPDATE_URL` 可覆盖为分号分隔的地址列表，设为空关闭检查）；手动入口（工具栏最右「检查更新」文字按钮、标签栏 `+` 右侧 `▾` 菜单里的 `⟳ 检查更新…`（同菜单底部还有 `⚙ 设置…`）、空间总览页顶栏「检查更新」、设置窗口里的「检查更新」）立即检查一次（不做 24 小时去重，查到会提示已是最新版 / 连不上时可打开下载页）。发现新版本时弹窗询问，点「是」：① 清单 `file` 指向的本地安装包（如共享盘/映射盘）存在 → 复制到 `%TEMP%` 并运行；② 否则 `url` 是 `.exe` 直链 → 后台下载到 `%TEMP%`（清单带 `sha256` 时先校验，不一致就删掉并打开下载页），完成后启动安装程序（NSIS 先结束正在运行的 `rmb-shell.exe` 再覆盖安装，书签 / 空间 / 历史 / 密码保留）；③ `url` 是网页 → 新标签打开；④ 没有直链，或下载 / 启动失败 → 新标签打开下载引导页（清单 `page`，否则 `DOWNLOAD_GUIDE_URL`，`RMB_DOWNLOAD_PAGE` 可覆盖）。同一版本 24 小时内只提示一次（`<数据目录>/update-state.json`）。清单格式：`{"version":"0.5.1","url":"http://…/RMB-Browser-Setup-0.5.1.exe","file":"可选本地路径","page":"http://…/rmb/","sha256":"可选 64 位十六进制","size":132726830,"notes":"更新说明"}`；`page` / `sha256` / `size` 可省略。发布新版本时同步仓库根目录 `update.json`、OEC `/opt/portal/update.json` 与下载页。下载页源码在 `site/`（见 `site/README.md`）。
 - **弹窗/外部关闭**：`target=_blank` / `window.open` 已在标签栏开新标签；`do_close` 被外部（CDP `Target.closeTarget` / `Page.close`）触发时调度 `RmbExternalCloseTask` 在 UI 线程移除标签并销毁 target，避免残留空白标签。
 - **对话框**：`Page.javascriptDialogOpening/Closed` 事件被 CEF CDP 透传，配合 `browser_dialog` 工具可 accept/dismiss/prompt。
 
