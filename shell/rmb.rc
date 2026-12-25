@@ -5,8 +5,8 @@
 1 ICON "icon/rmb.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,7,8,0
- PRODUCTVERSION 0,7,8,0
+ FILEVERSION 0,7,9,0
+ PRODUCTVERSION 0,7,9,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -19,11 +19,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "RMB"
             VALUE "FileDescription", "RMB Browser"
-            VALUE "FileVersion", "0.7.8"
+            VALUE "FileVersion", "0.7.9"
             VALUE "InternalName", "rmb-shell"
             VALUE "OriginalFilename", "rmb-shell.exe"
             VALUE "ProductName", "RMB Browser"
-            VALUE "ProductVersion", "0.7.8"
+            VALUE "ProductVersion", "0.7.9"
         END
     END
     BLOCK "VarFileInfo"

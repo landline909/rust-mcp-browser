@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Compose the NSIS wizard bitmaps (wizard-banner.bmp 164x314, wizard-header.bmp 150x57)
-from the 0.7.6 monochrome brand mark (shell/icon/rmb-mark-white.png, white ox on
-transparent) over a near-black gradient.
+from the 0.7.9 app icon (shell/icon/rmb-256.png, blue tile with the white bull)
+over a near-black gradient.
 
 Run from anywhere:  python make_wizard_images.py
 """
@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MARK = os.path.join(HERE, "..", "shell", "icon", "rmb-mark-white.png")
+MARK = os.path.join(HERE, "..", "shell", "icon", "rmb-256.png")
 STOPS = [(0.0, (0x1B, 0x1C, 0x24)), (0.55, (0x0D, 0x0E, 0x13)), (1.0, (0x04, 0x04, 0x06))]
 F_BOLD = r"C:/Windows/Fonts/segoeuib.ttf"
 F_SEMI = r"C:/Windows/Fonts/seguisb.ttf"
