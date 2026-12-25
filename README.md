@@ -130,13 +130,17 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 | 变量 | 说明 |
 |---|---|
-| `RMB_BROWSER_PATH` | 指定浏览器可执行文件；不设时自动找 Edge / Chrome / Chromium |
+| `RMB_BROWSER_PATH` | 回退浏览器可执行文件；不设（或不是 `rmb-shell`）时自动找系统 Edge / Chrome / Chromium（以无头运行）；显式指向 `rmb-shell.exe` 时等同 `RMB_SHELL_PATH` |
+| `RMB_SHELL_PATH` | 指定 `rmb-shell.exe` 的路径（优先于自动探测：开发构建产物、`%LOCALAPPDATA%\Programs\RMB Browser\rmb-shell.exe`、`Program Files\RMB Browser\`；多个候选取最新修改的一个） |
+| `RMB_CDP_PROBE_PORTS` | 静默自动附着 / 启动 `rmb-shell` 时探测的 CDP 端口（逗号分隔，默认 `9222`；每个 CDP 端口的控制口取 `端口+1`） |
+| `RMB_SHOW_WINDOW` | `1` 恢复旧的可见窗口行为（不复用已有 `rmb-shell`，直接拉起带可见窗口的实例）；默认不设 = 静默（AI 调用不弹窗） |
+| `RMB_HIDDEN` | `1` 等价于给独立启动的 `rmb-shell` 传 `--hidden`（MCP 静默拉起时默认已带 `--hidden`；`RMB_SHOW_WINDOW=1` 优先） |
 | `RMB_USER_DATA_DIR` | 浏览器 profile 目录，默认 `%LOCALAPPDATA%\rust-mcp-browser\profile`（Windows）或 `~/.local/share/rust-mcp-browser/profile`（Linux） |
-| `RMB_HEADLESS` | `1`/`true` 无头运行；默认有头（可见窗口） |
-| `RMB_CDP_PORT` | 附着到已运行的浏览器/`rmb-shell` 的 CDP 端口（如 `9222`），不再自己启动浏览器 |
+| `RMB_HEADLESS` | `1`/`true` 强制无头回退浏览器；默认即无头（回退 Edge/Chrome 永不带 `--head`，除非 `RMB_SHOW_WINDOW=1`） |
+| `RMB_CDP_PORT` | 附着到已运行的浏览器/`rmb-shell` 的 CDP 端口（如 `9222`），不再自己启动浏览器；不设时默认先探测本机已运行的 `rmb-shell` |
 | `RMB_CDP_WS` | 直接给出浏览器级 CDP WebSocket 地址（优先于 `RMB_CDP_PORT`） |
 | `RMB_DOWNLOAD_DIR` | 下载保存目录（MCP 服务与 `rmb-shell` 共用），默认 `%USERPROFILE%\Downloads`；内置导入也从这里扫描浏览器导出的 `*Passwords*.csv` / `*密码*.csv` |
-| `RMB_CONTROL_PORT` | `rmb-shell` 的本地 AI 控制/接手端口，默认 `9223`；`0` 关闭浮层与控制口（MCP 侧不设时默认连 9223，连不上则跳过） |
+| `RMB_CONTROL_PORT` | `rmb-shell` 的本地 AI 控制/接手端口，默认 `9223`（自动附着/启动时取对应 CDP 端口 +1 并校验）；`0` 关闭浮层与控制口（不给 rmb-shell 发新标签请求） |
 | `RMB_UPDATE_URL` | 覆盖 `rmb-shell` 启动时检查更新的 `update.json` 地址（分号分隔多个；空串 = 关闭检查），用于自建镜像或测试 |
 | `RMB_DOWNLOAD_PAGE` | 覆盖更新失败 / 手动检查失败时打开的下载引导页地址（默认 `DOWNLOAD_GUIDE_URL`，占位 `http://10.126.126.2/rmb/`；清单里的 `page` 优先于默认常量） |
 | `RMB_MAIL_API` | 账号备份用的邮箱中继地址，默认 `http://10.126.126.2:8096`（OEC 上的 `rmb-mail`）；本机调试/换服务器时可覆盖。仅支持 `http://`（IPv4 / 主机名 / `[IPv6]` 均可带端口） |
@@ -171,6 +175,16 @@ curl http://127.0.0.1:9222/json/version
 然后把 MCP 服务指向它：`RMB_CDP_PORT=9222 rust-mcp-browser.exe`。详细构建/运行时文件复制说明见 [`shell/README.md`](shell/README.md)。
 
 附着模式（`RMB_CDP_PORT` / `RMB_CDP_WS`）不经过 chromiumoxide，改用自带的轻量 CDP 客户端（`src/cdp.rs`，单条浏览器级 WebSocket + `Target.attachToTarget { flatten: true }`），因此能完整驱动 CEF 里的页面：导航、快照、点击/填表、eval、截图、多标签都已在 `rmb-shell` 上通过冒烟测试，与默认启动模式等价。附着模式下退出服务不会关闭被附着的浏览器。
+
+**AI 调用默认静默（0.7.10）**：不配置任何环境变量时，MCP 服务不再拉起可见的 Edge/Chrome，而是按顺序：
+
+1. 显式 `RMB_CDP_WS` / `RMB_CDP_PORT`（保持原有最高优先级）；
+2. 探测本机已运行的 `rmb-shell`（`RMB_CDP_PROBE_PORTS`，默认 `9222`，并用 `端口+1` 的 `/control/state` 返回 `{busy,takenOver,stopped}` 指纹确认它是 `rmb-shell` 而不是任意 Chrome/Edge 调试端口）→ 直接附着；新标签走控制口 `POST /control/open` 在它自己的窗口里开标签（不会让 CEF 另弹一个默认浏览器窗口），标签切换不调用 `Page.bringToFront`；
+3. 没有已运行的实例 → 找到 `rmb-shell.exe` 后在空闲的连续端口对（CDP / 控制口）上以 `--hidden` 拉起：窗口创建后立即隐藏、不进任务栏（`WS_EX_TOOLWINDOW`）、不激活（`WS_EX_NOACTIVATE`）、不抢焦点，同时保持 CEF 渲染以便 CDP 截图 / 快照 / 求值照常；跳过启动更新检查与导入提示；标签 / 焦点相关调用全部跳过；
+4. 找不到 `rmb-shell`（或启动失败）→ 回退无头 Edge/Chrome（不会出现可见窗口）；
+5. 需要原来的可见窗口（调试或用户主动打开）时设 `RMB_SHOW_WINDOW=1`：直接拉起可见的 `rmb-shell`（不附着已有实例），`Page.bringToFront` 等恢复旧行为；独立运行 `rmb-shell.exe --hidden`（或 `RMB_HIDDEN=1`）同样得到隐藏窗口。
+
+静默/附着模式不会调用 `Page.bringToFront`、`Target.activateTarget`、`SetForegroundWindow` 或移动系统光标。
 
 ## 构建
 

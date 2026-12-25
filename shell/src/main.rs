@@ -40,7 +40,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -60,7 +60,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowLongPtrW, GetCursorPos, GetWindowPlacement, GetWindowRect,
     IsZoomed, MessageBoxW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWL_EXSTYLE, HWND_TOPMOST, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL, SW_MAXIMIZE, SW_RESTORE,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPLACEMENT,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
@@ -442,6 +442,19 @@ thread_local! {
 }
 
 static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+/// AI-driven quiet launch (`--hidden` / `RMB_HIDDEN=1`, unless `RMB_SHOW_WINDOW=1`): the main
+/// window is never shown (no taskbar button, no focus change) while CDP stays fully usable.
+static HIDDEN_LAUNCH: AtomicBool = AtomicBool::new(false);
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn hidden_launch() -> bool {
+    HIDDEN_LAUNCH.load(Ordering::Relaxed)
+}
 thread_local! {
     /// CEF handle of the main window (UI thread only): drives the custom min/max/close buttons.
     static MAIN_WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
@@ -550,6 +563,41 @@ fn restore_and_drag() {
         begin_window_drag();
     }
 }
+
+/// Hide the main window for an AI quiet launch: no taskbar button (WS_EX_TOOLWINDOW) and no
+/// activation (WS_EX_NOACTIVATE). Apply before the first show so no taskbar entry is ever made.
+#[cfg(windows)]
+fn prepare_hidden_window_style(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    let h = hwnd as HWND;
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let app_window = 0x0004_0000isize; // WS_EX_APPWINDOW
+        let next = (ex | WS_EX_TOOLWINDOW as isize | WS_EX_NOACTIVATE as isize) & !app_window;
+        SetWindowLongPtrW(h, GWL_EXSTYLE, next);
+    }
+}
+
+#[cfg(not(windows))]
+fn prepare_hidden_window_style(_hwnd: isize) {}
+
+/// Hide the (just shown for compositor setup) main window without activating anything.
+#[cfg(windows)]
+fn hide_main_window_native(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    let h = hwnd as HWND;
+    if !h.is_null() {
+        unsafe {
+            ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_main_window_native(_hwnd: isize) {}
 
 /// Main-window handle for native state queries / ShowWindow.
 #[cfg(windows)]
@@ -8935,7 +8983,9 @@ wrap_window_delegate! {
                     if !title.is_empty() {
                         window.set_title(Some(&CefString::from(title.as_str())));
                     }
-                    View::from(&view).request_focus();
+                    if !hidden_launch() {
+                        View::from(&view).request_focus();
+                    }
                 }
             } else if let Some(browser_view) = self.browser_view.borrow().as_ref() {
                 let view = View::from(browser_view);
@@ -8944,6 +8994,19 @@ wrap_window_delegate! {
 
             if self.initial_show_state != ShowState::HIDDEN {
                 window.show();
+            } else if is_main {
+                // Quiet launch: let CEF create the browser + compositor (a never-shown window
+                // stops producing frames, so CDP screenshots would hang), then hide it again
+                // in the same turn. WS_EX_TOOLWINDOW keeps it out of the taskbar and
+                // WS_EX_NOACTIVATE keeps focus where it was; hiding happens before the message
+                // loop paints anything.
+                let hwnd = window.window_handle().0 as isize;
+                #[cfg(windows)]
+                prepare_hidden_window_style(hwnd);
+                window.show();
+                #[cfg(windows)]
+                hide_main_window_native(hwnd);
+                rmb_log!("[rmb-shell] hidden launch: main window kept hidden (hwnd={hwnd})");
             }
         }
 
@@ -9096,7 +9159,7 @@ fn browser_created_now(ui: &mut UiHandles, browser_id: i32, view: &BrowserView) 
     tab.browser_id = Some(browser_id);
     let shown = si == active_space && active_id == Some(tab.id) && ui.shown_tab == Some(tab.id);
     dbg_ui!("[rmb-tab] browser_created tab={} shown={shown}", tab.id);
-    if shown {
+    if shown && !hidden_launch() {
         View::from(&tab.browser_view).request_focus();
     }
 }
@@ -10650,11 +10713,15 @@ wrap_browser_process_handler! {
             let mut window_delegate = RmbWindowDelegate::new(
                 RefCell::new(None),
                 RefCell::new(Some(root)),
-                ShowState::NORMAL,
+                if hidden_launch() { ShowState::HIDDEN } else { ShowState::NORMAL },
             );
             window_create_top_level(Some(&mut window_delegate));
-            start_update_check();
-            start_import_check();
+            // A quiet launch has no window the user can see: skip the startup checks that only
+            // exist for the visible browser (update prompt / importing other browsers' data).
+            if !hidden_launch() {
+                start_update_check();
+                start_import_check();
+            }
         }
     }
 }
@@ -10691,6 +10758,25 @@ wrap_app! {
                     let no_gpu = CefString::from("disable-gpu");
                     if cmd.has_switch(Some(&no_gpu)) == 0 {
                         cmd.append_switch(Some(&no_gpu));
+                    }
+                }
+                if hidden_launch() {
+                    // A hidden window must keep painting frames for CDP screenshots: stop
+                    // Chromium from throttling / occluding renderers of an invisible window.
+                    for name in [
+                        "disable-background-timer-throttling",
+                        "disable-backgrounding-occluded-windows",
+                        "disable-renderer-backgrounding",
+                    ] {
+                        let s = CefString::from(name);
+                        if cmd.has_switch(Some(&s)) == 0 {
+                            cmd.append_switch(Some(&s));
+                        }
+                    }
+                    let feat = CefString::from("disable-features");
+                    let val = CefString::from("CalculateNativeWinOcclusion");
+                    if cmd.has_switch(Some(&feat)) == 0 {
+                        cmd.append_switch_with_value(Some(&feat), Some(&val));
                     }
                 }
             }
@@ -11449,6 +11535,13 @@ fn main() {
         rmb_log!("rmb-shell: failed to parse command line");
         std::process::exit(1);
     };
+    // AI quiet launch: `--hidden` (or RMB_HIDDEN=1) keeps the main window invisible and out
+    // of the taskbar; `RMB_SHOW_WINDOW=1` explicitly opts back into a visible window.
+    let hidden_switch = cmd_line.has_switch(Some(&CefString::from("hidden"))) != 0;
+    HIDDEN_LAUNCH.store(
+        (hidden_switch || env_flag("RMB_HIDDEN")) && !env_flag("RMB_SHOW_WINDOW"),
+        Ordering::Relaxed,
+    );
 
     // Sub-processes spawned by CEF re-enter main; execute_process handles them and tells us
     // whether this is the browser process (ret == -1) or a helper process (ret >= 0).
