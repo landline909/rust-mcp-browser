@@ -1314,13 +1314,16 @@ pub fn build_find_bar() -> Option<(Panel, Textfield, LabelButton)> {
     field.set_placeholder_text(Some(&CefString::from("在页面中查找")));
     let count = text_label("", 76, 28, COLOR_TEXT_INACTIVE, false)?;
     let mut prev_d = RmbFindBtn::new(1);
-    let prev = label_button_create(Some(&mut prev_d), Some(&CefString::from("↑")))?;
+    let prev = label_button_create(Some(&mut prev_d), Some(&CefString::from("")))?;
+    set_icon_states(&prev, 0xE70E, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
     prev.set_tooltip_text(Some(&CefString::from("上一个 (Shift+Enter)")));
     let mut next_d = RmbFindBtn::new(2);
-    let next = label_button_create(Some(&mut next_d), Some(&CefString::from("↓")))?;
+    let next = label_button_create(Some(&mut next_d), Some(&CefString::from("")))?;
+    set_icon_states(&next, 0xE70D, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
     next.set_tooltip_text(Some(&CefString::from("下一个 (Enter)")));
     let mut close_d = RmbFindBtn::new(3);
-    let close = label_button_create(Some(&mut close_d), Some(&CefString::from("✕")))?;
+    let close = label_button_create(Some(&mut close_d), Some(&CefString::from("")))?;
+    set_icon_states(&close, 0xE8BB, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
     close.set_tooltip_text(Some(&CefString::from("关闭查找 (Esc)")));
 
     let bar = panel_create(None)?;
