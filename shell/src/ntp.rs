@@ -1,0 +1,281 @@
+//! Built-in local New Tab Page (`rmb://newtab/`).
+//!
+//! The real page is a generated static HTML file in `<profile>/newtab.html` (no network, no
+//! remote assets) so it renders offline; tabs keep `rmb://newtab/` as their canonical URL.
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use std::path::{Path, PathBuf};
+
+pub const NEWTAB_URL: &str = "rmb://newtab/";
+const LOGO_PNG: &[u8] = include_bytes!("../icon/rmb-256.png");
+
+const GLOBE_SVG: &str = r#"data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235F6368' stroke-width='1.6'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M3 12h18M12 3c2.8 2.6 4.2 5.6 4.2 9S14.8 18.4 12 21M12 3C9.2 5.6 7.8 8.6 7.8 12S9.2 18.4 12 21'/%3E%3C/svg%3E"#;
+
+pub fn is_newtab_url(url: &str) -> bool {
+    let s = url.trim();
+    s == NEWTAB_URL || s == "rmb://newtab"
+}
+
+pub fn html_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("newtab.html")
+}
+
+fn encode_path_part(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn file_url_base(profile_dir: &Path) -> String {
+    let p = html_path(profile_dir);
+    let norm = p.to_string_lossy().replace('\\', "/");
+    let norm = norm.trim_start_matches('/').to_string();
+    format!("file:///{}", encode_path_part(&norm))
+}
+
+/// True when `url` points at the generated new-tab HTML of this profile.
+pub fn is_ntp_file_url(profile_dir: &Path, url: &str) -> bool {
+    let base = file_url_base(profile_dir);
+    let u = url.trim();
+    let u = u.split(['?', '#']).next().unwrap_or(u);
+    u.eq_ignore_ascii_case(&base)
+}
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn js_str(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => {}
+            '<' => out.push_str("\\u003c"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn shortcut_cards(profile_dir: &Path) -> (String, usize) {
+    let bookmarks: Vec<(String, String)> = crate::UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ui| {
+                let mut bar: Vec<(String, String)> = Vec::new();
+                let mut other: Vec<(String, String)> = Vec::new();
+                for bm in &ui.bookmarks {
+                    let url = bm.url.trim();
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        continue;
+                    }
+                    let title = if bm.title.trim().is_empty() {
+                        crate::title_from_url(url)
+                    } else {
+                        bm.title.trim().to_string()
+                    };
+                    let is_root = bm.folder.as_deref().map_or(true, |f| f.is_empty());
+                    if is_root {
+                        bar.push((title, url.to_string()));
+                    } else {
+                        other.push((title, url.to_string()));
+                    }
+                }
+                bar.extend(other);
+                bar.truncate(8);
+                bar
+            })
+            .unwrap_or_default()
+    });
+    let mut cards = String::new();
+    for (title, url) in &bookmarks {
+        let bytes = crate::favicon::bytes_for_url(profile_dir, url);
+        if bytes.is_none() {
+            crate::favicon::ensure_for_url(url);
+        }
+        let icon = match bytes {
+            Some(png) => format!("data:image/png;base64,{}", B64.encode(&png)),
+            None => GLOBE_SVG.to_string(),
+        };
+        let host = crate::favicon::host_key(url);
+        let initial: String = title.chars().take(1).collect();
+        let tile_inner = if icon == GLOBE_SVG {
+            format!("<img class=\"fav\" src=\"{}\" alt=\"\">", icon)
+        } else {
+            format!(
+                "<img class=\"fav\" src=\"{}\" alt=\"\" onerror=\"this.style.display='none';this.nextElementSibling.style.display='inline'\"><span class=\"letter\" style=\"display:none\">{}</span>",
+                icon,
+                esc(&initial)
+            )
+        };
+        cards.push_str(&format!(
+            "<a class=\"card\" href=\"{}\" title=\"{}\"><span class=\"tile\">{}</span><span class=\"meta\"><span class=\"ct\">{}</span><span class=\"ch\">{}</span></span></a>",
+            esc(url),
+            esc(url),
+            tile_inner,
+            esc(&crate::truncate_label(title, 24)),
+            esc(&host)
+        ));
+    }
+    let n = bookmarks.len();
+    (cards, n)
+}
+
+/// Regenerate `<profile>/newtab.html` from current settings + bookmarks; returns its file URL.
+pub fn prepare(profile_dir: &Path) -> Option<String> {
+    let st = crate::settings_now();
+    let (engine_name, search_prefix) = crate::settings::engine_by_key(&st.search_engine)
+        .map(|(_, name, prefix)| (name.to_string(), prefix.to_string()))
+        .unwrap_or_else(|| ("Bing".to_string(), "https://www.bing.com/search?q=".to_string()));
+    let (cards, n) = shortcut_cards(profile_dir);
+    let cards_block = if n > 0 {
+        format!(
+            "<section class=\"shortcuts\"><div class=\"sec-title\">常用站点</div><div class=\"grid\">{cards}</div></section>"
+        )
+    } else {
+        "<section class=\"shortcuts\"><div class=\"hint\">把常访问的网站加入收藏，书签栏里的站点会出现在这里。</div></section>"
+            .to_string()
+    };
+    let logo = B64.encode(LOGO_PNG);
+    let html = format!(
+        r#"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>新标签页</title>
+<style>
+*{{box-sizing:border-box}}
+html,body{{height:100%;margin:0}}
+body{{font-family:"Microsoft YaHei UI","Microsoft YaHei","Segoe UI",system-ui,sans-serif;background:#fff;color:#1f1f1f;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;padding:24px 28px 40px;gap:0}}
+.brand{{display:flex;flex-direction:column;align-items:center;gap:10px;margin-bottom:24px;user-select:none}}
+.brand img{{width:64px;height:64px;border-radius:14px}}
+.brand .name{{font-size:22px;font-weight:700;letter-spacing:.5px;color:#1f1f1f}}
+.brand .sub{{font-size:13px;color:#80868b}}
+.searchwrap{{width:min(640px,100%);margin-bottom:28px}}
+form{{display:flex;align-items:center;background:#f1f3f4;border:1px solid #dfe1e5;border-radius:24px;padding:0 10px 0 18px;height:52px;transition:background .15s,border-color .15s,box-shadow .15s}}
+form:focus-within{{background:#fff;border-color:#d2e3fc;box-shadow:0 1px 6px rgba(32,33,36,.18)}}
+form svg{{flex:none;width:20px;height:20px;color:#5f6368}}
+input#q{{flex:1;border:0;outline:0;background:transparent;font:15px/1.4 inherit;padding:0 12px;min-width:0;color:#1f1f1f}}
+input#q::placeholder{{color:#80868b}}
+button{{flex:none;border:0;background:#1a73e8;color:#fff;border-radius:18px;height:34px;padding:0 16px;font:13px inherit;cursor:pointer}}
+button:hover{{background:#1765cc}}
+.shortcuts{{width:min(720px,100%)}}
+.sec-title{{font-size:13px;color:#5f6368;margin:0 4px 10px;display:flex;align-items:center;gap:6px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(152px,1fr));gap:10px}}
+.card{{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;text-decoration:none;color:#1f1f1f;border:1px solid transparent;min-width:0}}
+.card:hover{{background:#f1f3f4;border-color:#e8eaed}}
+.tile{{flex:none;width:36px;height:36px;border-radius:9px;background:#f8f9fa;border:1px solid #ebedef;display:flex;align-items:center;justify-content:center;overflow:hidden}}
+.fav{{width:20px;height:20px;object-fit:contain}}
+.letter{{font-size:15px;font-weight:700;color:#5f6368}}
+.meta{{display:flex;flex-direction:column;min-width:0;flex:1}}
+.ct{{font-size:13px;color:#202124;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.ch{{font-size:11px;color:#80868b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.hint{{font-size:13px;color:#80868b;background:#f8f9fa;border:1px dashed #dadce0;border-radius:10px;padding:14px 16px;text-align:center}}
+.foot{{margin-top:20px;font-size:11px;color:#9aa0a6}}
+@media (max-height:520px){{body{{justify-content:flex-start;padding-top:14px}}.brand{{margin-bottom:12px}}.brand img{{width:44px;height:44px}}.brand .name{{font-size:18px}}.searchwrap{{margin-bottom:16px}}form{{height:44px}}}}
+</style></head>
+<body>
+<div class="brand">
+  <img src="data:image/png;base64,{logo}" alt="RMB 浏览器">
+  <div class="name">RMB 浏览器</div>
+  <div class="sub">无广告 · 无捆绑推荐 · 默认本地</div>
+</div>
+<div class="searchwrap">
+  <form id="sf" autocomplete="off">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+    <input id="q" placeholder="搜索或输入网址" spellcheck="false" autofocus>
+    <button type="submit">搜索</button>
+  </form>
+</div>
+{cards_block}
+<div class="foot">RMB 浏览器 · 本地新标签页</div>
+<script>
+(function(){{
+  var PREFIX='{prefix}', ENGINE='{engine}';
+  var q=document.getElementById('q');
+  q.focus();
+  function isLocal(hostPort){{
+    var h=hostPort.split(':')[0].toLowerCase();
+    if(h==='localhost'||/^\d+\.\d+\.\d+\.\d+$/.test(h)||h.indexOf('.')<0) return true;
+    return /\.(local|lan|internal|intranet|corp|home)$/.test(h);
+  }}
+  function target(raw){{
+    var s=(raw||'').trim();
+    if(!s) return '';
+    if(/^(https?|file|about|data):/i.test(s)) return s;
+    var hasSpace=/\s/.test(s);
+    var looksHost=!hasSpace&&(s.indexOf('.')>=0||s.indexOf('localhost')===0||(/^[^:]+:\d+/.test(s)));
+    if(looksHost){{ return (isLocal(s.split('/')[0])?'http://':'https://')+s; }}
+    return PREFIX+encodeURIComponent(s);
+  }}
+  document.getElementById('sf').addEventListener('submit',function(e){{
+    e.preventDefault();
+    var t=target(q.value);
+    if(t) location.href=t;
+  }});
+  document.addEventListener('keydown',function(e){{
+    if(e.key==='Escape'){{ if(document.activeElement===q){{ q.blur(); }} }}
+    if((e.ctrlKey||e.metaKey)&&(e.key==='l'||e.key==='L')){{ /* let the shell accelerator handle Ctrl+L */ }}
+  }},true);
+  window.addEventListener('pageshow',function(){{ setTimeout(function(){{ if(!document.activeElement||document.activeElement===document.body) q.focus(); }},0); }});
+}})();
+</script>
+</body></html>"#,
+        logo = logo,
+        cards_block = cards_block,
+        prefix = js_str(&search_prefix),
+        engine = js_str(&engine_name),
+    );
+    let path = html_path(profile_dir);
+    let _ = std::fs::create_dir_all(profile_dir);
+    let tmp = path.with_extension("html.tmp");
+    if std::fs::write(&tmp, html.as_bytes()).is_err() {
+        return None;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        if std::fs::write(&path, html.as_bytes()).is_err() {
+            return None;
+        }
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    Some(format!("{}?v={}", file_url_base(profile_dir), ms))
+}
+
+/// Map a canonical / marker new-tab URL to the actual local file URL.
+pub fn resolve_nav_url(url: &str) -> String {
+    if !is_newtab_url(url) {
+        return url.to_string();
+    }
+    let dir = crate::UI
+        .with(|cell| cell.borrow().as_ref().map(|u| u.profile_dir.clone()))
+        .or_else(|| crate::DATA_DIR.get().map(PathBuf::from));
+    match dir.and_then(|d| prepare(&d)) {
+        Some(u) => u,
+        None => "about:blank".to_string(),
+    }
+}

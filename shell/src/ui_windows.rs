@@ -719,11 +719,21 @@ wrap_button_delegate! {
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 76, height: 28 }
+            Size {
+                width: if self.action >= 3 { 52 } else { 76 },
+                height: 28,
+            }
         }
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            if self.action >= 3 {
+                let id = DOWNLOADS.with(|cell| cell.borrow().get(self.idx).map(|d| d.id));
+                if let Some(id) = id {
+                    crate::download_action(id, self.action);
+                }
+                return;
+            }
             let path = DOWNLOADS.with(|cell| cell.borrow().get(self.idx).map(|d| d.path.clone()));
             let Some(path) = path else {
                 return;
@@ -780,17 +790,44 @@ fn downloads_refresh() {
                 line.add_child_view(Some(&mut v));
                 layout.set_flex_for_view(Some(&mut v), 1);
             }
-            if it.state == "done" || it.state == "downloading" {
-                if it.state == "done" {
+            match it.state.as_str() {
+                "done" => {
                     let mut d = RmbDlRowBtn::new(idx, 1);
                     if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("打开"))) {
                         add(&line, View::from(&b));
                     }
+                    let mut d = RmbDlRowBtn::new(idx, 2);
+                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("文件夹"))) {
+                        add(&line, View::from(&b));
+                    }
                 }
-                let mut d = RmbDlRowBtn::new(idx, 2);
-                if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("文件夹"))) {
-                    add(&line, View::from(&b));
+                "downloading" => {
+                    let mut d = RmbDlRowBtn::new(idx, 3);
+                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("暂停"))) {
+                        add(&line, View::from(&b));
+                    }
+                    let mut d = RmbDlRowBtn::new(idx, 5);
+                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("取消"))) {
+                        add(&line, View::from(&b));
+                    }
                 }
+                "paused" => {
+                    let mut d = RmbDlRowBtn::new(idx, 4);
+                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("继续"))) {
+                        add(&line, View::from(&b));
+                    }
+                    let mut d = RmbDlRowBtn::new(idx, 5);
+                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("取消"))) {
+                        add(&line, View::from(&b));
+                    }
+                }
+                "interrupted" | "canceled" => {
+                    let mut d = RmbDlRowBtn::new(idx, 6);
+                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("重试"))) {
+                        add(&line, View::from(&b));
+                    }
+                }
+                _ => {}
             }
             add(&ui.list, View::from(&line));
         }
@@ -1008,6 +1045,20 @@ fn schedule_history_window_refresh() {
     post_task(ThreadId::UI, Some(&mut task));
 }
 
+/// Rebuild the history window rows (when it is open) so freshly cached favicons appear live.
+pub(crate) fn refresh_history_window_if_open() {
+    let open = HISTWIN_UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|u| u.window.clone())
+            .map(|w| w.is_closed() == 0)
+            .unwrap_or(false)
+    });
+    if open {
+        history_window_refresh();
+    }
+}
+
 fn history_window_refresh() {
     let query = HISTWIN_UI.with(|cell| {
         cell.borrow()
@@ -1069,6 +1120,19 @@ fn history_window_refresh() {
             } else {
                 v.title.clone()
             };
+            // 16px site favicon (cached PNG, globe fallback), same as tab / bookmarks bar.
+            {
+                let bytes = favicon::current_profile_dir()
+                    .and_then(|d| favicon::bytes_for_url(&d, &v.url));
+                let mut slot = RmbFaviconSlot::new(18, 24);
+                if let Some(icon_btn) =
+                    label_button_create(Some(&mut slot), Some(&CefString::from("")))
+                {
+                    icon_btn.set_tooltip_text(None);
+                    favicon::set_icon_image(&icon_btn, bytes.as_deref());
+                    add(&line, View::from(&icon_btn));
+                }
+            }
             let text = format!(
                 "{}  ·  {}  ·  {}",
                 truncate_label(&title, 46),
