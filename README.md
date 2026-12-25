@@ -174,6 +174,23 @@ curl http://127.0.0.1:9222/json/version
 
 然后把 MCP 服务指向它：`RMB_CDP_PORT=9222 rust-mcp-browser.exe`。详细构建/运行时文件复制说明见 [`shell/README.md`](shell/README.md)。
 
+### 无头渲染 / 离屏截图（headless screenshot，等价 Edge 无头 `--screenshot`）
+
+`rmb-shell.exe --headless [--headless=new] --screenshot=<out.png> [--window-size=W,H] [--default-background-color=AARRGGBB] [--user-data-dir=<dir>] [--timeout-ms=<ms>] [--virtual-time-budget=<ms>] [--url=<url> | <url>]`
+
+- 走 CEF **离屏渲染（OSR）**：`Settings.windowless_rendering_enabled=1` + `WindowInfo::set_as_windowless` + `RenderHandler::on_paint`（BGRA 预乘 → 反预乘 RGBA，按 `--default-background-color` 合成底色调色），`LoadHandler::on_load_end` 后再取完整视口帧，写 PNG（`png` crate，RGBA8）后退出。
+- **不建可见窗口**、不转发单实例、不占 9222/9223、不启动控制口 / 悬浮轮询 / 主界面；主实例照常运行。`--headless` 开关在传给 CEF 前会被移除（避免 Chromium 自身的 headless 模式吞掉 OSR 绘制）。
+- 参数对齐 Edge/Chrome 无头：`--disable-gpu`、`--hide-scrollbars`、`--no-first-run`、`--no-default-browser-check`、`--use-mock-keychain`、`--password-store=basic`、`--disable-extensions` 接受并忽略；未知 `--xxx` 开关也忽略。
+- 背景：`--default-background-color=00000000` 透明底（alpha=0），`FFFFFFFF` 白底（默认），其它按 `AARRGGBB` 填充。
+- 数据目录：不给 `--user-data-dir` 时用 `%TEMP%\rmb-headless-<pid>` 独占临时目录（内存缓存，不落盘 profile）并在退出前删除，**绝不写主实例的 `rmb-shell-data`**；给了就在该目录保留 profile/缓存。
+- 输入：`http(s)://`、`file://`、`data:`、`rmb://` 或本地路径（自动转 `file:///` 并做中文 / 空格百分号编码，也可用 `--url=<url>`）。
+- 超时与失败：`--timeout-ms`（默认 30000）覆盖加载+出图；`--virtual-time-budget` 在加载完成后额外等待指定毫秒再截（不是 Chromium 虚拟时间调度）。退出码 `0` 成功 / `1` 通用失败（加载错、CEF 初始化失败、写文件失败）/ `2` 参数错 / `3` 超时；失败原因写 stderr，PNG 先写 `.tmp-<pid>` 再改名，失败不留下半截文件。`--help` / `-h` 打印全部参数。
+
+```sh
+rmb-shell.exe --headless=new --screenshot=out.png --window-size=96,96 \
+  --default-background-color=00000000 --timeout-ms=15000 "file:///C:/assets/render.html"
+```
+
 附着模式（`RMB_CDP_PORT` / `RMB_CDP_WS`）不经过 chromiumoxide，改用自带的轻量 CDP 客户端（`src/cdp.rs`，单条浏览器级 WebSocket + `Target.attachToTarget { flatten: true }`），因此能完整驱动 CEF 里的页面：导航、快照、点击/填表、eval、截图、多标签都已在 `rmb-shell` 上通过冒烟测试，与默认启动模式等价。附着模式下退出服务不会关闭被附着的浏览器。
 
 **AI 调用默认静默（0.7.10）**：不配置任何环境变量时，MCP 服务不再拉起可见的 Edge/Chrome，而是按顺序：
