@@ -55,7 +55,10 @@ pub fn save(dir: &Path, s: &Session) {
 /// Drop non-web URLs (about:blank, chrome://, …) that are not worth restoring.
 pub fn restorable(url: &str) -> bool {
     let u = url.trim();
-    (u.starts_with("http://") || u.starts_with("https://") || u.starts_with("file://"))
+    (u.starts_with("http://")
+        || u.starts_with("https://")
+        || u.starts_with("file://")
+        || u == "rmb://newtab/")
         && u.len() > 8
 }
 

@@ -20,8 +20,10 @@ mod backup_ui;
 mod bookmarks;
 mod bubble;
 mod downloads;
+mod favicon;
 mod history;
 mod import;
+mod ntp;
 mod overview_page;
 mod pill;
 mod perms;
@@ -78,7 +80,7 @@ fn log_write(text: &str) {
 #[macro_export]
 macro_rules! dbg_ui {
     ($($arg:tt)*) => {
-        if debug_ui() {
+        if $crate::debug_ui() {
             $crate::log_write(&format!("{}\n", format_args!($($arg)*)));
         }
     };
@@ -191,6 +193,7 @@ const CM_FIND: i32 = 7035;
 const CM_ZOOM_IN: i32 = 7036;
 const CM_ZOOM_OUT: i32 = 7037;
 const CM_ZOOM_RESET: i32 = 7038;
+const CM_MUTE_TAB: i32 = 7041;
 const CM_VIEW_SOURCE: i32 = 7039;
 const CM_DEVTOOLS: i32 = 7040;
 
@@ -226,7 +229,9 @@ struct TabEntry {
     browser_view: BrowserView,
     browser_id: Option<i32>,
     tab_panel: Panel,
+    icon_button: LabelButton,
     title_button: LabelButton,
+    audio_button: LabelButton,
     close_button: LabelButton,
     title: String,
     url: String,
@@ -236,6 +241,10 @@ struct TabEntry {
     zoom: f64,
     /// Pinned tabs sit at the left of the tab bar, show a 📌 prefix and ignore the close button.
     pinned: bool,
+    /// CEF AudioHandler reported an active audio stream for this tab.
+    audible: bool,
+    /// This tab's audio is muted (browser host set_audio_muted).
+    muted: bool,
 }
 
 /// Handles used by the toolbar/tab callbacks (all UI-thread only).
@@ -330,6 +339,8 @@ struct UiHandles {
     content: Panel,
     content_layout: BoxLayout,
     address: Textfield,
+    /// Transient zoom percentage chip right of the address bar (hidden unless zooming).
+    zoom_toast: LabelButton,
     star_button: LabelButton,
     key_button: LabelButton,
     bookmarks_bar: Panel,
@@ -636,6 +647,9 @@ thread_local! {
     static SETTINGS: RefCell<settings::Settings> = RefCell::new(settings::Settings::default());
     /// In-memory download records shown by the downloads window.
     static DOWNLOADS: RefCell<Vec<downloads::Item>> = const { RefCell::new(Vec::new()) };
+    /// Live CEF download callbacks keyed by download id (pause / resume / cancel).
+    static DOWNLOAD_CTRL: RefCell<std::collections::HashMap<u32, DownloadItemCallback>> =
+        RefCell::new(std::collections::HashMap::new());
     /// Find-in-page state (match count for the current query).
     static FIND_STATE: RefCell<(String, i32, i32)> = const { RefCell::new((String::new(), 0, 0)) };
     /// Address-bar history / bookmark completion: (typed prefix, candidates, index).
@@ -1310,6 +1324,27 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             start_manual_update_check();
             ("200 OK", "{\"ok\":true}".to_string())
         }
+        // Debug-only: drive a download row action (pause / resume / cancel / retry).
+        ("POST", "/control/dev/download") if debug_ui() => {
+            let id: u32 = query_param(query, "id")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let op = query_param(query, "op").unwrap_or_default();
+            let action = match op.as_str() {
+                "pause" => 3,
+                "resume" => 4,
+                "cancel" => 5,
+                "retry" => 6,
+                _ => 0,
+            };
+            if id == 0 || action == 0 {
+                ("400 Bad Request", "{\"error\":\"bad request\"}".to_string())
+            } else {
+                let mut task = RmbDownloadActionTask::new(id, action);
+                post_task(ThreadId::UI, Some(&mut task));
+                ("200 OK", "{\"ok\":true}".to_string())
+            }
+        }
         _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
     };
     let resp = format!(
@@ -1348,10 +1383,15 @@ wrap_task! {
             match self.what.as_str() {
                 "settings" => ui_windows::open_settings_window(),
                 "history" => ui_windows::open_history_window(),
+                "bookmarks" => open_bookmark_manager(BmPreset::None),
                 "downloads" => ui_windows::open_downloads_window(),
                 "find" => ui_windows::open_find_bar(),
                 "vault" => open_vault_window(),
                 "restore" => restore_closed_tab(),
+                "mute" => toggle_active_tab_mute(),
+                "zoom-in" => zoom_active_tab(ZoomCommand::IN),
+                "zoom-out" => zoom_active_tab(ZoomCommand::OUT),
+                "zoom-reset" => zoom_active_tab(ZoomCommand::RESET),
                 "bm-export" => export_bookmarks_html(),
                 "bm-import" => import_bookmarks_html(),
                 "tab" => {
@@ -1798,7 +1838,7 @@ fn navigate_to(input: &str) {
 
 fn visible_url(url: &str) -> &str {
     let s = url.trim();
-    if s == "about:blank" {
+    if s == "about:blank" || ntp::is_newtab_url(s) {
         ""
     } else {
         s
@@ -1807,6 +1847,9 @@ fn visible_url(url: &str) -> &str {
 
 fn title_from_url(url: &str) -> String {
     let s = url.trim();
+    if ntp::is_newtab_url(s) {
+        return "新标签页".to_string();
+    }
     if s.is_empty() || s == "about:blank" {
         return "New Tab".to_string();
     }
@@ -1974,10 +2017,14 @@ fn update_tab_styles(ui: &UiHandles) {
                 COLOR_TAB_INACTIVE
             };
             t.tab_panel.set_background_color(tab_bg);
+            t.icon_button.set_background_color(tab_bg);
             t.title_button.set_background_color(tab_bg);
+            t.audio_button.set_background_color(tab_bg);
             t.close_button.set_background_color(tab_bg);
             View::from(&t.tab_panel).invalidate_layout();
+            View::from(&t.icon_button).invalidate_layout();
             View::from(&t.title_button).invalidate_layout();
+            View::from(&t.audio_button).invalidate_layout();
             View::from(&t.close_button).invalidate_layout();
             let color = if active {
                 COLOR_TEXT_ACTIVE
@@ -2094,6 +2141,10 @@ fn icon_png(glyph: u32, color: u32, size: u32) -> Option<&'static [u8]> {
         (0xE8BB, ICON_GRAY, 16) => include_bytes!("icons/e8bb_5f6368_16.png"),
         (0xE8BB, ICON_RED, 16) => include_bytes!("icons/e8bb_c42b1c_16.png"),
         (0xE8BB, ICON_WHITE, 16) => include_bytes!("icons/e8bb_ffffff_16.png"),
+        (0xE767, ICON_GRAY, 14) => include_bytes!("icons/e767_5f6368_14.png"),
+        (0xE767, ICON_DARK, 14) => include_bytes!("icons/e767_1f1f1f_14.png"),
+        (0xE74F, ICON_GRAY, 14) => include_bytes!("icons/e74f_5f6368_14.png"),
+        (0xE74F, ICON_DARK, 14) => include_bytes!("icons/e74f_1f1f1f_14.png"),
         (0xE72B, ICON_GRAY, 16) => include_bytes!("icons/e72b_5f6368_16.png"),
         (0xE72B, ICON_DARK, 16) => include_bytes!("icons/e72b_1f1f1f_16.png"),
         (0xE72A, ICON_GRAY, 16) => include_bytes!("icons/e72a_5f6368_16.png"),
@@ -2201,8 +2252,15 @@ fn update_star(ui: &UiHandles) {
     ui.star_button.set_tooltip_text(Some(&CefString::from(tip)));
 }
 
-fn make_bookmark_chip(title: &str, url: &str) -> Option<Panel> {
+fn make_bookmark_chip(profile_dir: &std::path::Path, title: &str, url: &str) -> Option<Panel> {
     let short = truncate_label(title, 20);
+    let mut icon_delegate = RmbFaviconSlot::new(18, 22);
+    let icon_button =
+        label_button_create(Some(&mut icon_delegate), Some(&CefString::from("")))?;
+    icon_button.set_tooltip_text(None);
+    let bytes = favicon::bytes_for_url(profile_dir, url);
+    favicon::set_icon_image(&icon_button, bytes.as_deref());
+
     let mut title_delegate = RmbBookmarkButton::new(url.to_string());
     let title_button =
         label_button_create(Some(&mut title_delegate), Some(&CefString::from(short.as_str())))?;
@@ -2221,13 +2279,15 @@ fn make_bookmark_chip(title: &str, url: &str) -> Option<Panel> {
     chip.set_background_color(COLOR_BOOKMARKS_BAR);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
-        between_child_spacing: 0,
+        between_child_spacing: 2,
         inside_border_horizontal_spacing: 4,
         inside_border_vertical_spacing: 2,
         cross_axis_alignment: AxisAlignment::CENTER,
         default_flex: 0,
         ..Default::default()
     }))?;
+    let mut iv = View::from(&icon_button);
+    chip.add_child_view(Some(&mut iv));
     let mut tv = View::from(&title_button);
     chip.add_child_view(Some(&mut tv));
     let mut rv = View::from(&remove_button);
@@ -2271,7 +2331,7 @@ fn rebuild_bookmarks_bar_now() {
         }
         for bm in &ui.bookmarks {
             if bm.folder.as_deref().map_or(true, |f| f.is_empty()) {
-                if let Some(chip) = make_bookmark_chip(&bm.title, &bm.url) {
+                if let Some(chip) = make_bookmark_chip(&ui.profile_dir, &bm.title, &bm.url) {
                     let mut v = View::from(&chip);
                     ui.bookmarks_bar.add_child_view(Some(&mut v));
                 }
@@ -2759,12 +2819,12 @@ fn bm_rebuild_rows() {
             .map(|ui| CefString::from(&ui.filter.text()).to_string().trim().to_lowercase())
             .unwrap_or_default()
     });
-    let (rows, labels): (Vec<BmRow>, Vec<(String, bool)>) = UI.with(|cell| {
+    let (rows, labels): (Vec<BmRow>, Vec<(String, bool, Option<String>)>) = UI.with(|cell| {
         let borrow = cell.borrow();
         let Some(ui) = borrow.as_ref() else {
             return (Vec::new(), Vec::new());
         };
-        let mut folder_rows: Vec<(BmRow, String)> = Vec::new();
+        let mut folder_rows: Vec<(BmRow, (String, bool, Option<String>))> = Vec::new();
         let mut rows = Vec::new();
         let mut labels = Vec::new();
         for path in bookmarks::all_folders(&ui.bookmarks_meta, &ui.bookmarks) {
@@ -2785,7 +2845,7 @@ fn bm_rebuild_rows() {
                 })
                 .count();
             let label = format!("{}📁 {}  ({count})", "　".repeat(depth), leaf);
-            folder_rows.push((BmRow::Folder(path), label));
+            folder_rows.push((BmRow::Folder(path), (label, true, None)));
         }
         for bm in &ui.bookmarks {
             let folder_text = bm.folder.clone().unwrap_or_default();
@@ -2807,15 +2867,16 @@ fn bm_rebuild_rows() {
                 truncate_label(&bm.url, 48)
             );
             rows.push(BmRow::Bookmark(bookmarks::entry_key(bm)));
-            labels.push((label, false));
+            labels.push((label, false, Some(bm.url.clone())));
         }
         if query.is_empty() {
             // Tree view: folders first, then all bookmarks.
             let mut fr: Vec<BmRow> = Vec::with_capacity(folder_rows.len() + rows.len());
-            let mut fl: Vec<(String, bool)> = Vec::with_capacity(folder_rows.len() + labels.len());
+            let mut fl: Vec<(String, bool, Option<String>)> =
+                Vec::with_capacity(folder_rows.len() + labels.len());
             for (r, l) in folder_rows {
                 fr.push(r);
-                fl.push((l, true));
+                fl.push(l);
             }
             fr.extend(rows);
             fl.extend(labels);
@@ -2824,7 +2885,7 @@ fn bm_rebuild_rows() {
             // Search: matching bookmarks on top (visible without scrolling), matching folders after.
             for (r, l) in folder_rows {
                 rows.push(r);
-                labels.push((l, true));
+                labels.push(l);
             }
             (rows, labels)
         }
@@ -2835,19 +2896,54 @@ fn bm_rebuild_rows() {
         let Some(ui) = borrow.as_ref() else {
             return;
         };
+        let profile_dir = UI.with(|c| c.borrow().as_ref().map(|u| u.profile_dir.clone()));
         clear_children(&ui.list);
-        for (i, (label, is_folder)) in labels.iter().enumerate() {
+        for (i, (label, is_folder, url)) in labels.iter().enumerate() {
             let Some(row) = rows.get(i) else { continue };
             let mut delegate = RmbBmRowButton::new(row.clone());
-            if let Some(btn) =
+            let Some(btn) =
                 label_button_create(Some(&mut delegate), Some(&CefString::from(label.as_str())))
-            {
-                btn.set_horizontal_alignment(HorizontalAlignment::LEFT);
-                let color = if *is_folder { COLOR_TEXT_ACTIVE } else { 0xFF_3C4043 };
-                for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-                    btn.set_text_color(state, color);
+            else {
+                continue;
+            };
+            btn.set_horizontal_alignment(HorizontalAlignment::LEFT);
+            let color = if *is_folder { COLOR_TEXT_ACTIVE } else { 0xFF_3C4043 };
+            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                btn.set_text_color(state, color);
+            }
+            let mut v = View::from(&btn);
+            if let Some(url) = url {
+                let Some(row_panel) = panel_create(None) else {
+                    continue;
+                };
+                let Some(layout) = row_panel.set_to_box_layout(Some(&BoxLayoutSettings {
+                    horizontal: 1,
+                    between_child_spacing: 4,
+                    inside_border_horizontal_spacing: 2,
+                    inside_border_vertical_spacing: 0,
+                    cross_axis_alignment: AxisAlignment::CENTER,
+                    default_flex: 0,
+                    ..Default::default()
+                })) else {
+                    continue;
+                };
+                let bytes = profile_dir
+                    .as_ref()
+                    .and_then(|d| favicon::bytes_for_url(d, url));
+                let mut slot_delegate = RmbFaviconSlot::new(18, 22);
+                if let Some(icon_btn) =
+                    label_button_create(Some(&mut slot_delegate), Some(&CefString::from("")))
+                {
+                    icon_btn.set_tooltip_text(None);
+                    favicon::set_icon_image(&icon_btn, bytes.as_deref());
+                    let mut iv = View::from(&icon_btn);
+                    row_panel.add_child_view(Some(&mut iv));
                 }
-                let mut v = View::from(&btn);
+                row_panel.add_child_view(Some(&mut v));
+                layout.set_flex_for_view(Some(&mut v), 1);
+                let mut rv = View::from(&row_panel);
+                ui.list.add_child_view(Some(&mut rv));
+            } else {
                 ui.list.add_child_view(Some(&mut v));
             }
         }
@@ -3502,6 +3598,7 @@ enum HistAction {
 struct HistRowView {
     title: String,
     subtitle: String,
+    url: String,
     action: HistAction,
     closable: bool,
 }
@@ -3570,7 +3667,7 @@ fn mode_button_clicked() {
         // ▴ -> ✕ incognito: close the panel and switch to a private tab.
         close_history_panel();
         set_active_space_incognito(true);
-        open_new_tab("about:blank");
+        open_new_tab(ntp::NEWTAB_URL);
     } else {
         // ▾ -> ▴ open the panel.
         open_history_panel();
@@ -3801,6 +3898,7 @@ fn hist_collect(query: &str) -> (Vec<HistRowView>, Vec<HistRowView>, Vec<HistRow
                 rows.push(HistRowView {
                     title,
                     subtitle: sub,
+                    url: t.url.clone(),
                     action: HistAction::OpenTab {
                         space_id: space.id,
                         tab_id: t.id,
@@ -3831,6 +3929,7 @@ fn hist_collect(query: &str) -> (Vec<HistRowView>, Vec<HistRowView>, Vec<HistRow
                         history::domain_of(&v.url),
                         history::time_ago(v.time, now)
                     ),
+                    url: v.url.clone(),
                     action: HistAction::Reopen {
                         url: v.url.clone(),
                     },
@@ -3856,6 +3955,7 @@ fn hist_collect(query: &str) -> (Vec<HistRowView>, Vec<HistRowView>, Vec<HistRow
                         history::domain_of(&v.url),
                         history::time_ago(v.time, now)
                     ),
+                    url: v.url.clone(),
                     action: HistAction::Visit {
                         url: v.url.clone(),
                     },
@@ -3937,6 +4037,21 @@ fn hist_add_row(list: &Panel, row: &HistRowView) {
     })) else {
         return;
     };
+    {
+        let profile_dir = UI.with(|c| c.borrow().as_ref().map(|u| u.profile_dir.clone()));
+        let bytes = profile_dir
+            .as_ref()
+            .and_then(|d| favicon::bytes_for_url(d, &row.url));
+        let mut slot_delegate = RmbFaviconSlot::new(18, 24);
+        if let Some(icon_btn) =
+            label_button_create(Some(&mut slot_delegate), Some(&CefString::from("")))
+        {
+            icon_btn.set_tooltip_text(None);
+            favicon::set_icon_image(&icon_btn, bytes.as_deref());
+            let mut iv = View::from(&icon_btn);
+            row_panel.add_child_view(Some(&mut iv));
+        }
+    }
     let mut texts_view = View::from(&texts);
     row_panel.add_child_view(Some(&mut texts_view));
     row_layout.set_flex_for_view(Some(&mut texts_view), 1);
@@ -5999,11 +6114,30 @@ fn create_browser_view(url: &str, context: Option<&RequestContext>) -> Option<Br
 
 /// Create the chip panel, title button and close button for one tab. `title` is already the
 /// final label text (`tab_label`); pinned tabs hide the close button and use a narrower chip.
-fn make_tab_widgets(id: u64, title: &str, pinned: bool) -> Option<(Panel, LabelButton, LabelButton)> {
+fn make_tab_widgets(
+    id: u64,
+    title: &str,
+    pinned: bool,
+) -> Option<(Panel, LabelButton, LabelButton, LabelButton, LabelButton)> {
+    // 16px site icon slot (grey globe until a favicon is cached; clicking activates the tab).
+    let mut icon_delegate = RmbTabIconButton::new(id);
+    let icon_button = label_button_create(Some(&mut icon_delegate), Some(&CefString::from("")))?;
+    icon_button.set_tooltip_text(Some(&CefString::from(title)));
+    favicon::set_icon_image(&icon_button, None);
+
     let mut title_delegate = RmbTabTitleButton::new(id, pinned);
     let title_button =
         label_button_create(Some(&mut title_delegate), Some(&CefString::from(title)))?;
     title_button.set_tooltip_text(Some(&CefString::from(title)));
+
+    // 14px audio indicator (speaker / muted) — hidden unless the tab plays or is muted.
+    let mut audio_delegate = RmbTabAudioButton::new(id);
+    let audio_button =
+        label_button_create(Some(&mut audio_delegate), Some(&CefString::from("")))?;
+    audio_button.set_background_color(COLOR_TAB_INACTIVE);
+    set_icon_states(&audio_button, 0xE767, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
+    audio_button.set_tooltip_text(Some(&CefString::from("正在播放声音（点击静音）")));
+    audio_button.set_visible(0);
 
     let mut close_delegate = RmbTabCloseButton::new(id);
     let close_button =
@@ -6012,6 +6146,7 @@ fn make_tab_widgets(id: u64, title: &str, pinned: bool) -> Option<(Panel, LabelB
     set_icon_states(&close_button, 0xE8BB, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
     if pinned {
         close_button.set_visible(0);
+        title_button.set_visible(0);
     }
 
     let tab_panel = panel_create(None)?;
@@ -6025,12 +6160,16 @@ fn make_tab_widgets(id: u64, title: &str, pinned: bool) -> Option<(Panel, LabelB
         default_flex: 0,
         ..Default::default()
     }))?;
+    let mut icon_view = View::from(&icon_button);
+    tab_panel.add_child_view(Some(&mut icon_view));
     let mut title_view = View::from(&title_button);
     tab_panel.add_child_view(Some(&mut title_view));
+    let mut audio_view = View::from(&audio_button);
+    tab_panel.add_child_view(Some(&mut audio_view));
     let mut close_view = View::from(&close_button);
     tab_panel.add_child_view(Some(&mut close_view));
 
-    Some((tab_panel, title_button, close_button))
+    Some((tab_panel, icon_button, title_button, audio_button, close_button))
 }
 
 /// Register an already-created BrowserView as a new tab in the active space, and activate it.
@@ -6063,20 +6202,25 @@ fn register_new_tab_ex(
         .unwrap_or_else(|| title_from_url(url));
     let initial_title = tab_label(&full_title, false);
     dbg_ui!("[rmb-tab] register id={id} insert_index={insert_index} browser_id={browser_id:?}");
-    let (tab_panel, title_button, close_button) = make_tab_widgets(id, &initial_title, false)?;
+    let (tab_panel, icon_button, title_button, audio_button, close_button) =
+        make_tab_widgets(id, &initial_title, false)?;
     let mut panel_view = View::from(&tab_panel);
     let entry = TabEntry {
         id,
         browser_view,
         browser_id,
         tab_panel,
+        icon_button,
         title_button,
+        audio_button,
         close_button,
         title: full_title,
         url: url.to_string(),
         incognito,
         zoom: 0.0,
         pinned: false,
+        audible: false,
+        muted: false,
     };
 
     let inserted = UI.with(|cell| {
@@ -6099,6 +6243,7 @@ fn register_new_tab_ex(
         return None;
     }
     dbg_ui!("[rmb-tab] inserted id={id} activate={activate}");
+    favicon::apply_cached_to_tab(id);
 
     if activate {
         activate_tab(id);
@@ -6140,8 +6285,8 @@ wrap_task! {
                     activate_tab(id);
                     session_save();
                 } else {
-                    dbg_ui!("[rmb-tab] restore batch created nothing; opening a blank tab");
-                    open_new_tab("about:blank");
+                    dbg_ui!("[rmb-tab] restore batch created nothing; opening a new tab page");
+                    open_new_tab(ntp::NEWTAB_URL);
                 }
                 return;
             }
@@ -6152,7 +6297,8 @@ wrap_task! {
                 let space = ui.active_space_ref()?;
                 space.context.clone()
             });
-            if let Some(browser_view) = create_browser_view(url, context.as_ref()) {
+            let load_url = ntp::resolve_nav_url(url);
+            if let Some(browser_view) = create_browser_view(&load_url, context.as_ref()) {
                 let mut ids = self.ids.clone();
                 if let Some(id) = register_new_tab_ex(browser_view, url, Some(title.as_str()), false)
                 {
@@ -6199,7 +6345,7 @@ fn open_restored_tabs(tabs: Vec<session::Tab>, active_idx: usize) {
         .map(|t| (t.url, t.title))
         .collect();
     if entries.is_empty() {
-        open_new_tab("about:blank");
+        open_new_tab(ntp::NEWTAB_URL);
         return;
     }
     let active = active_idx.min(entries.len() - 1);
@@ -6240,7 +6386,8 @@ fn open_new_tab_attempt(url: &str, attempts: u32) -> Option<u64> {
             space.context.clone()
         }
     });
-    match create_browser_view(url, context.as_ref()) {
+    let load_url = ntp::resolve_nav_url(url);
+    match create_browser_view(&load_url, context.as_ref()) {
         Some(browser_view) => register_new_tab(browser_view, url),
         None => {
             // A freshly created per-Space profile initializes asynchronously; CEF refuses to
@@ -6275,7 +6422,8 @@ fn open_extra_window(url: &str) {
             space.context.clone()
         }
     });
-    let Some(view) = create_browser_view(url, context.as_ref()) else {
+    let load_url = ntp::resolve_nav_url(url);
+    let Some(view) = create_browser_view(&load_url, context.as_ref()) else {
         dbg_ui!("[rmb-window] create browser view failed url={url}");
         return;
     };
@@ -6321,27 +6469,187 @@ fn restore_closed_tab() {
     }
 }
 
-/// Zoom the active tab in / out / back to 100% and remember the level on the tab.
+/// Zoom the active tab in / out / back to 100%, remember the level and flash a short "110%".
 fn zoom_active_tab(cmd: ZoomCommand) {
+    let level = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return None;
+        };
+        let Some(space) = ui.active_space_mut() else {
+            return None;
+        };
+        let Some(aid) = space.active_id else {
+            return None;
+        };
+        let Some(tab) = space.tabs.iter_mut().find(|t| t.id == aid) else {
+            return None;
+        };
+        if let Some(host) = tab.browser_view.browser().and_then(|b| b.host()) {
+            host.zoom(cmd);
+            tab.zoom = host.zoom_level();
+            Some(tab.zoom)
+        } else {
+            None
+        }
+    });
+    if let Some(level) = level {
+        show_zoom_toast(level);
+    }
+}
+
+thread_local! {
+    static ZOOM_TOAST_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Show "110%" beside the address bar for a moment (no new window, never steals focus).
+fn show_zoom_toast(level: f64) {
+    let percent = (100.0 * 1.2_f64.powf(level)).round() as i32;
+    let text = format!("{percent}%");
+    let gen = ZOOM_TOAST_GEN.with(|c| {
+        let n = c.get() + 1;
+        c.set(n);
+        n
+    });
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return;
+        };
+        ui.zoom_toast.set_text(Some(&CefString::from(text.as_str())));
+        ui.zoom_toast.set_visible(1);
+        View::from(&ui.zoom_toast).invalidate_layout();
+    });
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let mut task = RmbZoomToastHideTask::new(gen);
+        post_task(ThreadId::UI, Some(&mut task));
+    });
+}
+
+wrap_task! {
+    struct RmbZoomToastHideTask {
+        gen: u64,
+    }
+    impl Task {
+        fn execute(&self) {
+            let cur = ZOOM_TOAST_GEN.with(|c| c.get());
+            if cur != self.gen {
+                return;
+            }
+            UI.with(|cell| {
+                let borrow = cell.borrow();
+                let Some(ui) = borrow.as_ref() else {
+                    return;
+                };
+                ui.zoom_toast.set_visible(0);
+                ui.zoom_toast.set_text(Some(&CefString::from("")));
+                View::from(&ui.zoom_toast).invalidate_layout();
+            });
+        }
+    }
+}
+
+/// Repaint a tab's audio indicator from its `audible` / `muted` flags.
+fn refresh_tab_audio_widget(tab: &mut TabEntry) {
+    let show = tab.audible || tab.muted;
+    let (glyph, tip) = if tab.muted {
+        (0xE74F, "已静音（点击取消静音）")
+    } else {
+        (0xE767, "正在播放声音（点击静音）")
+    };
+    set_icon_states(&tab.audio_button, glyph, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
+    tab.audio_button.set_tooltip_text(Some(&CefString::from(tip)));
+    tab.audio_button.set_visible(if show { 1 } else { 0 });
+    View::from(&tab.audio_button).invalidate_layout();
+}
+
+/// Toggle mute on one tab (right-click menu or clicking the speaker in the tab).
+fn toggle_tab_mute(tab_id: u64) {
     UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ui) = borrow.as_mut() else {
             return;
         };
-        let Some(space) = ui.active_space_mut() else {
-            return;
-        };
-        let Some(aid) = space.active_id else {
-            return;
-        };
-        let Some(tab) = space.tabs.iter_mut().find(|t| t.id == aid) else {
-            return;
-        };
-        if let Some(host) = tab.browser_view.browser().and_then(|b| b.host()) {
-            host.zoom(cmd);
-            tab.zoom = host.zoom_level();
+        for space in &mut ui.spaces {
+            if let Some(tab) = space.tabs.iter_mut().find(|t| t.id == tab_id) {
+                let mute = !tab.muted;
+                if let Some(host) = tab.browser_view.browser().and_then(|b| b.host()) {
+                    host.set_audio_muted(if mute { 1 } else { 0 });
+                }
+                tab.muted = mute;
+                refresh_tab_audio_widget(tab);
+                dbg_ui!("[rmb-audio] tab={tab_id} muted={mute}");
+                break;
+            }
         }
     });
+}
+
+fn toggle_active_tab_mute() {
+    let id = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let space = ui.active_space_ref()?;
+        space.active_id
+    });
+    if let Some(id) = id {
+        toggle_tab_mute(id);
+    }
+}
+
+wrap_task! {
+    struct RmbAudioStateTask {
+        browser_id: i32,
+        playing: bool,
+    }
+    impl Task {
+        fn execute(&self) {
+            UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(ui) = borrow.as_mut() else {
+                    return;
+                };
+                let mut found = None;
+                for space in &mut ui.spaces {
+                    if let Some(tab) = space.tabs.iter_mut().find(|t| t.browser_id == Some(self.browser_id)) {
+                        if tab.audible != self.playing {
+                            tab.audible = self.playing;
+                            refresh_tab_audio_widget(tab);
+                        }
+                        found = Some(tab.id);
+                        break;
+                    }
+                }
+                dbg_ui!("[rmb-audio] browser={} playing={} tab={found:?}", self.browser_id, self.playing);
+            });
+        }
+    }
+}
+
+wrap_audio_handler! {
+    struct RmbAudioHandler;
+
+    impl AudioHandler {
+        fn on_audio_stream_started(
+            &self,
+            browser: Option<&mut Browser>,
+            _params: Option<&AudioParameters>,
+            _channels: i32,
+        ) {
+            if let Some(id) = browser.map(|b| b.identifier()) {
+                let mut task = RmbAudioStateTask::new(id, true);
+                post_task(ThreadId::UI, Some(&mut task));
+            }
+        }
+
+        fn on_audio_stream_stopped(&self, browser: Option<&mut Browser>) {
+            if let Some(id) = browser.map(|b| b.identifier()) {
+                let mut task = RmbAudioStateTask::new(id, false);
+                post_task(ThreadId::UI, Some(&mut task));
+            }
+        }
+    }
 }
 
 /// F11: toggle fullscreen for the main window.
@@ -6581,16 +6889,24 @@ wrap_task! {
 /// A fresh panel is built as well: swapping children inside an already-laid-out panel leaves
 /// stale bounds behind (the new label stays at zero size), while a new panel is laid out by the
 /// tab bar's next pass exactly like a newly opened tab.
-fn refresh_tab_pin_widgets(tab: &mut TabEntry) {
+fn refresh_tab_pin_widgets(tab: &mut TabEntry, profile_dir: Option<&std::path::Path>) {
     let label = tab_label(&tab.title, tab.pinned);
-    let Some((panel, title_button, close_button)) = make_tab_widgets(tab.id, &label, tab.pinned)
+    let Some((panel, icon_button, title_button, audio_button, close_button)) =
+        make_tab_widgets(tab.id, &label, tab.pinned)
     else {
         return;
     };
     title_button.set_tooltip_text(Some(&CefString::from(tab.title.as_str())));
+    icon_button.set_tooltip_text(Some(&CefString::from(tab.title.as_str())));
+    if let Some(dir) = profile_dir {
+        favicon::apply_cached_to_tab_widget(dir, &tab.url, &icon_button);
+    }
     tab.tab_panel = panel;
+    tab.icon_button = icon_button;
     tab.title_button = title_button;
+    tab.audio_button = audio_button;
     tab.close_button = close_button;
+    refresh_tab_audio_widget(tab);
 }
 
 fn tab_menu_do(action: i32) {
@@ -6605,6 +6921,12 @@ fn tab_menu_do(action: i32) {
     }
     let mut rebuild = false;
     let mut after: Option<Box<dyn FnOnce()>> = None;
+    // Read the profile dir before borrowing UI mutably: the pin refresh re-reads cached favicons.
+    let pin_dir = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|u| u.profile_dir.clone())
+    });
     UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ui) = borrow.as_mut() else {
@@ -6630,7 +6952,7 @@ fn tab_menu_do(action: i32) {
                     space.tabs.iter().rposition(|x| x.pinned).map(|p| p + 1).unwrap_or(0)
                 };
                 space.tabs.insert(pos, t);
-                refresh_tab_pin_widgets(&mut space.tabs[pos]);
+                refresh_tab_pin_widgets(&mut space.tabs[pos], pin_dir.as_deref());
                 rebuild = true;
             }
             TAB_MENU_MOVE_LEFT if idx > 0 => {
@@ -6674,7 +6996,7 @@ fn tab_menu_do(action: i32) {
                 after = Some(Box::new(|| restore_closed_tab()));
             }
             TAB_MENU_NEW_WINDOW => {
-                after = Some(Box::new(|| open_extra_window("about:blank")));
+                after = Some(Box::new(|| open_extra_window(ntp::NEWTAB_URL)));
             }
             _ => {}
         }
@@ -6840,8 +7162,8 @@ fn switch_space_now(id: u64) {
         return;
     }
     if need_tab {
-        // Switching into an empty Space: give it a fresh blank tab.
-        open_new_tab("about:blank");
+        // Switching into an empty Space: give it a fresh new tab page.
+        open_new_tab(ntp::NEWTAB_URL);
     }
 }
 
@@ -6857,11 +7179,11 @@ fn open_startup_tabs(cmd_url: &str) {
         "restore" => {
             let dir = UI.with(|ui| ui.borrow().as_ref().map(|h| h.profile_dir.clone()));
             let Some(dir) = dir else {
-                open_new_tab("about:blank");
+                open_new_tab(ntp::NEWTAB_URL);
                 return;
             };
             let Some(sess) = session::load(&dir) else {
-                open_new_tab("about:blank");
+                open_new_tab(ntp::NEWTAB_URL);
                 return;
             };
             let active_space_id = UI.with(|ui| {
@@ -6892,7 +7214,7 @@ fn open_startup_tabs(cmd_url: &str) {
                 PENDING_TABS.with(|p| p.borrow().len())
             );
             if active_tabs.is_empty() {
-                open_new_tab("about:blank");
+                open_new_tab(ntp::NEWTAB_URL);
                 return;
             }
             open_restored_tabs(active_tabs, active_idx);
@@ -6900,14 +7222,14 @@ fn open_startup_tabs(cmd_url: &str) {
         "homepage" => {
             let h = st.homepage.trim();
             let url = if h.is_empty() {
-                "about:blank".to_string()
+                ntp::NEWTAB_URL.to_string()
             } else {
                 normalize_address(h)
             };
             open_new_tab(&url);
         }
         _ => {
-            open_new_tab("about:blank");
+            open_new_tab(ntp::NEWTAB_URL);
         }
     }
 }
@@ -6955,7 +7277,7 @@ fn add_space_now_named(name: String, color: u32) {
         true
     });
     if created {
-        open_new_tab("about:blank");
+        open_new_tab(ntp::NEWTAB_URL);
     }
 }
 
@@ -7213,6 +7535,7 @@ fn handle_title_change(browser: &mut Browser, title: &str) -> bool {
             let short = tab_label(&full, pinned);
             tab.title_button.set_text(Some(&CefString::from(short.as_str())));
             tab.title_button.set_tooltip_text(Some(&CefString::from(full.as_str())));
+            tab.icon_button.set_tooltip_text(Some(&CefString::from(full.as_str())));
             if !tab.incognito && history::is_recordable(&tab.url) {
                 let url = tab.url.clone();
                 HIST_STORE.with(|cell| {
@@ -7253,6 +7576,20 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
         let mut b = browser.clone();
         browser_view_get_for_browser(Some(&mut b))
     };
+    let stored_url = UI
+        .with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|ui| {
+                    if ntp::is_ntp_file_url(&ui.profile_dir, url) {
+                        ntp::NEWTAB_URL.to_string()
+                    } else {
+                        url.to_string()
+                    }
+                })
+                .unwrap_or_else(|| url.to_string())
+        });
+    let url = stored_url.as_str();
     UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ui) = borrow.as_mut() else {
@@ -7320,6 +7657,11 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
             log_main_hits_for(ui);
         }
     });
+    // Site icon: immediately apply cached bytes (or reset to the globe) and start one
+    // deduplicated fetch for this host when nothing is cached yet.
+    let canonical = if ntp::is_newtab_url(url) { "" } else { url };
+    let _ = favicon::ensure_for_browser(browser, canonical);
+    favicon::apply_cached_to_browser(browser_id, canonical);
 }
 
 // ---------------------------------------------------------------- toolbar / tab delegates
@@ -7385,9 +7727,64 @@ wrap_button_delegate! {
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            open_new_tab("about:blank");
+            open_new_tab(ntp::NEWTAB_URL);
         }
     }
+}
+
+wrap_button_delegate! {
+    struct RmbTabIconButton {
+        tab_id: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 20, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            activate_tab(self.tab_id);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbZoomToastLabel {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 64, height: 24 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_button_delegate! {
+    struct RmbTabAudioButton {
+        tab_id: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 18, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            toggle_tab_mute(self.tab_id);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbFaviconSlot {
+        width: i32,
+        height: i32,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: self.width, height: self.height }
+        }
+    }
+    impl ButtonDelegate {}
 }
 
 wrap_button_delegate! {
@@ -9063,7 +9460,7 @@ wrap_window_delegate! {
             }
             match command_id {
                 CMD_NEW_TAB => {
-                    open_new_tab("about:blank");
+                    open_new_tab(ntp::NEWTAB_URL);
                     1
                 }
                 CMD_CLOSE_TAB => {
@@ -9297,6 +9694,27 @@ wrap_display_handler! {
             dbg_ui!("[rmb-display] title_change done");
         }
 
+        fn on_favicon_urlchange(
+            &self,
+            browser: Option<&mut Browser>,
+            icon_urls: Option<&mut CefStringList>,
+        ) {
+            let (Some(browser), Some(urls)) = (browser, icon_urls) else {
+                return;
+            };
+            let page_url = browser
+                .main_frame()
+                .map(|f| CefString::from(&f.url()).to_string())
+                .unwrap_or_default();
+            let list: Vec<String> = std::mem::take(urls).into_iter().collect();
+            dbg_ui!(
+                "[rmb-fav] urlchange browser={} page={page_url} icons={}",
+                browser.identifier(),
+                list.len()
+            );
+            favicon::on_favicon_urlchange(browser, &page_url, &list);
+        }
+
         fn on_address_change(
             &self,
             browser: Option<&mut Browser>,
@@ -9381,6 +9799,54 @@ wrap_display_handler! {
                 }
             }
             1
+        }
+    }
+}
+
+/// Actions on a download row: 3 pause, 4 resume, 5 cancel, 6 retry (re-download from URL).
+pub(crate) fn download_action(id: u32, action: i32) {
+    match action {
+        3 | 4 | 5 => {
+            let cb = DOWNLOAD_CTRL.with(|cell| cell.borrow().get(&id).cloned());
+            match cb {
+                Some(cb) => {
+                    match action {
+                        3 => cb.pause(),
+                        4 => cb.resume(),
+                        _ => cb.cancel(),
+                    }
+                    dbg_ui!("[rmb-download] action={action} id={id}");
+                }
+                None => dbg_ui!("[rmb-download] action={action} id={id} ignored (no live callback)"),
+            }
+        }
+        6 => {
+            let url = DOWNLOADS.with(|cell| {
+                cell.borrow()
+                    .iter()
+                    .find(|x| x.id == id)
+                    .map(|x| x.url.clone())
+            });
+            if let Some(url) = url.filter(|u| !u.is_empty()) {
+                if let Some(host) = main_browser().and_then(|b| b.host()) {
+                    host.start_download(Some(&CefString::from(url.as_str())));
+                    dbg_ui!("[rmb-download] retry id={id} url={url}");
+                }
+            }
+        }
+        _ => {}
+    }
+    ui_windows::schedule_downloads_refresh();
+}
+
+wrap_task! {
+    struct RmbDownloadActionTask {
+        id: u32,
+        action: i32,
+    }
+    impl Task {
+        fn execute(&self) {
+            download_action(self.id, self.action);
         }
     }
 }
@@ -9543,7 +10009,7 @@ wrap_download_handler! {
             &self,
             _browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
-            _callback: Option<&mut DownloadItemCallback>,
+            callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = download_item else {
                 return;
@@ -9569,6 +10035,16 @@ wrap_download_handler! {
                 item.total_bytes(),
                 item.percent_complete()
             );
+            if let Some(cb) = callback {
+                DOWNLOAD_CTRL.with(|cell| {
+                    let mut map = cell.borrow_mut();
+                    if state == "downloading" || state == "paused" {
+                        map.insert(id, cb.clone());
+                    } else {
+                        map.remove(&id);
+                    }
+                });
+            }
             DOWNLOADS.with(|cell| {
                 let mut list = cell.borrow_mut();
                 let prev = list.iter().find(|x| x.id == id).cloned().unwrap_or_default();
@@ -9784,6 +10260,22 @@ wrap_context_menu_handler! {
             model.add_item(CM_ZOOM_IN, Some(&CefString::from("➕ 放大")));
             model.add_item(CM_ZOOM_OUT, Some(&CefString::from("➖ 缩小")));
             model.add_item(CM_ZOOM_RESET, Some(&CefString::from("重置缩放 (100%)")));
+            {
+                let muted = UI.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .and_then(|ui| ui.active_space_ref())
+                        .and_then(|sp| sp.active_id.and_then(|aid| sp.tabs.iter().find(|t| t.id == aid)))
+                        .map(|t| t.muted)
+                        .unwrap_or(false)
+                });
+                let label = if muted {
+                    "🔊 取消此标签页静音"
+                } else {
+                    "🔇 将此标签页静音"
+                };
+                model.add_item(CM_MUTE_TAB, Some(&CefString::from(label)));
+            }
             model.add_separator();
             model.add_item(CM_PRINT, Some(&CefString::from("🖨 打印…")));
             model.add_item(CM_SAVE_PAGE, Some(&CefString::from("💾 网页另存为…")));
@@ -9895,6 +10387,7 @@ wrap_context_menu_handler! {
                 CM_ZOOM_IN => zoom_active_tab(ZoomCommand::IN),
                 CM_ZOOM_OUT => zoom_active_tab(ZoomCommand::OUT),
                 CM_ZOOM_RESET => zoom_active_tab(ZoomCommand::RESET),
+                CM_MUTE_TAB => toggle_active_tab_mute(),
                 CM_VIEW_SOURCE => {
                     if let Some(f) = frame {
                         f.view_source();
@@ -9976,7 +10469,7 @@ wrap_keyboard_handler! {
                     }
                     0x4E if !shift => {
                         // Ctrl+N: new window (Ctrl+Shift+N stays on the new-space accelerator)
-                        open_extra_window("about:blank");
+                        open_extra_window(ntp::NEWTAB_URL);
                         return 1;
                     }
                     0x54 if shift => {
@@ -10149,6 +10642,10 @@ wrap_client! {
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(RmbPermissionHandler::new())
         }
+
+        fn audio_handler(&self) -> Option<AudioHandler> {
+            Some(RmbAudioHandler::new())
+        }
     }
 }
 
@@ -10235,6 +10732,15 @@ wrap_browser_process_handler! {
             }
             update_button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
 
+            let mut zoom_delegate = RmbZoomToastLabel::new();
+            let zoom_toast =
+                label_button_create(Some(&mut zoom_delegate), Some(&CefString::from("")))
+                    .expect("create zoom toast");
+            zoom_toast.set_font_list(Some(&CefString::from(UI_FONT)));
+            zoom_toast.set_background_color(COLOR_TOOLBAR);
+            zoom_toast.set_text_color(ButtonState::NORMAL, COLOR_TEXT_INACTIVE);
+            zoom_toast.set_tooltip_text(Some(&CefString::from("当前页面缩放比例")));
+            zoom_toast.set_visible(0);
             let toolbar = panel_create(None).expect("create toolbar panel");
             toolbar.set_background_color(COLOR_TOOLBAR);
             let toolbar_layout = toolbar
@@ -10258,6 +10764,8 @@ wrap_browser_process_handler! {
             let mut address_view = View::from(&address);
             toolbar.add_child_view(Some(&mut address_view));
             toolbar_layout.set_flex_for_view(Some(&mut address_view), 1);
+            let mut zoom_view = View::from(&zoom_toast);
+            toolbar.add_child_view(Some(&mut zoom_view));
             if let Some(chip) = make_tool_chip(View::from(&star_button)) {
                 let mut cv = View::from(&chip);
                 toolbar.add_child_view(Some(&mut cv));
@@ -10610,6 +11118,7 @@ wrap_browser_process_handler! {
                     content: content.clone(),
                     content_layout,
                     address: address.clone(),
+                    zoom_toast: zoom_toast.clone(),
                     star_button: star_button.clone(),
                     key_button: key_button.clone(),
                     bookmarks_bar: bookmarks_bar.clone(),
