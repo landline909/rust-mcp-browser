@@ -3,6 +3,8 @@
 Run:  python shell/tools/gen_icons.py
 Writes into shell/src/icons/ (filenames keep the historical glyph ids used by main.rs).
 """
+# DEPRECATED (2026-12): shell chrome icons are now sourced from
+# D:/AI/workbuddy/电脑/画牛/图标/rmb-按钮 (svg/ + make_dropin.py). Do NOT run.
 import math
 import os
 from PIL import Image, ImageDraw
