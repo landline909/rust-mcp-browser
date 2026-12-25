@@ -31,6 +31,8 @@ mod settings;
 mod ui_windows;
 mod update;
 mod vault;
+#[cfg(windows)]
+mod wx_login;
 
 use cef::*;
 use std::cell::{Cell, RefCell};
@@ -5902,6 +5904,18 @@ fn normalized_dir(p: &std::path::Path) -> String {
     }
 }
 
+/// 0.7.8 微信/腾讯云登录页的「本地网络访问权限」：本机回环（127.0.0.1 / localhost）默认放行。
+/// 网页连本机应用（微信快捷登录、本地开发工具等）不必先撞上「未开启本地网络访问权限」，
+/// 也不再弹出含糊的「其他权限」框；局域网设备（192.168.x / 10.x）仍按站点逐个询问。
+fn grant_loopback_network(ctx: &RequestContext) {
+    // CEF: requesting_url + top_level_url 都为空 => SetDefaultContentSetting（对所有站点生效）；
+    // 传 "*" 会被当成无效 URL 直接忽略。该调用是异步派发到 UI 线程的。
+    let empty = CefString::from("");
+    for ty in [ContentSettingTypes::LOOPBACK_NETWORK] {
+        ctx.set_content_setting(Some(&empty), Some(&empty), ty, ContentSettingValues::ALLOW);
+    }
+}
+
 fn create_space_context(profile_dir: &std::path::Path, space_id: u64) -> Option<RequestContext> {
     let dir = space_cache_dir(profile_dir, space_id);
     let dir_str = normalized_dir(&dir);
@@ -5911,6 +5925,9 @@ fn create_space_context(profile_dir: &std::path::Path, space_id: u64) -> Option<
         ..Default::default()
     };
     let ctx = request_context_create_context(Some(&settings), None);
+    if let Some(c) = &ctx {
+        grant_loopback_network(c);
+    }
     dbg_ui!("[rmb-space] request context for space {space_id} at {dir_str}: {}", ctx.is_some());
     ctx
 }
@@ -5924,6 +5941,9 @@ fn create_incognito_context() -> Option<RequestContext> {
         ..Default::default()
     };
     let ctx = request_context_create_context(Some(&settings), None);
+    if let Some(c) = &ctx {
+        grant_loopback_network(c);
+    }
     dbg_ui!("[rmb-mode] in-memory incognito context ok={}", ctx.is_some());
     ctx
 }
@@ -9592,6 +9612,31 @@ wrap_request_handler! {
             }
             rmb_log!("[rmb-cert] reject cert (err={cert_error:?}) url={url}");
             0
+        }
+
+        /// WeChat's login iframe (`open.weixin.qq.com/connect/qrconnect`) cannot show the
+        /// "微信快捷登录" card inside CEF (WeChat cuts off non-WebView2 clients), so open the
+        /// same URL in a WebView2 window while letting the page keep its QR code.
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            is_navigation: i32,
+            _is_download: i32,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut i32>,
+        ) -> Option<ResourceRequestHandler> {
+            #[cfg(windows)]
+            if is_navigation != 0 {
+                if let Some(req) = request {
+                    let url = CefString::from(&req.url()).to_string();
+                    if wx_login::is_wechat_qrconnect_url(&url) {
+                        wx_login::schedule_open(url);
+                    }
+                }
+            }
+            None
         }
     }
 }
