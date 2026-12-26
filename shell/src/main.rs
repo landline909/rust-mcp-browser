@@ -10910,8 +10910,10 @@ wrap_browser_process_handler! {
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
                     between_child_spacing: 0,
-                    inside_border_horizontal_spacing: 8,
-                    inside_border_vertical_spacing: 4,
+                    // CEF 158's CefBoxLayoutImpl overwrites the *_spacing fields with
+                    // inside_border_insets (default 0), so vertical padding only works
+                    // here: 2 + 32px controls + 2 = 36px toolbar.
+                    inside_border_insets: Insets { top: 2, left: 0, bottom: 2, right: 0 },
                     cross_axis_alignment: AxisAlignment::CENTER,
                     default_flex: 0,
                     ..Default::default()
@@ -11160,8 +11162,10 @@ wrap_browser_process_handler! {
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
                     between_child_spacing: 2,
-                    inside_border_horizontal_spacing: 6,
-                    inside_border_vertical_spacing: 3,
+                    // CEF 158 overwrites *_spacing with inside_border_insets (default 0):
+                    // 3 + 32px pill + 3 = 38px, so the active pill is centred with 3px
+                    // white above and below instead of touching the window edge.
+                    inside_border_insets: Insets { top: 3, left: 0, bottom: 3, right: 0 },
                     cross_axis_alignment: AxisAlignment::CENTER,
                     default_flex: 0,
                     ..Default::default()
@@ -11183,8 +11187,9 @@ wrap_browser_process_handler! {
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
                     between_child_spacing: 2,
-                    inside_border_horizontal_spacing: 8,
-                    inside_border_vertical_spacing: 3,
+                    // CEF 158 overwrites *_spacing with inside_border_insets (default 0):
+                    // 2 + 26px chips + 2 = 30px bookmarks bar.
+                    inside_border_insets: Insets { top: 2, left: 0, bottom: 2, right: 0 },
                     cross_axis_alignment: AxisAlignment::CENTER,
                     default_flex: 0,
                     ..Default::default()

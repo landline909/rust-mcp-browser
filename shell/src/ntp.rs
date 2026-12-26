@@ -176,7 +176,7 @@ body{{font-family:"Microsoft YaHei UI","Microsoft YaHei","Segoe UI",system-ui,sa
 form{{display:flex;align-items:center;background:#f1f3f4;border:0;border-radius:24px;padding:0 10px 0 18px;height:48px;transition:background .15s,box-shadow .15s}}
 form:focus-within{{background:#fff;box-shadow:0 0 0 2px #d2e3fc,0 1px 6px rgba(32,33,36,.12)}}
 form svg.lead{{flex:none;width:20px;height:20px;color:#5f6368}}
-input#q{{flex:1;border:0;outline:0;background:transparent;font:14px/1.4 inherit;padding:0 12px;min-width:0;color:#1f1f1f}}
+input#q{{flex:1;border:0;outline:0;background:transparent;font-size:14px;line-height:1.4;font-family:inherit;padding:0 12px;min-width:0;color:#1f1f1f}}
 input#q::placeholder{{color:#80868b}}
 button.go{{flex:none;width:28px;height:28px;padding:0;border:0;border-radius:50%;background:#1a73e8;color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:background .15s}}
 button.go:hover{{background:#1765cc}}
