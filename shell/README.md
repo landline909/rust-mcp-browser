@@ -123,7 +123,7 @@ Then run `rmb-shell.exe`.
 
 ## Application icon
 
-`icon/make_icon.py` downsamples the brand master `icon/rmb-source.png` (1024x1024 RGBA, blue rounded tile with the white bull and faint RMB lettering behind, 0.7.9) into multi-size `icon/rmb.ico` (16/20/24/32/40/48/64/128/256) plus PNG previews (`rmb-256/32/16.png`). `installer/make_wizard_images.py` rebuilds the installer bitmaps from `rmb-256.png`, and `site/index.html` shows `site/rmb-256.png` as the page logo/favicon.
+`icon/make_icon.py` downsamples the brand master `icon/rmb-source.png` (1024x1024 RGBA, blue rounded tile with the white bull and faint RMB lettering behind, 0.7.9; refreshed to the refined edition — blue-violet gradient tile, thin-line white bull, faint RMB watermark — with every derived size rebuilt from it) into multi-size `icon/rmb.ico` (16/20/24/32/40/48/64/128/256) plus PNG previews (`rmb-256/32/16.png`). `installer/make_wizard_images.py` rebuilds the installer bitmaps from `rmb-256.png`, and `site/index.html` shows `site/rmb-256.png` as the page logo/favicon.
 
 ## Installer (NSIS, per-user, no admin)
 
