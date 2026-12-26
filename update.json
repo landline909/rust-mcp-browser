@@ -1,9 +1,9 @@
 {
-  "version": "0.7.18",
-  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.18.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.18.exe",
-  "sha256": "8c348274098f1a319a7cda5bab2f3d3dc6416709a03487f2a67a65b077d8ba89",
-  "size": 150337322,
+  "version": "0.7.19",
+  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.19.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.19.exe",
+  "sha256": "247ab1d373f97d88e619db4592488bbc44a5ac830cfbf499bbb5dd265cda31d1",
+  "size": 150309800,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 浏览器右键菜单全中文：Chromium 原生控件（地址栏、网页原生输入框、js 弹窗、错误页）的右键菜单改为简体中文（CEF locale 固定 zh-CN，Accept-Language 首选 zh-CN）；网页内容右键菜单继续走自研中文菜单。\n- 不再强制把 http 升级为 https：关闭 Chromium HTTPS-First / HTTPS-Upgrades 系列特性，http 站点原样打开（局域网 / IP / 自签证书站点不再被改成 https 后打不开）。\n- 下载页 https://rmb.supay.tech/rmb/ 新增「在线客服」：页面与 /rmb/kf.html 展示微信客服二维码（扫码 → 汇享数科客服 → 回复人工），也可点按钮直接打开客服会话。\n- 下载 / 更新入口只保留 https://rmb.supay.tech/rmb/，撤掉 http://118.25.58.17/rmb/ 的 IP 入口。\n- 含 0.7.17 及以前全部更新。"
+  "notes": "更新内容：\n- 密码库窗口文案全部中文化：标题「RMB 密码库 — N 条登录」、筛选框「按网站或用户名筛选」、按钮 导入/备份/新建/填入/删除/保存/删除所选/生成随机密码、表单标签 网站/用户名/密码、占位提示与底部状态行（显示/匹配/共 N 条登录/正在编辑/已保存/失败提示）及全部悬停提示均改为中文。\n- 含 0.7.18 及以前全部更新（右键菜单中文、不强制 http→https、下载页在线客服二维码、撤 IP 入口等）。"
 }

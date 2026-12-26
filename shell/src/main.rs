@@ -8399,11 +8399,7 @@ fn set_vault_status(text: &str) {
 }
 
 fn logins_label(n: usize) -> String {
-    if n == 1 {
-        "1 login".to_string()
-    } else {
-        format!("{n} logins")
-    }
+    format!("{n} 条登录")
 }
 
 fn make_vault_row(idx: usize, title: &str) -> Option<Panel> {
@@ -8415,14 +8411,14 @@ fn make_vault_row(idx: usize, title: &str) -> Option<Panel> {
     }
     let mut fill_delegate = RmbVaultFillButton::new(idx);
     let fill_button =
-        label_button_create(Some(&mut fill_delegate), Some(&CefString::from("Fill")))?;
+        label_button_create(Some(&mut fill_delegate), Some(&CefString::from("填入")))?;
     fill_button.set_tooltip_text(Some(&CefString::from(
-        "Fill this login into the active tab",
+        "把这条登录填入当前标签页",
     )));
     let mut del_delegate = RmbVaultDeleteButton::new(idx);
     let del_button =
-        label_button_create(Some(&mut del_delegate), Some(&CefString::from("Del")))?;
-    del_button.set_tooltip_text(Some(&CefString::from("Delete this login")));
+        label_button_create(Some(&mut del_delegate), Some(&CefString::from("删除")))?;
+    del_button.set_tooltip_text(Some(&CefString::from("删除这条登录")));
 
     let row = panel_create(None)?;
     row.set_background_color(ui_theme::colors().bg);
@@ -8481,16 +8477,16 @@ fn vault_refresh_list() {
         }
         dbg_ui!("[rmb-vault] refresh filter={filter:?} shown={shown} total={total}");
         let status = if !filter.is_empty() {
-            format!("{shown} of {} match", logins_label(total))
+            format!("匹配 {shown} / {total} 条")
         } else if total > shown {
-            format!("{shown} of {} shown — type to filter", logins_label(total))
+            format!("显示 {shown} / {total} 条 — 输入关键词筛选")
         } else {
-            format!("{} saved", logins_label(total))
+            format!("共 {total} 条登录")
         };
         ui.status.set_text(Some(&CefString::from(status.as_str())));
         if let Some(w) = ui.window.as_ref() {
             w.set_title(Some(&CefString::from(
-                format!("RMB Vault — {}", logins_label(total)).as_str(),
+                format!("RMB 密码库 — {}", logins_label(total)).as_str(),
             )));
         }
     });
@@ -8525,7 +8521,7 @@ fn vault_select(idx: usize) {
         ui.site.set_text(Some(&CefString::from(c.site.as_str())));
         ui.username.set_text(Some(&CefString::from(c.username.as_str())));
         ui.password.set_text(Some(&CefString::from(c.password.as_str())));
-        let msg = format!("Editing {} — click Save to update, New to add another.", c.site);
+        let msg = format!("正在编辑 {} — 点「保存」更新，点「新建」另加一条。", c.site);
         ui.status.set_text(Some(&CefString::from(msg.as_str())));
     });
     dbg_ui!("[rmb-vault] select idx={idx}");
@@ -8536,7 +8532,7 @@ fn vault_fill(idx: usize) {
         return;
     };
     let Some(browser) = main_browser() else {
-        set_vault_status("No active tab to fill.");
+        set_vault_status("没有可填入的标签页。");
         return;
     };
     let script = vault::autofill_script(&c.username, &c.password);
@@ -8554,7 +8550,7 @@ fn vault_fill(idx: usize) {
         }
     }
     if frames.is_empty() {
-        set_vault_status("Active tab has no frame yet.");
+        set_vault_status("当前标签页还没加载出页面。");
         return;
     }
     let mut filled = 0usize;
@@ -8572,7 +8568,7 @@ fn vault_fill(idx: usize) {
         filled += 1;
     }
     dbg_ui!("[rmb-vault] fill idx={idx} site={} frames={filled}", c.site);
-    set_vault_status(&format!("Filled {} into the active tab.", c.site));
+    set_vault_status(&format!("已填入 {} 到当前标签页。", c.site));
 }
 
 fn vault_clear_form(ui: &mut VaultUi) {
@@ -8629,11 +8625,11 @@ fn vault_save_form() {
         return;
     };
     if site.is_empty() {
-        set_vault_status("Site is required (a domain like example.com or https://example.com).");
+        set_vault_status("请填写网站（如 example.com 或 https://example.com）。");
         return;
     }
     if password.is_empty() {
-        set_vault_status("Password is required.");
+        set_vault_status("请填写密码。");
         return;
     }
     let url = if site.starts_with("http://") || site.starts_with("https://") {
@@ -8671,7 +8667,7 @@ fn vault_save_form() {
         Some(v.entries.len() - 1)
     });
     let Some(idx) = saved_idx else {
-        set_vault_status("Vault is not loaded.");
+        set_vault_status("密码库尚未加载。");
         return;
     };
     let ok = persist_vault();
@@ -8683,9 +8679,9 @@ fn vault_save_form() {
     vault_refresh_list();
     let count = VAULT_DATA.with(|d| d.borrow().as_ref().map(|v| v.entries.len()).unwrap_or(0));
     let msg = if ok {
-        format!("Saved {site} ({}).", logins_label(count))
+        format!("已保存 {site}（共 {count} 条）。")
     } else {
-        "Failed to write vault.json!".to_string()
+        "写入 vault.json 失败！".to_string()
     };
     set_vault_status(&msg);
     dbg_ui!("[rmb-vault] save idx={idx} ok={ok} count={count}");
@@ -8696,7 +8692,7 @@ fn vault_new_form() {
         if let Some(ui) = cell.borrow_mut().as_mut() {
             vault_clear_form(ui);
             ui.status
-                .set_text(Some(&CefString::from("New login — fill in Site, Username, Password and click Save.")));
+                .set_text(Some(&CefString::from("新建登录 — 填好网站、用户名、密码后点「保存」。")));
             ui.site.request_focus();
         }
     });
@@ -8706,7 +8702,7 @@ fn vault_delete_selected() {
     let selected = VAULT_UI.with(|cell| cell.borrow().as_ref().and_then(|ui| ui.selected));
     match selected {
         Some(idx) => vault_delete_idx(idx),
-        None => set_vault_status("Select a row first, or use Del on a row."),
+        None => set_vault_status("请先选中一行，或直接点该行的「删除」。"),
     }
 }
 
@@ -8766,22 +8762,22 @@ fn open_vault_window_with(prefill: Option<&str>) {
 
     let mut filter_delegate = RmbVaultFilterDelegate::new();
     let filter = textfield_create(Some(&mut filter_delegate)).expect("vault filter");
-    filter.set_placeholder_text(Some(&CefString::from("Filter by site or username")));
+    filter.set_placeholder_text(Some(&CefString::from("按网站或用户名筛选")));
     if let Some(p) = prefill {
         filter.set_text(Some(&CefString::from(p)));
     }
 
     let mut new_delegate = RmbVaultNewButton::new();
-    let new_button = label_button_create(Some(&mut new_delegate), Some(&CefString::from("New")))
+    let new_button = label_button_create(Some(&mut new_delegate), Some(&CefString::from("新建")))
         .expect("vault new button");
-    new_button.set_tooltip_text(Some(&CefString::from("Add a new login")));
+    new_button.set_tooltip_text(Some(&CefString::from("新增一条登录")));
 
     let mut import_delegate = RmbVaultImportButton::new();
     let import_button =
-        label_button_create(Some(&mut import_delegate), Some(&CefString::from("Import")))
+        label_button_create(Some(&mut import_delegate), Some(&CefString::from("导入")))
             .expect("vault import button");
     import_button.set_tooltip_text(Some(&CefString::from(
-        "Import bookmarks & saved passwords from Edge / Chrome / 360 / Quark / other browsers on this PC (local only)",
+        "从本机 Edge / Chrome / 360 / 夸克等浏览器导入收藏夹和已保存的密码（只在本机处理，不上传）",
     )));
     let backup_button = backup_ui::make_vault_backup_button().expect("vault backup button");
 
@@ -8799,30 +8795,30 @@ fn open_vault_window_with(prefill: Option<&str>) {
     .expect("vault list layout");
 
     let site = textfield_create(Some(&mut RmbVaultFieldDelegate::new())).expect("vault site");
-    site.set_placeholder_text(Some(&CefString::from("example.com or https://example.com")));
+    site.set_placeholder_text(Some(&CefString::from("example.com 或 https://example.com")));
     let username = textfield_create(Some(&mut RmbVaultFieldDelegate::new())).expect("vault user");
-    username.set_placeholder_text(Some(&CefString::from("Username / e-mail")));
+    username.set_placeholder_text(Some(&CefString::from("用户名 / 邮箱")));
     let password = textfield_create(Some(&mut RmbVaultFieldDelegate::new())).expect("vault pass");
-    password.set_placeholder_text(Some(&CefString::from("Password")));
+    password.set_placeholder_text(Some(&CefString::from("密码")));
     password.set_password_input(1);
 
     let mut save_delegate = RmbVaultSaveButton::new();
-    let save_button = label_button_create(Some(&mut save_delegate), Some(&CefString::from("Save")))
+    let save_button = label_button_create(Some(&mut save_delegate), Some(&CefString::from("保存")))
         .expect("vault save button");
-    save_button.set_tooltip_text(Some(&CefString::from("Save the form (adds or updates)")));
+    save_button.set_tooltip_text(Some(&CefString::from("保存表单（新增或更新）")));
     let mut new_form_delegate = RmbVaultNewButton::new();
     let new_form_button =
-        label_button_create(Some(&mut new_form_delegate), Some(&CefString::from("New")))
+        label_button_create(Some(&mut new_form_delegate), Some(&CefString::from("新建")))
             .expect("vault new form button");
     let mut del_delegate = RmbVaultDeleteSelectedButton::new();
     let delete_button =
-        label_button_create(Some(&mut del_delegate), Some(&CefString::from("Delete selected")))
+        label_button_create(Some(&mut del_delegate), Some(&CefString::from("删除所选")))
             .expect("vault delete button");
     let mut gen_delegate = RmbVaultGenButton::new();
     let gen_button =
         label_button_create(Some(&mut gen_delegate), Some(&CefString::from("生成随机密码")))
             .expect("vault gen button");
-    gen_button.set_tooltip_text(Some(&CefString::from("Fill the Password field with a random 16-character password")));
+    gen_button.set_tooltip_text(Some(&CefString::from("在密码框填入 16 位随机密码")));
 
     let mut status_delegate = RmbNoopLabelButton::new();
     let status = label_button_create(Some(&mut status_delegate), Some(&CefString::from("")))
@@ -8855,9 +8851,9 @@ fn open_vault_window_with(prefill: Option<&str>) {
     header.add_child_view(Some(&mut new_view));
 
     // form rows
-    let site_row = make_form_row("Site", &site);
-    let user_row = make_form_row("Username", &username);
-    let pass_row = make_form_row("Password", &password);
+    let site_row = make_form_row("网站", &site);
+    let user_row = make_form_row("用户名", &username);
+    let pass_row = make_form_row("密码", &password);
 
     // action row
     let actions = panel_create(None).expect("vault actions");
@@ -9492,7 +9488,7 @@ wrap_button_delegate! {
             VAULT_UI.with(|cell| {
                 if let Some(ui) = cell.borrow().as_ref() {
                     ui.password.set_text(Some(&CefString::from(pw.as_str())));
-                    ui.status.set_text(Some(&CefString::from("已生成 16 位随机密码（点 Save 保存）")));
+                    ui.status.set_text(Some(&CefString::from("已生成 16 位随机密码（点「保存」）")));
                 }
             });
         }
@@ -9577,7 +9573,7 @@ wrap_window_delegate! {
                 }
             }
             crate::apply_window_icon(window);
-            window.set_title(Some(&CefString::from("RMB Vault")));
+            window.set_title(Some(&CefString::from("RMB 密码库")));
             ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             VAULT_UI.with(|cell| {

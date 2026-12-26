@@ -823,7 +823,7 @@ wrap_button_delegate! {
 /// Button added to the vault header (`Backup`). Returns the label button for layout.
 pub(crate) fn make_vault_backup_button() -> Option<LabelButton> {
     let mut d = RmbVaultBackupButton::new();
-    let b = label_button_create(Some(&mut d), Some(&CefString::from("Backup")))?;
+    let b = label_button_create(Some(&mut d), Some(&CefString::from("备份")))?;
     b.set_tooltip_text(Some(&CefString::from(
         "把收藏夹网址的账号密码备份到邮箱，或一键导出 CSV 到本地",
     )));
