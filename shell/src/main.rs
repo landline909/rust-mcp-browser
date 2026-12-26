@@ -101,16 +101,16 @@ const DEFAULT_DEBUG_PORT: i32 = 9222;
 /// Bumped together with shell/Cargo.toml, shell/rmb.rc and the NSIS installer.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Where the startup update check looks for the newest manifest (first reachable wins).
-/// OEC home hub first (instant on the home network), then the public GitHub mirrors.
+/// Public download mirror first (supay.tech host, serves friends and LAN alike), then
+/// the public GitHub mirrors.
 const UPDATE_MANIFEST_URLS: [&str; 3] = [
-    "http://10.126.126.2/update.json",
+    "https://rmb.supay.tech/update.json",
     "https://raw.githubusercontent.com/landline909/rust-mcp-browser/main/update.json",
     "https://cdn.jsdelivr.net/gh/landline909/rust-mcp-browser@main/update.json",
 ];
-/// Download guide page (served from `site/` via the OEC portal for now).
-/// PLACEHOLDER: replace with the public address once the domain / ICP decision is made;
+/// Download guide page (served from `site/` on the public mirror).
 /// `update.json` may also carry its own `page`, which wins over this constant.
-const DOWNLOAD_GUIDE_URL: &str = "http://10.126.126.2/rmb/";
+const DOWNLOAD_GUIDE_URL: &str = "https://rmb.supay.tech/rmb/";
 /// `RMB_DOWNLOAD_PAGE` overrides the guide page (testing / self-hosted mirror).
 fn download_guide_url(manifest_page: &str) -> String {
     if let Ok(v) = std::env::var("RMB_DOWNLOAD_PAGE") {
@@ -12556,12 +12556,12 @@ mod tests {
 
     #[test]
     fn installer_urls_are_recognized() {
-        assert!(is_installer_url("http://10.126.126.2/RMB-Browser-Setup-0.2.0.exe"));
+        assert!(is_installer_url("https://rmb.supay.tech/RMB-Browser-Setup-0.2.0.exe"));
         assert!(is_installer_url("https://example.com/a/setup.EXE?x=1"));
         assert!(!is_installer_url("https://github.com/landline909/rust-mcp-browser/releases"));
         assert!(!is_installer_url("https://example.com/download?file=setup.exe"));
         assert_eq!(
-            update_installer_name("0.3.0", "http://10.126.126.2/RMB-Browser-Setup-0.3.0.exe"),
+            update_installer_name("0.3.0", "https://rmb.supay.tech/RMB-Browser-Setup-0.3.0.exe"),
             "RMB-Browser-Setup-0.3.0.exe"
         );
         assert_eq!(update_installer_name("0.3.0", ""), "RMB-Browser-Setup-0.3.0.exe");
