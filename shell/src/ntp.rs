@@ -170,28 +170,29 @@ html,body{{height:100%;margin:0}}
 body{{font-family:"Microsoft YaHei UI","Microsoft YaHei","Segoe UI",system-ui,sans-serif;background:#fff;color:#1f1f1f;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;padding:24px 28px 40px;gap:0}}
 .brand{{display:flex;flex-direction:column;align-items:center;gap:10px;margin-bottom:24px;user-select:none}}
 .brand img{{width:64px;height:64px;border-radius:14px}}
-.brand .name{{font-size:22px;font-weight:700;letter-spacing:.5px;color:#1f1f1f}}
+.brand .name{{font-size:22px;font-weight:600;letter-spacing:.5px;color:#1f1f1f}}
 .brand .sub{{font-size:13px;color:#80868b}}
-.searchwrap{{width:min(640px,100%);margin-bottom:28px}}
-form{{display:flex;align-items:center;background:#f1f3f4;border:1px solid #dfe1e5;border-radius:24px;padding:0 10px 0 18px;height:52px;transition:background .15s,border-color .15s,box-shadow .15s}}
-form:focus-within{{background:#fff;border-color:#d2e3fc;box-shadow:0 1px 6px rgba(32,33,36,.18)}}
-form svg{{flex:none;width:20px;height:20px;color:#5f6368}}
-input#q{{flex:1;border:0;outline:0;background:transparent;font:15px/1.4 inherit;padding:0 12px;min-width:0;color:#1f1f1f}}
+.searchwrap{{width:min(640px,100%);margin-bottom:24px}}
+form{{display:flex;align-items:center;background:#f1f3f4;border:0;border-radius:24px;padding:0 10px 0 18px;height:48px;transition:background .15s,box-shadow .15s}}
+form:focus-within{{background:#fff;box-shadow:0 0 0 2px #d2e3fc,0 1px 6px rgba(32,33,36,.12)}}
+form svg.lead{{flex:none;width:20px;height:20px;color:#5f6368}}
+input#q{{flex:1;border:0;outline:0;background:transparent;font:14px/1.4 inherit;padding:0 12px;min-width:0;color:#1f1f1f}}
 input#q::placeholder{{color:#80868b}}
-button{{flex:none;border:0;background:#1a73e8;color:#fff;border-radius:18px;height:34px;padding:0 16px;font:13px inherit;cursor:pointer}}
-button:hover{{background:#1765cc}}
-.shortcuts{{width:min(720px,100%)}}
+button.go{{flex:none;width:28px;height:28px;padding:0;border:0;border-radius:50%;background:#1a73e8;color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:background .15s}}
+button.go:hover{{background:#1765cc}}
+button.go svg{{width:16px;height:16px}}
+.shortcuts{{width:min(640px,100%)}}
 .sec-title{{font-size:13px;color:#5f6368;margin:0 4px 10px;display:flex;align-items:center;gap:6px}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(152px,1fr));gap:10px}}
-.card{{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;text-decoration:none;color:#1f1f1f;border:1px solid transparent;min-width:0}}
-.card:hover{{background:#f1f3f4;border-color:#e8eaed}}
-.tile{{flex:none;width:36px;height:36px;border-radius:9px;background:#f8f9fa;border:1px solid #ebedef;display:flex;align-items:center;justify-content:center;overflow:hidden}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px}}
+.card{{display:flex;align-items:center;gap:12px;height:76px;padding:0 12px;border-radius:12px;text-decoration:none;color:#1f1f1f;min-width:0}}
+.card:hover{{background:#f1f3f4}}
+.tile{{flex:none;width:40px;height:40px;border-radius:10px;background:#f7f7f7;display:flex;align-items:center;justify-content:center;overflow:hidden}}
 .fav{{width:20px;height:20px;object-fit:contain}}
-.letter{{font-size:15px;font-weight:700;color:#5f6368}}
-.meta{{display:flex;flex-direction:column;min-width:0;flex:1}}
+.letter{{font-size:15px;font-weight:600;color:#5f6368}}
+.meta{{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}}
 .ct{{font-size:13px;color:#202124;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .ch{{font-size:11px;color:#80868b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.hint{{font-size:13px;color:#80868b;background:#f8f9fa;border:1px dashed #dadce0;border-radius:10px;padding:14px 16px;text-align:center}}
+.hint{{font-size:13px;color:#80868b;background:#f7f7f7;border:1px dashed #dadce0;border-radius:12px;padding:16px;text-align:center}}
 .foot{{margin-top:20px;font-size:11px;color:#9aa0a6}}
 @media (max-height:520px){{body{{justify-content:flex-start;padding-top:14px}}.brand{{margin-bottom:12px}}.brand img{{width:44px;height:44px}}.brand .name{{font-size:18px}}.searchwrap{{margin-bottom:16px}}form{{height:44px}}}}
 </style></head>
@@ -203,9 +204,9 @@ button:hover{{background:#1765cc}}
 </div>
 <div class="searchwrap">
   <form id="sf" autocomplete="off">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+    <svg class="lead" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
     <input id="q" placeholder="搜索或输入网址" spellcheck="false" autofocus>
-    <button type="submit">搜索</button>
+    <button type="submit" class="go" aria-label="搜索" title="搜索"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h13M12 5l7 7-7 7"/></svg></button>
   </form>
 </div>
 {cards_block}

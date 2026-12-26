@@ -125,8 +125,9 @@ fn download_guide_url(manifest_page: &str) -> String {
     }
 }
 
-// Ego-style light chrome (sampled from ego lite 0.6.5): white bars, #EBEBEB active tab,
-// #F0F0F0 address pill, 1px #DFDFDF top border, no border around the page.
+// Ego-style light chrome (sampled from ego lite 0.6.5): white bars, #EBEBEB active-tab pill,
+// #F7F7F7 borderless address pill, no hard lines between the three bars, no border around the
+// page. Lightness carries the hierarchy: #FFFFFF / #F7F7F7 / #F1F3F4 / #EBEBEB / #E4E6E8.
 const COLOR_TOOLBAR: u32 = 0xFFFF_FFFF;
 const COLOR_TAB_BAR: u32 = 0xFFFF_FFFF;
 const COLOR_TAB_ACTIVE: u32 = 0xFF_EBEB_EB;
@@ -136,8 +137,7 @@ const COLOR_TEXT_INACTIVE: u32 = 0xFF_5F63_68;
 const COLOR_BOOKMARKS_BAR: u32 = 0xFFFF_FFFF;
 const COLOR_STAR_ON: u32 = 0xFF_1A73_E8;
 const COLOR_BOOKMARK_CHIP: u32 = 0xFFFF_FFFF;
-const COLOR_TOP_BORDER: u32 = 0xFF_DFDF_DF;
-const COLOR_ADDRESS_BG: u32 = 0xFF_F0F0_F0;
+const COLOR_ADDRESS_BG: u32 = 0xFF_F7F7_F7;
 const COLOR_PANEL_BORDER: u32 = 0xFF_D9DC_E0;
 // Hover / pressed feedback (ARGB) for the hand-rolled chips and toolbar buttons.
 const COLOR_HOVER_NEUTRAL: u32 = 0xFF_F1F3_F4;
@@ -347,9 +347,9 @@ struct UiHandles {
     bookmarks_bar: Panel,
     bookmarks: Vec<bookmarks::Bookmark>,
     bookmarks_meta: bookmarks::Meta,
-    plus_button: LabelButton,
+    plus_chip: Panel,
     /// "▾" menu button at the right end of the tab bar: pin / close others / close right / move.
-    tab_menu_button: MenuButton,
+    tab_menu_chip: Panel,
     spaces: Vec<SpaceState>,
     active_space: usize,
     /// Tab whose BrowserView is currently attached to `content` (may belong to a hidden space
@@ -823,9 +823,23 @@ struct HoverTarget {
     state: u8,
     /// 0 = fixed colours; 1 = left mode button (colours follow the current mode).
     dynamic: u8,
+    /// Tab id for tab-bar pills (0 = every other chip). `update_tab_styles` keeps `normal` in
+    /// sync with the active/inactive pill colour, so a tab keeps its own base colour on hover.
+    tab: u64,
+    /// Child button that is only shown while the chip is hovered (the bookmark `×`).
+    reveal: Option<LabelButton>,
 }
 
-fn register_hover(fixed: bool, view: &View, panel: &Panel, normal: u32, hover: u32, pressed: u32) {
+fn push_hover(
+    fixed: bool,
+    view: &View,
+    panel: &Panel,
+    normal: u32,
+    hover: u32,
+    pressed: u32,
+    tab: u64,
+    reveal: Option<LabelButton>,
+) {
     let target = HoverTarget {
         view: view.clone(),
         panel: panel.clone(),
@@ -834,12 +848,33 @@ fn register_hover(fixed: bool, view: &View, panel: &Panel, normal: u32, hover: u
         pressed,
         state: 0,
         dynamic: 0,
+        tab,
+        reveal,
     };
     if fixed {
         HOVER_FIXED.with(|cell| cell.borrow_mut().push(target));
     } else {
         HOVER_BOOKMARKS.with(|cell| cell.borrow_mut().push(target));
     }
+}
+
+fn register_hover(fixed: bool, view: &View, panel: &Panel, normal: u32, hover: u32, pressed: u32) {
+    push_hover(fixed, view, panel, normal, hover, pressed, 0, None);
+}
+
+/// Register a tab pill: same hover/pressed colours as the other chips, plus the tab id so the
+/// base colour can follow the active tab.
+fn register_tab_hover(view: &View, panel: &Panel, tab: u64, normal: u32) {
+    push_hover(
+        true,
+        view,
+        panel,
+        normal,
+        COLOR_HOVER_NEUTRAL,
+        COLOR_PRESSED_NEUTRAL,
+        tab,
+        None,
+    );
 }
 
 fn register_mode_hover(view: &View, panel: &Panel) {
@@ -852,6 +887,8 @@ fn register_mode_hover(view: &View, panel: &Panel) {
             pressed: 0,
             state: 0,
             dynamic: 1,
+            tab: 0,
+            reveal: None,
         })
     });
 }
@@ -926,6 +963,9 @@ fn apply_hover_list(list: &mut [HoverTarget], x: i32, y: i32, pressed: bool, for
                 }
             };
             paint_chip(&t.view, &t.panel, color);
+            if let Some(reveal) = &t.reveal {
+                reveal.set_visible(if next == 0 { 0 } else { 1 });
+            }
         }
     }
 }
@@ -2085,6 +2125,15 @@ fn update_tab_styles(ui: &UiHandles) {
             }
             let close_icon = if active { ICON_DARK } else { ICON_GRAY };
             set_icon_states(&t.close_button, 0xE8BB, close_icon, ICON_DARK, ICON_DARK, 14);
+            // Keep the tab pill's hover base colour in sync with the active state.
+            HOVER_FIXED.with(|cell| {
+                for h in cell.borrow_mut().iter_mut() {
+                    if h.tab == t.id {
+                        h.normal = tab_bg;
+                        h.state = 0;
+                    }
+                }
+            });
         }
     }
 }
@@ -2108,6 +2157,8 @@ const TAB_BAR_LEADING: i32 = 1;
 /// Overview:[spacer]["N Space"][⟳][检查更新][drag][▦ Space][—][□][×]  (no tabs / address bar)
 fn rebuild_tab_bar(ui: &mut UiHandles) {
     clear_children(&ui.tab_bar);
+    // Tab pills are re-registered below; drop the targets of tabs that no longer exist.
+    HOVER_FIXED.with(|cell| cell.borrow_mut().retain(|h| h.tab == 0));
     if ui.overview_open {
         ui.overview_title
             .set_text(Some(&CefString::from(format!("{} Space", ui.spaces.len()).as_str())));
@@ -2136,14 +2187,23 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
     let mut mode_v = View::from(&ui.mode_chip);
     ui.tab_bar.add_child_view(Some(&mut mode_v));
     if let Some(space) = ui.spaces.get(ui.active_space) {
+        let active_id = space.active_id;
         for t in &space.tabs {
             let mut v = View::from(&t.tab_panel);
             ui.tab_bar.add_child_view(Some(&mut v));
+            // Hovering a tab turns its pill #F1F3F4 (pressed #E4E6E8); the base colour is the
+            // active/inactive pill colour, kept current by update_tab_styles().
+            let normal = if active_id == Some(t.id) {
+                COLOR_TAB_ACTIVE
+            } else {
+                COLOR_TAB_INACTIVE
+            };
+            register_tab_hover(&View::from(&t.tab_panel), &t.tab_panel, t.id, normal);
         }
     }
-    let mut plus = View::from(&ui.plus_button);
+    let mut plus = View::from(&ui.plus_chip);
     ui.tab_bar.add_child_view(Some(&mut plus));
-    let mut tab_menu = View::from(&ui.tab_menu_button);
+    let mut tab_menu = View::from(&ui.tab_menu_chip);
     ui.tab_bar.add_child_view(Some(&mut tab_menu));
     let mut drag = View::from(&ui.drag_strip);
     ui.tab_bar.add_child_view(Some(&mut drag));
@@ -2323,14 +2383,16 @@ fn make_bookmark_chip(profile_dir: &std::path::Path, title: &str, url: &str) -> 
         label_button_create(Some(&mut remove_delegate), Some(&CefString::from("")))?;
     remove_button.set_tooltip_text(Some(&CefString::from("Remove bookmark")));
     set_icon_states(&remove_button, 0xE8BB, ICON_GRAY, ICON_DARK, ICON_DARK, 12);
+    // The × stays out of the way until the chip is hovered (see push_hover/apply_hover_list).
+    remove_button.set_visible(0);
 
     let chip = panel_create(None)?;
     chip.set_background_color(COLOR_BOOKMARKS_BAR);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
-        between_child_spacing: 2,
-        inside_border_horizontal_spacing: 4,
-        inside_border_vertical_spacing: 2,
+        between_child_spacing: 6,
+        inside_border_horizontal_spacing: 8,
+        inside_border_vertical_spacing: 0,
         cross_axis_alignment: AxisAlignment::CENTER,
         default_flex: 0,
         ..Default::default()
@@ -2342,7 +2404,16 @@ fn make_bookmark_chip(profile_dir: &std::path::Path, title: &str, url: &str) -> 
     let mut rv = View::from(&remove_button);
     chip.add_child_view(Some(&mut rv));
     let chip_view = View::from(&chip);
-    register_hover(false, &chip_view, &chip, COLOR_BOOKMARKS_BAR, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL);
+    push_hover(
+        false,
+        &chip_view,
+        &chip,
+        COLOR_BOOKMARKS_BAR,
+        COLOR_HOVER_NEUTRAL,
+        COLOR_PRESSED_NEUTRAL,
+        0,
+        Some(remove_button.clone()),
+    );
     Some(chip)
 }
 
@@ -2417,13 +2488,14 @@ fn make_manager_chip() -> Option<Panel> {
         button.set_text_color(state, COLOR_TEXT_INACTIVE);
     }
     button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+    button.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
     let chip = panel_create(None)?;
     chip.set_background_color(COLOR_BOOKMARKS_BAR);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
-        inside_border_horizontal_spacing: 6,
-        inside_border_vertical_spacing: 2,
+        inside_border_horizontal_spacing: 8,
+        inside_border_vertical_spacing: 0,
         cross_axis_alignment: AxisAlignment::CENTER,
         default_flex: 0,
         ..Default::default()
@@ -2446,15 +2518,17 @@ fn make_folder_chip(folder: &str) -> Option<(Panel, MenuButton)> {
         format!("打开「{folder}」收藏夹（来自 Edge）").as_str(),
     )));
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        button.set_text_color(state, COLOR_TEXT_ACTIVE);
+        button.set_text_color(state, COLOR_TEXT_INACTIVE);
     }
+    button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+    button.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
     let chip = panel_create(None)?;
     chip.set_background_color(COLOR_BOOKMARKS_BAR);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
-        inside_border_horizontal_spacing: 4,
-        inside_border_vertical_spacing: 2,
+        inside_border_horizontal_spacing: 8,
+        inside_border_vertical_spacing: 0,
         cross_axis_alignment: AxisAlignment::CENTER,
         default_flex: 0,
         ..Default::default()
@@ -2478,13 +2552,14 @@ fn make_sync_chip() -> Option<Panel> {
         button.set_text_color(state, COLOR_TEXT_INACTIVE);
     }
     button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+    button.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
     let chip = panel_create(None)?;
     chip.set_background_color(COLOR_BOOKMARKS_BAR);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
-        inside_border_horizontal_spacing: 6,
-        inside_border_vertical_spacing: 2,
+        inside_border_horizontal_spacing: 8,
+        inside_border_vertical_spacing: 0,
         cross_axis_alignment: AxisAlignment::CENTER,
         default_flex: 0,
         ..Default::default()
@@ -4310,18 +4385,31 @@ wrap_button_delegate! {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 100, height: 28 }
         }
+        // CEF drops every `SetBackgroundColor` on a theme change (it documents the reset on
+        // this very callback). Re-apply our chrome colours on the next UI turn: that is what
+        // keeps the active-tab pill #EBEBEB and the hover plates #F1F3F4 visible instead of
+        // silently falling back to the theme white.
+        fn on_theme_changed(&self, _view: Option<&mut View>) {
+            let mut task = RmbRestyleTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+        }
     }
     impl ButtonDelegate {}
 }
 
-wrap_button_delegate! {
-    struct RmbTopBorder {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 100, height: 1 }
+// Re-applies the hand-painted chrome colours after CEF reset the view backgrounds.
+wrap_task! {
+    struct RmbRestyleTask {}
+    impl Task {
+        fn execute(&self) {
+            UI.with(|cell| {
+                if let Some(ui) = cell.borrow().as_ref() {
+                    update_tab_styles(ui);
+                }
+            });
+            refresh_hover_now();
         }
     }
-    impl ButtonDelegate {}
 }
 
 wrap_task! {
@@ -6204,7 +6292,7 @@ fn make_tab_widgets(
         horizontal: 1,
         between_child_spacing: 0,
         inside_border_horizontal_spacing: 6,
-        inside_border_vertical_spacing: 2,
+        inside_border_vertical_spacing: 3,
         cross_axis_alignment: AxisAlignment::CENTER,
         default_flex: 0,
         ..Default::default()
@@ -6286,6 +6374,15 @@ fn register_new_tab_ex(
             return false;
         };
         space.tabs.push(entry);
+        // New tabs join the bar without a rebuild, so register their hover pill here.
+        if let Some(t) = space.tabs.last() {
+            let normal = if space.active_id == Some(t.id) {
+                COLOR_TAB_ACTIVE
+            } else {
+                COLOR_TAB_INACTIVE
+            };
+            register_tab_hover(&View::from(&t.tab_panel), &t.tab_panel, t.id, normal);
+        }
         true
     });
     if !inserted {
@@ -7369,6 +7466,8 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
             let mut pv = View::from(&tab.tab_panel);
             ui.tab_bar.remove_child_view(Some(&mut pv));
         }
+        // The closed tab's pill is gone: drop its hover target with it.
+        HOVER_FIXED.with(|cell| cell.borrow_mut().retain(|h| h.tab != id));
         if was_active || ui.shown_tab == Some(id) {
             let mut bv = View::from(&tab.browser_view);
             ui.content.remove_child_view(Some(&mut bv));
@@ -10811,8 +10910,8 @@ wrap_browser_process_handler! {
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
                     between_child_spacing: 0,
-                    inside_border_horizontal_spacing: 6,
-                    inside_border_vertical_spacing: 2,
+                    inside_border_horizontal_spacing: 8,
+                    inside_border_vertical_spacing: 4,
                     cross_axis_alignment: AxisAlignment::CENTER,
                     default_flex: 0,
                     ..Default::default()
@@ -11062,7 +11161,7 @@ wrap_browser_process_handler! {
                     horizontal: 1,
                     between_child_spacing: 2,
                     inside_border_horizontal_spacing: 6,
-                    inside_border_vertical_spacing: 4,
+                    inside_border_vertical_spacing: 3,
                     cross_axis_alignment: AxisAlignment::CENTER,
                     default_flex: 0,
                     ..Default::default()
@@ -11085,7 +11184,7 @@ wrap_browser_process_handler! {
                     horizontal: 1,
                     between_child_spacing: 2,
                     inside_border_horizontal_spacing: 8,
-                    inside_border_vertical_spacing: 2,
+                    inside_border_vertical_spacing: 3,
                     cross_axis_alignment: AxisAlignment::CENTER,
                     default_flex: 0,
                     ..Default::default()
@@ -11104,6 +11203,25 @@ wrap_browser_process_handler! {
                 "标签页操作：固定 / 关闭其他 / 关闭右侧 / 移动",
             )));
             set_icon_states(&tab_menu_button, 0xE70D, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+            // "+" and "▾" get the same hover plate as the other tab-bar buttons.
+            let plus_chip = make_bar_chip(
+                &new_tab_button,
+                2,
+                2,
+                COLOR_TAB_BAR,
+                COLOR_HOVER_NEUTRAL,
+                COLOR_PRESSED_NEUTRAL,
+            )
+            .expect("create new tab chip");
+            let tab_menu_chip = make_bar_chip(
+                &LabelButton::from(&tab_menu_button),
+                2,
+                2,
+                COLOR_TAB_BAR,
+                COLOR_HOVER_NEUTRAL,
+                COLOR_PRESSED_NEUTRAL,
+            )
+            .expect("create tab menu chip");
             let saved_bookmarks = bookmarks::load(&profile_dir);
             let mut initial_bookmarks = saved_bookmarks.clone();
             let mut initial_meta = bookmarks::load_meta(&profile_dir);
@@ -11188,8 +11306,8 @@ wrap_browser_process_handler! {
                     bookmarks_bar: bookmarks_bar.clone(),
                     bookmarks: initial_bookmarks,
                     bookmarks_meta: initial_meta,
-                    plus_button: new_tab_button.clone(),
-                    tab_menu_button: tab_menu_button.clone(),
+                    plus_chip: plus_chip.clone(),
+                    tab_menu_chip: tab_menu_chip.clone(),
                     find_bar: find_bar.clone(),
                     find_field: find_field.clone(),
                     find_label: find_label.clone(),
@@ -11214,9 +11332,10 @@ wrap_browser_process_handler! {
             // First tab(s) — explicit URL, else the configured startup mode.
             open_startup_tabs(&cmd_url);
 
-            // --- root layout: top border, tab bar, toolbar, find bar, bookmarks, content ---
-            // Ego draws a border around the whole window; we keep only this 1px top border and
-            // let the page run edge-to-edge without a frame.
+            // --- root layout: tab bar, toolbar, find bar, bookmarks, content ---
+            // No rule between the bars: the three strips are all #FFFFFF and the hierarchy is
+            // carried by the light-grey pills inside them (ego model). The page still runs
+            // edge-to-edge without a window frame.
             let root = panel_create(None).expect("create root panel");
             let root_layout = root
                 .set_to_box_layout(Some(&BoxLayoutSettings {
@@ -11226,12 +11345,6 @@ wrap_browser_process_handler! {
                     ..Default::default()
                 }))
                 .expect("root box layout");
-            let mut border_delegate = RmbTopBorder::new();
-            let top_border = label_button_create(Some(&mut border_delegate), Some(&CefString::from("")))
-                .expect("create top border");
-            top_border.set_background_color(COLOR_TOP_BORDER);
-            let mut border_view = View::from(&top_border);
-            root.add_child_view(Some(&mut border_view));
             let mut tab_bar_view = View::from(&tab_bar);
             root.add_child_view(Some(&mut tab_bar_view));
             let mut toolbar_view = View::from(&toolbar);
