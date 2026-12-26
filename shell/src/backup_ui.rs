@@ -319,7 +319,7 @@ fn backup_verify_code() {
         return;
     }
     if code.is_empty() {
-        set_backup_email_status("请填 6 位验证码（内测模式看上一行）");
+        set_backup_email_status("请填邮箱收到的 6 位数字验证码");
         return;
     }
     if !backup_try_begin() {
@@ -1080,6 +1080,7 @@ wrap_window_delegate! {
                     window.add_child_view(Some(&mut view));
                 }
             }
+            crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("账号备份 · 邮箱 / 本地导出")));
             window.show();
             window.center_window(Some(&Size { width: 780, height: 720 }));

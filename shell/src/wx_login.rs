@@ -346,6 +346,9 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
         )
     }
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
+    // Same bull-tile app icon as every other RMB window (otherwise the plain registered class
+    // falls back to the generic Windows icon in the caption / Alt+Tab).
+    crate::apply_exe_icon(hwnd.0 as isize);
 
     let fail = |hwnd: HWND, what: String| -> Result<(), String> {
         unsafe {

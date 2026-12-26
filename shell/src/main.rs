@@ -1491,6 +1491,7 @@ wrap_task! {
                 "downloads" => ui_windows::open_downloads_window(),
                 "find" => ui_windows::open_find_bar(),
                 "vault" => open_vault_window(),
+                "backup" => backup_ui::open_backup_window(),
                 "restore" => restore_closed_tab(),
                 "mute" => toggle_active_tab_mute(),
                 "zoom-in" => zoom_active_tab(ZoomCommand::IN),
@@ -1671,6 +1672,17 @@ fn apply_exe_icon(hwnd: isize) {
 
 #[cfg(not(windows))]
 fn apply_exe_icon(_hwnd: isize) {}
+
+/// Stamp the same bundled exe icon (rmb.rc resource 1) onto a secondary CEF window.
+/// Only the main window went through `init_control_ui` before, so Vault / backup / settings /
+/// downloads / history / bookmarks / dialogs / popup windows showed CEF's default blue icon.
+#[cfg(windows)]
+pub(crate) fn apply_window_icon(window: &Window) {
+    apply_exe_icon(window.window_handle().0 as isize);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn apply_window_icon(_window: &Window) {}
 
 /// Create the pill as a native child window over the page content. UI thread only.
 fn init_control_ui(window: &mut Window) -> Option<()> {
@@ -3780,6 +3792,7 @@ wrap_window_delegate! {
                     window.add_child_view(Some(&mut view));
                 }
             }
+            crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("收藏夹管理")));
             ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
@@ -5294,6 +5307,7 @@ wrap_window_delegate! {
                     );
                 }
             }
+            crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("Space preview")));
             window.set_always_on_top(1);
             {
@@ -6007,6 +6021,7 @@ wrap_window_delegate! {
                     window.add_child_view(Some(&mut view));
                 }
             }
+            crate::apply_window_icon(window);
             ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             window.center_window(Some(&Size { width: 460, height: 250 }));
@@ -9561,6 +9576,7 @@ wrap_window_delegate! {
                     window.add_child_view(Some(&mut view));
                 }
             }
+            crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("RMB Vault")));
             ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
@@ -9622,6 +9638,7 @@ wrap_window_delegate! {
                 return;
             };
             let is_main = self.root.borrow().is_some();
+            crate::apply_window_icon(window);
             if is_main {
                 MAIN_WINDOW.with(|cell| {
                     *cell.borrow_mut() = Some(window.clone());

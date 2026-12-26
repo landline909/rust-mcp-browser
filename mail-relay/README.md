@@ -49,6 +49,7 @@ RMB 浏览器 0.4.x 的「账号备份」用它做两件事：给邮箱发 6 位
   ```
   端口 465 走 `SMTP_SSL`，587/25 走 `SMTP + STARTTLS`，超时 20 秒。smtp 模式下不再回传 `dev_code` / `eml_b64`，邮件不落盘。
   OEC 实测可达：`smtp.qq.com` / `smtp.163.com` / `smtp.exmail.qq.com` 的 465/587，以及 `api.resend.com` / `api.brevo.com` / `api.sendgrid.com` 的 443；`smtp.gmail.com` 与 25 端口不通。
+  **企业微信邮箱（自有域名，如 rmbuddy.com）**：先在管理后台验证域名并配好 MX（`mxbiz1.qq.com` 优先级 5、`mxbiz2.qq.com` 优先级 10；建议同时加 SPF `v=spf1 include:spf.exmail.qq.com ~all`），再在邮箱网页版「设置 → 客户端设置」开启 SMTP 并生成**客户端专用密码**（不要用登录密码）；填 `RMB_MAIL_SMTP_HOST=smtp.exmail.qq.com`、`RMB_MAIL_SMTP_PORT=465`、`USER`/`FROM` 为 `账号@rmbuddy.com`。域名尚无 MX 时无法收发，配好前别切 smtp 模式。
   切真实发信前请先读文末「安全与合规前置条件」。
 
 ## 反滥用与限流

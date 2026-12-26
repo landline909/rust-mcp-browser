@@ -616,6 +616,7 @@ wrap_window_delegate! {
                     window.add_child_view(Some(&mut view));
                 }
             }
+            crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("RMB Browser 设置")));
             // DWM only takes the dark caption attribute before the window is first shown
             // (measured on Windows 10 19044), so apply it ahead of `show`.
@@ -1021,6 +1022,7 @@ wrap_window_delegate! {
                     window.add_child_view(Some(&mut view));
                 }
             }
+            crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("RMB Browser 下载内容")));
             ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
@@ -1351,6 +1353,7 @@ wrap_window_delegate! {
                     window.add_child_view(Some(&mut view));
                 }
             }
+            crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("RMB Browser 历史记录")));
             ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
