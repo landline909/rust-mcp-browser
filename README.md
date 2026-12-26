@@ -8,7 +8,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 - **界面美观度精修（0.7.11）**：对照 ego 逐按钮、逐菜单走查后做的视觉升级——标签栏 38 / 工具栏 36 / 书签栏 30 DIP，活动标签改为带上下留白的 `#EBEBEB` 胶囊，地址栏改为白底药丸；新标签页去掉过重蓝块、改居中轻量排版（新徽标 + 搜索框 + 书签卡片）；收藏夹管理、历史、下载、设置四个次级窗口统一一套控件规格（填色卡片、行 hover、主/次/危险按钮、12px `#80868B` 状态行、空状态文案居中），设置窗首次修掉主题重置导致的白化。功能路径与文案不变。
 - **界面与内核**：原生窗口、工具栏（后退/前进/刷新 + 地址栏）、多标签栏、Space 隔离（独立 Cookie / 缓存，`spaces.json` 持久化）、无痕浏览（内存上下文，不写历史）、历史与搜索面板（`Ctrl+Shift+A`）。
-- **AI 调用静默不弹窗（0.7.10）**：AI 通过 MCP 驱动浏览器时不再弹可见窗口、不抢鼠标——有正在运行的 `rmb-shell` 就直接附着（新标签开在它自己的窗口里，走控制口 `/control/open`）；没有实例就用 `--hidden` 静默拉起（窗口不进任务栏、不激活，但 CEF 照常渲染，截图 / 快照 / 求值都能用）；找不到壳才回退无头 Edge/Chrome（不再是可见窗口）。要原来的可见窗口设 `RMB_SHOW_WINDOW=1`。详见下文「AI 调用默认静默」。
+- **AI 调用静默不弹窗（0.7.10）**：AI 通过 MCP 驱动浏览器时不再弹可见窗口、不抢鼠标——有正在运行的 `rmb-shell` 就直接附着（新标签开在它自己的窗口里，走控制口 `/control/open`）；没有实例就用 `--hidden` 静默拉起（窗口不进任务栏、不激活，但 CEF 照常渲染，截图 / 快照 / 求值都能用）；找不到壳才回退无头 Edge/Chrome（不再是可见窗口）。要原来的可见窗口设 `RMB_SHOW_WINDOW=1`。详见下文「AI 调用默认静默」。**0.7.12 起**：带 `--remote-debugging-port` / `--user-data-dir` 或设了非空 `RMB_REMOTE_DEBUG_PORT` / `RMB_CONTROL_PORT` 的自动化启动也默认隐藏，显式 `--show` 或 `RMB_SHOW_WINDOW=1` 才显示；agent 统一入口 `python tools/rmb-browser.py open <url>`，规范见 [`docs/agent-invocation.md`](docs/agent-invocation.md)。
 - **工具栏图标换新（0.7.10，V4 精工版）**：顶栏 / 工具栏 / 标签栏上的文字与符号按钮整套换成 V4 图标（24 格网、1.5 线宽，27 个 glyph 素材 + 4 个音频状态图标），前进后退、刷新、收藏、密码、下载、空间、检查更新、标签操作等按钮全部对齐同一套画法；旧 `shell/tools/gen_icons.py` 已标注作废。
 - **站点 favicon 与本地新标签页（0.7.10）**：标签、书签栏、收藏夹管理器、历史面板 / 历史窗口显示网站自己的图标（CEF 取图后自写 PNG 编码缓存在 `<profile>/favicons/`，离线重启仍显示，取不到回退地球）；新标签页改为本地生成的 `rmb://newtab/`（牛标 + 按设置引擎的搜索框 + 最多 8 个书签卡片带图标），`Ctrl+T` / `+` / 新窗口都走它，`about:blank` 语义保留。另加下载暂停 / 继续 / 取消 / 重试、标签静音（右键或点喇叭）、缩放提示。已知未做：标签拖动排序（CEF Views 无鼠标事件回调）、页面翻译。
 - **无头离屏截图（0.7.10）**：`rmb-shell.exe --headless --screenshot=<out.png> --window-size=W,H <url>` 走 CEF OSR 离屏渲染，不建可见窗口、不转发单实例、不占 9222/9223、不启控制口，默认用独占临时目录（不碰主实例数据），退出码 0/1/2/3。详见下文「无头渲染 / 离屏截图」。
@@ -139,14 +139,17 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 | `RMB_BROWSER_PATH` | 回退浏览器可执行文件；不设（或不是 `rmb-shell`）时自动找系统 Edge / Chrome / Chromium（以无头运行）；显式指向 `rmb-shell.exe` 时等同 `RMB_SHELL_PATH` |
 | `RMB_SHELL_PATH` | 指定 `rmb-shell.exe` 的路径（优先于自动探测：开发构建产物、`%LOCALAPPDATA%\Programs\RMB Browser\rmb-shell.exe`、`Program Files\RMB Browser\`；多个候选取最新修改的一个） |
 | `RMB_CDP_PROBE_PORTS` | 静默自动附着 / 启动 `rmb-shell` 时探测的 CDP 端口（逗号分隔，默认 `9222`；每个 CDP 端口的控制口取 `端口+1`） |
-| `RMB_SHOW_WINDOW` | `1` 恢复旧的可见窗口行为（不复用已有 `rmb-shell`，直接拉起带可见窗口的实例）；默认不设 = 静默（AI 调用不弹窗） |
-| `RMB_HIDDEN` | `1` 等价于给独立启动的 `rmb-shell` 传 `--hidden`（MCP 静默拉起时默认已带 `--hidden`；`RMB_SHOW_WINDOW=1` 优先） |
+| `RMB_SHOW_WINDOW` | `1` 恢复旧的可见窗口行为（不复用已有 `rmb-shell`，直接拉起带可见窗口的实例）；等价于给独立启动的 `rmb-shell` 传 `--show`，覆盖 `--hidden` / `RMB_HIDDEN` / 自动化默认隐藏（0.7.12）；默认不设 = 静默（AI 调用不弹窗） |
+| `RMB_HIDDEN` | `1` 等价于给独立启动的 `rmb-shell` 传 `--hidden`（MCP 静默拉起时默认已带 `--hidden`；`--show` / `RMB_SHOW_WINDOW=1` 优先） |
+| `RMB_SHELL_EXE` | `tools/rmb-browser.py` 指定 `rmb-shell(.exe)` 路径（优先于 `RMB_SHELL_PATH` 与自动探测；找不到会列出试过的路径） |
+| `RMB_AGENT_DATA_DIR` | `tools/rmb-browser.py` 拉起 agent 实例用的独立数据目录（默认 Windows `%LOCALAPPDATA%\RMB Browser\agent-data`，其它 `~/.local/share/rmb-browser/agent-data`）；不与用户主 profile 共用 |
 | `RMB_USER_DATA_DIR` | 浏览器 profile 目录，默认 `%LOCALAPPDATA%\rust-mcp-browser\profile`（Windows）或 `~/.local/share/rust-mcp-browser/profile`（Linux） |
 | `RMB_HEADLESS` | `1`/`true` 强制无头回退浏览器；默认即无头（回退 Edge/Chrome 永不带 `--head`，除非 `RMB_SHOW_WINDOW=1`） |
 | `RMB_CDP_PORT` | 附着到已运行的浏览器/`rmb-shell` 的 CDP 端口（如 `9222`），不再自己启动浏览器；不设时默认先探测本机已运行的 `rmb-shell` |
 | `RMB_CDP_WS` | 直接给出浏览器级 CDP WebSocket 地址（优先于 `RMB_CDP_PORT`） |
 | `RMB_DOWNLOAD_DIR` | 下载保存目录（MCP 服务与 `rmb-shell` 共用），默认 `%USERPROFILE%\Downloads`；内置导入也从这里扫描浏览器导出的 `*Passwords*.csv` / `*密码*.csv` |
-| `RMB_CONTROL_PORT` | `rmb-shell` 的本地 AI 控制/接手端口，默认 `9223`（自动附着/启动时取对应 CDP 端口 +1 并校验）；`0` 关闭浮层与控制口（不给 rmb-shell 发新标签请求） |
+| `RMB_REMOTE_DEBUG_PORT` | `rmb-shell` 的 CDP 端口（默认 `9222`）；脚本/自动化里非空即视为自动化启动特征 → 窗口默认隐藏（0.7.12，`--show` / `RMB_SHOW_WINDOW=1` 可恢复可见） |
+| `RMB_CONTROL_PORT` | `rmb-shell` 的本地 AI 控制/接手端口，默认 `9223`（自动附着/启动时取对应 CDP 端口 +1 并校验）；`0` 关闭浮层与控制口（不给 rmb-shell 发新标签请求）；非空即视为自动化启动特征 → 窗口默认隐藏（0.7.12） |
 | `RMB_UPDATE_URL` | 覆盖 `rmb-shell` 启动时检查更新的 `update.json` 地址（分号分隔多个；空串 = 关闭检查），用于自建镜像或测试 |
 | `RMB_DOWNLOAD_PAGE` | 覆盖更新失败 / 手动检查失败时打开的下载引导页地址（默认 `DOWNLOAD_GUIDE_URL`，占位 `http://10.126.126.2/rmb/`；清单里的 `page` 优先于默认常量） |
 | `RMB_MAIL_API` | 账号备份用的邮箱中继地址，默认 `http://10.126.126.2:8096`（OEC 上的 `rmb-mail`）；本机调试/换服务器时可覆盖。仅支持 `http://`（IPv4 / 主机名 / `[IPv6]` 均可带端口） |
@@ -208,6 +211,8 @@ rmb-shell.exe --headless=new --screenshot=out.png --window-size=96,96 \
 5. 需要原来的可见窗口（调试或用户主动打开）时设 `RMB_SHOW_WINDOW=1`：直接拉起可见的 `rmb-shell`（不附着已有实例），`Page.bringToFront` 等恢复旧行为；独立运行 `rmb-shell.exe --hidden`（或 `RMB_HIDDEN=1`）同样得到隐藏窗口。
 
 静默/附着模式不会调用 `Page.bringToFront`、`Target.activateTarget`、`SetForegroundWindow` 或移动系统光标。
+
+**自动化启动默认隐藏 + `--show` 逃生口（0.7.12）**：`rmb-shell` 的隐藏判定扩展为——`show_explicit = RMB_SHOW_WINDOW || --show`；`automation = --remote-debugging-port || --user-data-dir || 非空 RMB_REMOTE_DEBUG_PORT || 非空 RMB_CONTROL_PORT`；`hidden = !show_explicit && (--hidden || RMB_HIDDEN || automation)`。普通双击/快捷方式照旧可见；`--remote-debugging-port=9345 ...` 这类视觉走查 / 自动化脚本原命令不改也会**自动隐藏**；要看到窗口必须显式 `--show` 或 `RMB_SHOW_WINDOW=1`（优先级最高）。因 automation 隐藏时 stderr 记一行 `hidden launch for automation (...); pass --show or RMB_SHOW_WINDOW=1 to show the window`（只列触发名，不打印参数值）。agent 统一入口 `python tools/rmb-browser.py {status|ensure|open|stop} [--json]`（Python 3.8+ 标准库，无第三方依赖）：`ensure` 复用已有实例或拉起常驻隐藏实例（`--hidden --url=about:blank --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion`，独立 `RMB_AGENT_DATA_DIR`，`CREATE_NO_WINDOW`），`open <url>` 走控制口 `POST /control/open` 在实例窗口里开新标签，默认永不带 `--show`。完整调用规范、参数/环境变量表与示例见 [`docs/agent-invocation.md`](docs/agent-invocation.md)；用户级技能模板见 `skills/rmb-browser/SKILL.md`。
 
 ## 构建
 
