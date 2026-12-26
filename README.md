@@ -152,6 +152,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 | `RMB_CONTROL_PORT` | `rmb-shell` 的本地 AI 控制/接手端口，默认 `9223`（自动附着/启动时取对应 CDP 端口 +1 并校验）；`0` 关闭浮层与控制口（不给 rmb-shell 发新标签请求）；非空即视为自动化启动特征 → 窗口默认隐藏（0.7.12） |
 | `RMB_UPDATE_URL` | 覆盖 `rmb-shell` 启动时检查更新的 `update.json` 地址（分号分隔多个；空串 = 关闭检查），用于自建镜像或测试 |
 | `RMB_DOWNLOAD_PAGE` | 覆盖更新失败 / 手动检查失败时打开的下载引导页地址（默认 `DOWNLOAD_GUIDE_URL`，占位 `http://10.126.126.2/rmb/`；清单里的 `page` 优先于默认常量） |
+| `RMB_THEME` | `rmb-shell` 外观覆盖：`dark` / `light` / `auto`（大小写、首尾空格容错；空或其它值忽略），优先于设置里的「外观」（默认 `light`）；`auto` 跟随 Windows「应用模式」的深浅色。改外观需重启浏览器（Batch 3，待发） |
 | `RMB_MAIL_API` | 账号备份用的邮箱中继地址，默认 `http://10.126.126.2:8096`（OEC 上的 `rmb-mail`）；本机调试/换服务器时可覆盖。仅支持 `http://`（IPv4 / 主机名 / `[IPv6]` 均可带端口） |
 
 ## P1–P3：CEF 自研浏览器外壳（`shell/`）

@@ -11,6 +11,30 @@ pub const NEWTAB_URL: &str = "rmb://newtab/";
 const LOGO_PNG: &[u8] = include_bytes!("../icon/rmb-256.png");
 
 const GLOBE_SVG: &str = r#"data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235F6368' stroke-width='1.6'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M3 12h18M12 3c2.8 2.6 4.2 5.6 4.2 9S14.8 18.4 12 21M12 3C9.2 5.6 7.8 8.6 7.8 12S9.2 18.4 12 21'/%3E%3C/svg%3E"#;
+/// Same globe with the dark-theme stroke (`#9AA0A6`) for the fallback tile icon.
+const GLOBE_SVG_DARK: &str = r#"data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239AA0A6' stroke-width='1.6'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M3 12h18M12 3c2.8 2.6 4.2 5.6 4.2 9S14.8 18.4 12 21M12 3C9.2 5.6 7.8 8.6 7.8 12S9.2 18.4 12 21'/%3E%3C/svg%3E"#;
+
+/// Dark palette overrides, appended after the light CSS. `html.dark` comes from
+/// `ui_theme::is_dark()` at generation time (no `prefers-color-scheme`: the setting wins).
+const DARK_CSS: &str = r"
+html.dark body{background:#202124;color:#e8eaed}
+html.dark .brand .name{color:#e8eaed}
+html.dark .brand .sub{color:#9aa0a6}
+html.dark form{background:#303134}
+html.dark form:focus-within{background:#303134;box-shadow:0 0 0 2px #8ab4f8,0 1px 6px rgba(0,0,0,.5)}
+html.dark form svg.lead{color:#9aa0a6}
+html.dark input#q{color:#e8eaed}
+html.dark input#q::placeholder{color:#9aa0a6}
+html.dark .sec-title{color:#9aa0a6}
+html.dark .card{color:#e8eaed}
+html.dark .card:hover{background:#3c4043}
+html.dark .tile{background:#28292c}
+html.dark .letter{color:#9aa0a6}
+html.dark .ct{color:#e8eaed}
+html.dark .ch{color:#9aa0a6}
+html.dark .hint{color:#9aa0a6;background:#28292c;border-color:#5f6368}
+html.dark .foot{color:#80868b}
+";
 
 pub fn is_newtab_url(url: &str) -> bool {
     let s = url.trim();
@@ -115,13 +139,18 @@ fn shortcut_cards(profile_dir: &Path) -> (String, usize) {
         if bytes.is_none() {
             crate::favicon::ensure_for_url(url);
         }
+        let globe = if crate::ui_theme::is_dark() {
+            GLOBE_SVG_DARK
+        } else {
+            GLOBE_SVG
+        };
         let icon = match bytes {
             Some(png) => format!("data:image/png;base64,{}", B64.encode(&png)),
-            None => GLOBE_SVG.to_string(),
+            None => globe.to_string(),
         };
         let host = crate::favicon::host_key(url);
         let initial: String = title.chars().take(1).collect();
-        let tile_inner = if icon == GLOBE_SVG {
+        let tile_inner = if icon == globe {
             format!("<img class=\"fav\" src=\"{}\" alt=\"\">", icon)
         } else {
             format!(
@@ -159,9 +188,14 @@ pub fn prepare(profile_dir: &Path) -> Option<String> {
             .to_string()
     };
     let logo = B64.encode(LOGO_PNG);
+    let dark = crate::ui_theme::is_dark();
+    let html_class = if dark { " class=\"dark\"" } else { "" };
+    let scheme = if dark { "dark" } else { "light" };
+    let dark_css = if dark { DARK_CSS } else { "" };
     let html = format!(
         r#"<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
+<html lang="zh-CN"{html_class}><head><meta charset="utf-8">
+<meta name="color-scheme" content="{scheme}">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>新标签页</title>
 <style>
@@ -194,6 +228,7 @@ button.go svg{{width:16px;height:16px}}
 .ch{{font-size:11px;color:#80868b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .hint{{font-size:13px;color:#80868b;background:#f7f7f7;border:1px dashed #dadce0;border-radius:12px;padding:16px;text-align:center}}
 .foot{{margin-top:20px;font-size:11px;color:#9aa0a6}}
+{dark_css}
 @media (max-height:520px){{body{{justify-content:flex-start;padding-top:14px}}.brand{{margin-bottom:12px}}.brand img{{width:44px;height:44px}}.brand .name{{font-size:18px}}.searchwrap{{margin-bottom:16px}}form{{height:44px}}}}
 </style></head>
 <body>
@@ -245,6 +280,9 @@ button.go svg{{width:16px;height:16px}}
 </body></html>"#,
         logo = logo,
         cards_block = cards_block,
+        html_class = html_class,
+        scheme = scheme,
+        dark_css = dark_css,
         prefix = js_str(&search_prefix),
         engine = js_str(&engine_name),
     );

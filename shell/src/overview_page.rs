@@ -211,6 +211,40 @@ kbd{
 }
 "#;
 
+/// Dark overrides, appended after `STYLE` when the shell runs the dark theme (`html.dark`
+/// comes from `ui_theme::is_dark()`; no `prefers-color-scheme` so the setting always wins).
+const DARK_STYLE: &str = r#"
+html.dark{
+  --ink:#e8eaed; --ink-2:#bdc1c6; --ink-3:#9aa0a6; --ink-4:#80868b;
+  --surface:#28292c; --line:rgba(232,234,237,.12);
+  --bg:#202124;
+}
+html.dark body{
+  background:
+    radial-gradient(1100px 560px at 8% -12%, rgba(26,115,232,.16), transparent 62%),
+    radial-gradient(900px 520px at 102% -8%, rgba(123,63,228,.12), transparent 58%),
+    radial-gradient(820px 620px at 50% 116%, rgba(0,150,136,.08), transparent 60%),
+    var(--bg);
+}
+html.dark body::before{mix-blend-mode:screen;opacity:.04}
+html.dark ::selection{background:rgba(138,180,248,.28)}
+html.dark kbd{
+  color:var(--ink-2);background:#303134;border-color:rgba(232,234,237,.16);
+  border-bottom-color:rgba(232,234,237,.28);box-shadow:0 1px 0 rgba(0,0,0,.35);
+}
+html.dark ::-webkit-scrollbar-thumb{background:rgba(232,234,237,.20);border:3px solid transparent;background-clip:content-box}
+html.dark ::-webkit-scrollbar-thumb:hover{background:rgba(232,234,237,.32);border:3px solid transparent;background-clip:content-box}
+html.dark .meta{background:#28292c}
+html.dark .name{color:#e8eaed}
+html.dark .count{color:#9aa0a6;background:#303134}
+html.dark .card.add{background:rgba(40,41,44,.72);border-color:rgba(232,234,237,.20)}
+html.dark .card.add:hover{background:#28292c;border-color:#8ab4f8}
+html.dark .add-ico{color:#bdc1c6;background:#303134;border-color:rgba(232,234,237,.12);box-shadow:0 6px 16px -8px rgba(0,0,0,.60)}
+html.dark .card.add:hover .add-ico{background:#1a73e8;color:#fff}
+html.dark .add-title{color:#e8eaed}
+html.dark .add-hint{color:#80868b}
+"#;
+
 const LOCK_SVG: &str = r#"<svg width="9" height="9" viewBox="0 0 10 10" fill="none" aria-hidden="true"><rect x="2" y="4.4" width="6" height="4.6" rx="1.2" stroke="currentColor" stroke-width="1.1"/><path d="M3.4 4.4V3.2a1.6 1.6 0 0 1 3.2 0v1.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>"#;
 const ARROW_SVG: &str = r#"<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.6 6h6.6M6.4 3.2 9.2 6l-2.8 2.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const PLUS_SVG: &str = r#"<svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 4.4v11.2M4.4 10h11.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>"#;
@@ -271,9 +305,16 @@ pub fn render(spaces: &[OverviewSpace]) -> String {
         plus = PLUS_SVG,
     ));
 
+    let dark = crate::ui_theme::is_dark();
+    let html_class = if dark { " class=\"dark\"" } else { "" };
+    let scheme = if dark { "dark" } else { "light" };
+    let dark_style = if dark { DARK_STYLE } else { "" };
     format!(
-        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="color-scheme" content="light"><title>空间总览</title><style>{style}</style></head><body><main class="page"><header class="top"><div><h1>我的空间</h1><p class="sub">{n} 个空间 · 共 {total} 个标签</p></div><div class="esc"><kbd>Esc</kbd><span>返回当前页面</span></div></header><section class="grid">{cards}</section></main></body></html>"#,
+        r#"<!doctype html><html lang="zh-CN"{html_class}><head><meta charset="utf-8"><meta name="color-scheme" content="{scheme}"><title>空间总览</title><style>{style}{dark_style}</style></head><body><main class="page"><header class="top"><div><h1>我的空间</h1><p class="sub">{n} 个空间 · 共 {total} 个标签</p></div><div class="esc"><kbd>Esc</kbd><span>返回当前页面</span></div></header><section class="grid">{cards}</section></main></body></html>"#,
         style = STYLE,
+        dark_style = dark_style,
+        html_class = html_class,
+        scheme = scheme,
         n = spaces.len(),
         total = total_tabs,
         cards = cards,
