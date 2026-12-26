@@ -1501,7 +1501,28 @@ impl BrowserSession {
             cmd.arg("--hidden");
         }
         cmd.arg("--url=about:blank");
-        cmd.env("RMB_USER_DATA_DIR", &self.profile_dir);
+        if hidden {
+            // Keep CEF compositing frames coming for the hidden window so CDP
+            // `Page.captureScreenshot` does not hang (20s timeout). Must go through argv:
+            // CEF merges argv `--disable-features` with its own defaults, while the shell's
+            // in-process append gets dropped (acceptance 2026-12-26).
+            cmd.arg("--disable-backgrounding-occluded-windows");
+            cmd.arg("--disable-features=CalculateNativeWinOcclusion");
+        }
+        // CEF's windowed browser misbehaves when the profile path uses `/` separators
+        // (hidden-mode CDP screenshots hang); pass a native-separator path on Windows.
+        let profile_env = {
+            let s = self.profile_dir.to_string_lossy();
+            #[cfg(windows)]
+            {
+                s.replace('/', "\\")
+            }
+            #[cfg(not(windows))]
+            {
+                s.to_string()
+            }
+        };
+        cmd.env("RMB_USER_DATA_DIR", &profile_env);
         cmd.env("RMB_REMOTE_DEBUG_PORT", cdp.to_string());
         cmd.env("RMB_CONTROL_PORT", ctl.to_string());
         // Empty RMB_UPDATE_URL disables the shell's startup update prompt (never pop a box).
