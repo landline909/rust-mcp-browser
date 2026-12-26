@@ -439,8 +439,8 @@ pub(crate) fn row_danger_button(button: &LabelButton, row: &Panel) {
 }
 
 /// 13px `#80868B` centred empty-state hint, 48px tall for breathing room.
-pub(crate) fn empty_hint(text: &str) -> Option<LabelButton> {
-    let mut d = RmbKitText::new(320, 48);
+pub(crate) fn empty_hint(text: &str, width: i32) -> Option<LabelButton> {
+    let mut d = RmbKitText::new(width, 48);
     let b = label_button_create(Some(&mut d), Some(&CefString::from(text)))?;
     b.set_background_color(COLOR_BG);
     b.set_font_list(Some(&CefString::from(UI_FONT)));

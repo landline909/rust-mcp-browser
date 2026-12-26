@@ -55,6 +55,29 @@ fn action_btn(text: &str, action: i32, w: i32) -> Option<LabelButton> {
     label_button_create(Some(&mut d), Some(&CefString::from(text)))
 }
 
+/// Like `row_with`, but the widget keeps its natural width: hover plates for toggle buttons
+/// hug the button (110 DIP) instead of stretching across the remaining row.
+fn chip_row(label: &str, widget: View, label_w: i32) -> Option<Panel> {
+    let row = panel_create(None)?;
+    row.set_background_color(COLOR_BG);
+    row.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 8,
+        inside_border_insets: Insets { top: 0, left: 0, bottom: 0, right: 0 },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let lbl = text_label(label, label_w, 30, COLOR_TEXT_ACTIVE, true)?;
+    lbl.set_font_list(Some(&CefString::from(UI_FONT)));
+    lbl.set_background_color(COLOR_BG);
+    let mut lv = View::from(&lbl);
+    row.add_child_view(Some(&mut lv));
+    let mut wv = widget;
+    row.add_child_view(Some(&mut wv));
+    Some(row)
+}
+
 /// A labelled row: fixed-width label on the left, flex widget on the right.
 fn row_with(label: &str, widget: View, label_w: i32) -> Option<Panel> {
     let row = panel_create(None)?;
@@ -700,8 +723,8 @@ pub fn open_settings_window() {
     {
         let (g, _) = vertical_panel(8, 0, 0).expect("settings group");
         add(&g, View::from(&section_label("界面与密码").unwrap()));
-        add(&g, View::from(&row_with("书签栏", bar_view, 150).unwrap()));
-        add(&g, View::from(&row_with("登录后询问保存密码", savepw_view, 150).unwrap()));
+        add(&g, View::from(&chip_row("书签栏", bar_view, 150).unwrap()));
+        add(&g, View::from(&chip_row("登录后询问保存密码", savepw_view, 150).unwrap()));
         let inline = panel_create(None).expect("never inline");
         inline.set_background_color(COLOR_BG);
         inline
@@ -873,6 +896,7 @@ fn downloads_refresh() {
         if items.is_empty() {
             if let Some(l) = ui_kit::empty_hint(
                 "还没有下载记录。网页里的下载会出现在这里，可以打开文件或所在文件夹。",
+                580,
             ) {
                 add(&ui.list, View::from(&l));
             }
@@ -1194,7 +1218,7 @@ fn history_window_refresh() {
             } else {
                 "没有匹配的记录，换个关键词试试。"
             };
-            if let Some(l) = ui_kit::empty_hint(msg) {
+            if let Some(l) = ui_kit::empty_hint(msg, 600) {
                 add(&ui.list, View::from(&l));
             }
         }
