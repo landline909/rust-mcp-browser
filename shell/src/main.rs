@@ -478,14 +478,44 @@ thread_local! {
 }
 
 static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
-/// AI-driven quiet launch (`--hidden` / `RMB_HIDDEN=1`, unless `RMB_SHOW_WINDOW=1`): the main
-/// window is never shown (no taskbar button, no focus change) while CDP stays fully usable.
+/// AI-driven quiet launch (`--hidden` / `RMB_HIDDEN=1`, automation switches; unless `--show`
+/// or `RMB_SHOW_WINDOW=1`): the main window is never shown (no taskbar button, no focus
+/// change) while CDP stays fully usable.
 static HIDDEN_LAUNCH: AtomicBool = AtomicBool::new(false);
 
 fn env_flag(name: &str) -> bool {
     std::env::var(name)
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false)
+}
+
+/// Non-empty env var (automation launchers export a port number, not `1`/`true`).
+fn env_present(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Pure decision for `HIDDEN_LAUNCH`: `--show` / `RMB_SHOW_WINDOW=1` always wins; otherwise
+/// `--hidden`, `RMB_HIDDEN=1`, or an automation feature (`--remote-debugging-port` /
+/// `--user-data-dir` switches, or non-empty `RMB_REMOTE_DEBUG_PORT` / `RMB_CONTROL_PORT`)
+/// keeps the main window hidden. Returns `(hidden, hidden_by_automation)`; the second flag
+/// is only for the `--show` hint log and never changes behaviour.
+fn resolve_hidden_launch(
+    hidden_switch: bool,
+    show_switch: bool,
+    debug_port_switch: bool,
+    user_data_switch: bool,
+    hidden_env: bool,
+    show_window_env: bool,
+    debug_port_env: bool,
+    control_port_env: bool,
+) -> (bool, bool) {
+    let show_explicit = show_window_env || show_switch;
+    let automation = debug_port_switch || user_data_switch || debug_port_env || control_port_env;
+    let hidden = !show_explicit && (hidden_switch || hidden_env || automation);
+    let hidden_by_automation = hidden && automation;
+    (hidden, hidden_by_automation)
 }
 
 fn hidden_launch() -> bool {
@@ -12242,17 +12272,52 @@ fn main() {
         std::process::exit(1);
     };
     // AI quiet launch: `--hidden` (or RMB_HIDDEN=1) keeps the main window invisible and out
-    // of the taskbar; `RMB_SHOW_WINDOW=1` explicitly opts back into a visible window.
+    // of the taskbar; automation launches (`--remote-debugging-port` / `--user-data-dir`, or
+    // non-empty RMB_REMOTE_DEBUG_PORT / RMB_CONTROL_PORT, e.g. scripts and visual
+    // walk-throughs) default to hidden too (0.7.12); `--show` or `RMB_SHOW_WINDOW=1`
+    // explicitly opts back into a visible window.
     let hidden_switch = cmd_line.has_switch(Some(&CefString::from("hidden"))) != 0;
-    HIDDEN_LAUNCH.store(
-        (hidden_switch || env_flag("RMB_HIDDEN")) && !env_flag("RMB_SHOW_WINDOW"),
-        Ordering::Relaxed,
+    let show_switch = cmd_line.has_switch(Some(&CefString::from("show"))) != 0;
+    let debug_port_switch =
+        cmd_line.has_switch(Some(&CefString::from("remote-debugging-port"))) != 0;
+    let user_data_switch = cmd_line.has_switch(Some(&CefString::from("user-data-dir"))) != 0;
+    let debug_port_env = env_present("RMB_REMOTE_DEBUG_PORT");
+    let control_port_env = env_present("RMB_CONTROL_PORT");
+    let (hidden, hidden_by_automation) = resolve_hidden_launch(
+        hidden_switch,
+        show_switch,
+        debug_port_switch,
+        user_data_switch,
+        env_flag("RMB_HIDDEN"),
+        env_flag("RMB_SHOW_WINDOW"),
+        debug_port_env,
+        control_port_env,
     );
+    HIDDEN_LAUNCH.store(hidden, Ordering::Relaxed);
 
     // Sub-processes spawned by CEF re-enter main; execute_process handles them and tells us
     // whether this is the browser process (ret == -1) or a helper process (ret >= 0).
-    let switch = CefString::from("type");
-    let is_browser_process = cmd_line.has_switch(Some(&switch)) != 1;
+    let is_browser_process = cmd_line.has_switch(Some(&CefString::from("type"))) != 1;
+    if hidden_by_automation && is_browser_process {
+        // Names only — never log switch/env values (user-data-dir can carry a local path).
+        let mut triggers: Vec<&str> = Vec::new();
+        if debug_port_switch {
+            triggers.push("--remote-debugging-port");
+        }
+        if user_data_switch {
+            triggers.push("--user-data-dir");
+        }
+        if debug_port_env {
+            triggers.push("RMB_REMOTE_DEBUG_PORT");
+        }
+        if control_port_env {
+            triggers.push("RMB_CONTROL_PORT");
+        }
+        rmb_log!(
+            "rmb-shell: hidden launch for automation ({}); pass --show or RMB_SHOW_WINDOW=1 to show the window",
+            triggers.join(", ")
+        );
+    }
     let ret = execute_process(Some(args.as_main_args()), None::<&mut App>, std::ptr::null_mut());
     if !is_browser_process {
         std::process::exit(if ret >= 0 { 0 } else { 1 });
@@ -12380,5 +12445,32 @@ mod tests {
             "RMB-Browser-Setup-0.3.0.exe"
         );
         assert_eq!(update_installer_name("0.3.0", ""), "RMB-Browser-Setup-0.3.0.exe");
+    }
+
+    #[test]
+    fn automation_launches_default_to_hidden() {
+        // args: (hidden_switch, show_switch, debug_port_switch, user_data_switch,
+        //        hidden_env, show_window_env, debug_port_env, control_port_env)
+        let call = |a: [bool; 8]| {
+            resolve_hidden_launch(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7])
+        };
+        // Plain double-click / shortcut: visible as before.
+        assert_eq!(call([false; 8]), (false, false));
+        // Explicit --hidden / RMB_HIDDEN=1 (0.7.10 behaviour, unchanged).
+        assert_eq!(call([true, false, false, false, false, false, false, false]), (true, false));
+        assert_eq!(call([false, false, false, false, true, false, false, false]), (true, false));
+        // Automation switches alone: hidden by default, flagged for the hint log.
+        assert_eq!(call([false, false, true, false, false, false, false, false]), (true, true));
+        assert_eq!(call([false, false, false, true, false, false, false, false]), (true, true));
+        assert_eq!(call([false, false, true, true, false, false, false, false]), (true, true));
+        // Automation env vars alone (same as a visual walk-through exporting a port).
+        assert_eq!(call([false, false, false, false, false, false, true, false]), (true, true));
+        assert_eq!(call([false, false, false, false, false, false, false, true]), (true, true));
+        // --show / RMB_SHOW_WINDOW=1 wins over automation and over --hidden.
+        assert_eq!(call([false, true, true, true, false, false, false, false]), (false, false));
+        assert_eq!(call([true, false, true, true, true, true, true, true]), (false, false));
+        assert_eq!(call([false, false, false, false, false, true, true, true]), (false, false));
+        // --hidden together with automation stays hidden and still logs the hint.
+        assert_eq!(call([true, false, true, false, false, false, false, false]), (true, true));
     }
 }
