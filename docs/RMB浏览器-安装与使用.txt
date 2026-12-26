@@ -1,4 +1,4 @@
-﻿RMB 浏览器 · 安装与使用（0.7.16）
+﻿RMB 浏览器 · 安装与使用（0.7.17）
 ================================
 
 这份说明给不写代码的人看：怎么装、Windows 拦住时点什么、装好怎么用。
@@ -7,16 +7,16 @@
 
 一、安装包从哪来
 ----------------
-- 共享盘：Z://AI工具推荐//rmb浏览器//RMB-Browser-Setup-0.7.16.exe
-- 下载页：http://10.126.126.2/rmb/
-- 直链：  http://10.126.126.2/RMB-Browser-Setup-0.7.16.exe
+- 共享盘：Z://AI工具推荐//rmb浏览器//RMB-Browser-Setup-0.7.17.exe
+- 下载页：https://rmb.supay.tech/rmb/
+- 直链：  https://rmb.supay.tech/RMB-Browser-Setup-0.7.17.exe
 
 文件名里的版本号越大越新，装最新那个即可。已装过旧版可直接装新版覆盖，书签、空间、历史、密码都保留。
 
 
 二、怎么装（Windows）
 --------------------
-1. 双击 RMB-Browser-Setup-0.7.16.exe。
+1. 双击 RMB-Browser-Setup-0.7.17.exe。
 2. 如果 Windows 弹出蓝框「Windows 已保护你的电脑」
    （提示 Microsoft Defender SmartScreen 已阻止无法识别的应用启动）：
    - 这是 Windows 对还没有代码签名证书的新程序的例行提醒，不是报毒。
@@ -110,7 +110,7 @@
 1. 一打开就弹「rmb-shell.exe - 应用程序错误 0x80000003」或黑框、白屏：
    这是 0.6.0 及更早版本在远程桌面 / 虚拟显示 / 部分显卡下的问题，装 0.6.1 或更新版覆盖安装即可。
 2. 检查更新失败或没反应：
-   直接打开下载页 http://10.126.126.2/rmb/ 下载最新安装包。
+   直接打开下载页 https://rmb.supay.tech/rmb/ 下载最新安装包。
 3. 装完没看到桌面图标：
    按 Windows 键，搜「RMB Browser」。
 4. 还有别的问题：
