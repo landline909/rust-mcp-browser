@@ -1,33 +1,36 @@
 ---
 name: rmb-browser
-description: 用 RMB 浏览器（rmb-shell）打开网页、截图、视觉走查或跑自动化脚本时使用。默认静默不弹窗（复用自己管理的隐藏常驻实例或拉起一个，不碰用户主窗口），不抢鼠标；只有用户明确要求看到窗口才用 --show。触发词：rmb 浏览器、rmb-shell、打开网页、截图、走查、自动化浏览器。
+description: 用 RMB 浏览器（rmb-shell）打开网页、截图、视觉走查或跑自动化脚本时使用。0.7.20 起不再有 hidden 模式：像 ego-browser 一样在可见窗口里工作，并为每个 AI 任务新建独立空间（TaskSpace，按任务命名），AI 标签都开在这个空间里，不混进用户当前空间、不碰用户主 profile。触发词：rmb 浏览器、rmb-shell、打开网页、截图、走查、自动化浏览器。
 ---
 
-# RMB 浏览器（默认静默）
+# RMB 浏览器（可见窗口 + 任务空间）
 
-用 RMB 浏览器打开网页 / 截图 / 走查时，按下面顺序选方式，**永远不要弹出可见窗口**（用户明确要求看到窗口除外）。
+用 RMB 浏览器打开网页 / 截图 / 走查时，按下面顺序选方式。0.7.20 起**没有隐藏模式**（`--hidden` 仅作为显式调试开关保留，AI 不要用）：窗口始终可见，AI 在**自己的新空间**里操作，不污染用户正在用的空间。
 
-1. **优先 MCP `rmb-browser` 工具**：`browser_open` / `browser_snapshot` / `browser_screenshot` 等。它会自动附着已运行的 `rmb-shell`，没有就用 `--hidden` 拉起，不会弹窗。
+1. **优先 MCP `rmb-browser` 工具**（ego 式用法）：
+   - 第一步调用 `browser_task action=start title=<任务名>`：它确保 `rmb-shell` 以可见窗口运行，并**新建一个同名的空间（TaskSpace）**作为当前空间，之后 `browser_open` 的标签都开在这个空间；返回 `space: {id, name}`。
+   - 然后 `browser_open` / `browser_snapshot` / `browser_screenshot` / `browser_act` 等照常使用。
+   - 结束时可 `browser_task action=end`。
 2. **没有 MCP 时用本目录脚本**：
 
    ```sh
-   python <技能目录>/rmb-browser.py open <url>          # 复用自管隐藏实例或拉起一个，再开新标签
-   python <技能目录>/rmb-browser.py ensure              # 只准备实例（隐藏常驻）
-   python <技能目录>/rmb-browser.py status --json       # 看有没有运行中的实例
-   python <技能目录>/rmb-browser.py stop                # 只停本脚本起的实例
+   python <技能目录>/rmb-browser.py open <url> --title <任务名>   # 可见实例 + 新建任务空间 + 在该空间开标签
+   python <技能目录>/rmb-browser.py ensure --title <任务名>         # 只准备可见实例并新建任务空间
+   python <技能目录>/rmb-browser.py status --json                   # 看有没有运行中的实例
+   python <技能目录>/rmb-browser.py stop                            # 只停本脚本起的实例
    ```
 
-   脚本与仓库 `tools/rmb-browser.py` 字节一致，由管家安装技能时拷贝到技能目录；无第三方依赖，Python 3.8+。
-3. **不要裸起 `rmb-shell.exe`**：必须带 `--hidden`，且不要带 `--show`。例如：
+   脚本与仓库 `tools/rmb-browser.py` 字节一致，无第三方依赖，Python 3.8+。
+3. **不要裸起 `rmb-shell.exe`**：直接启动就是普通可见窗口；要独立 profile 与端口可这样：
 
    ```sh
-   rmb-shell.exe --hidden --remote-debugging-port=9345 --window-size=1440,900 about:blank
+   rmb-shell.exe --remote-debugging-port=9345 --user-data-dir=D:\tmp\rmb-agent --window-size=1440,900 about:blank
    ```
 
 规则：
-- 默认永不传 `--show`；`--show` 只在用户明确说「我要看到窗口」时用（或由用户设 `RMB_SHOW_WINDOW=1`）。
-- 带 `--remote-debugging-port` / `--user-data-dir`（或非空 `RMB_REMOTE_DEBUG_PORT` / `RMB_CONTROL_PORT`）的启动 0.7.12 起自动隐藏，但写 `--hidden` 更明确。
+- 不要再传 `--hidden` / 设 `RMB_HIDDEN=1`（用户明确要求隐藏调试除外）。`--show` / `RMB_SHOW_WINDOW=1` 仍可强制可见，默认本来就可见。
+- 每个任务用 `browser_task start title=<任务名>`（或 CLI `--title`）新建自己的空间；`POST /control/space?op=new&title=...` 返回 `{ok, id, name}`，`POST /control/open?url=...&space=<id>` 把标签开进指定空间。`op=rename` / `op=use` 可改名 / 切换空间。
 - 用独立数据目录（`RMB_AGENT_DATA_DIR` 或 `RMB_USER_DATA_DIR`），不要碰用户主 profile。
 - 端口上的浏览器若没有 rmb 控制口（`/control/state` 返回 `{busy,takenOver,stopped}`），不是 rmb-shell，别附着；控制口只认与 CDP 端口配对的 `CDP+1`。
-- 默认不附着用户开着的 9222 主实例（CLI 只复用自己状态文件里的隐藏实例），要复用其它实例（如视觉走查 9345）才设 `RMB_CDP_PROBE_PORTS=9345`。
-- 完整参数 / 环境变量表与真值表见仓库 `docs/agent-invocation.md`。
+- 默认不附着用户开着的 9222 主实例以外的东西；CLI 只复用自己状态文件里的实例，要复用其它实例（如视觉走查 9345）才设 `RMB_CDP_PROBE_PORTS=9345`。
+- 完整参数 / 环境变量表见仓库 `docs/agent-invocation.md`。

@@ -1,9 +1,9 @@
 {
-  "version": "0.7.19",
-  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.19.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.19.exe",
-  "sha256": "247ab1d373f97d88e619db4592488bbc44a5ac830cfbf499bbb5dd265cda31d1",
-  "size": 150309800,
+  "version": "0.7.20",
+  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.20.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.20.exe",
+  "sha256": "c3b8e3095806d922684f2d24296bf11d202e6a3922d1671034319f885a1ea81d",
+  "size": 150333793,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 密码库窗口文案全部中文化：标题「RMB 密码库 — N 条登录」、筛选框「按网站或用户名筛选」、按钮 导入/备份/新建/填入/删除/保存/删除所选/生成随机密码、表单标签 网站/用户名/密码、占位提示与底部状态行（显示/匹配/共 N 条登录/正在编辑/已保存/失败提示）及全部悬停提示均改为中文。\n- 含 0.7.18 及以前全部更新（右键菜单中文、不强制 http→https、下载页在线客服二维码、撤 IP 入口等）。"
+  "notes": "更新内容：\n- 取消 hidden 模式：AI 调用（MCP / CLI / 自动化）不再隐藏窗口，改为可见窗口；rmb-shell 只有显式 --hidden 或 RMB_HIDDEN=1 才隐藏。\n- 像 ego 一样新建任务空间：browser_task action=start title=<任务名> 会新建并激活同名空间，之后 AI 打开的标签都在这个空间里，不混进用户当前空间；新增 /control/space 与 /control/open?space=，空间可在标签栏查看和切换。\n- 清掉 Chromium 两个提示：启动时自动抑制「要恢复页面吗？Chromium 未正确关闭」气泡和顶部「您使用的是不受支持的命令行标记：--no-sandbox」黄条，并重置崩溃标记。\n- 安装完成页新增 3 步引导：完全退出并重新打开 WorkBuddy、Claude Code、Cursor、Codex、Windsurf、Cline、Cherry Studio 等 → 打开「连接器」右上角「自定义连接器」→ 找到 rmb-browser 点「信任」。\n- 含 0.7.19 及以前全部更新（密码库窗口全中文化、右键菜单中文、不强制 http→https、在线客服二维码等）。"
 }

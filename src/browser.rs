@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -71,21 +71,46 @@ fn env_truthy(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Explicit `RMB_SHOW_WINDOW=1` restores the old visible-window behaviour (debugging / user
-/// opening a window on purpose). Default is quiet: reuse or launch rmb-shell without showing a
-/// window and falling back to a headless Edge/Chrome.
-fn show_window_mode() -> bool {
-    env_truthy("RMB_SHOW_WINDOW")
-}
-
-/// True when the fallback Edge/Chrome launch must be headless. `RMB_HEADLESS` keeps its old
-/// meaning (force headless); otherwise only `RMB_SHOW_WINDOW=1` opts into a visible window.
+/// True when the fallback Edge/Chrome launch must be headless. `RMB_HEADLESS=1` forces
+/// headless; the default is a normal visible window (AI drives the browser in the open, in
+/// its own new Space — 0.7.20, ego-style TaskSpace; hidden mode is gone).
 fn headless_mode() -> bool {
-    env_truthy("RMB_HEADLESS") || !show_window_mode()
+    env_truthy("RMB_HEADLESS")
 }
 
 /// Control port of the rmb-shell this session attached to or launched (0 = none chosen yet).
 static ACTIVE_CONTROL_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// Space id of the current AI task inside the attached rmb-shell (0 = not created yet).
+/// Every AI tab is opened in this Space (`/control/open?space=<id>`) so it never mixes with
+/// the user's own tabs, and the user can watch / take over in the normal browser window.
+static AI_SPACE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Title of the current AI task (also the Space name). Empty = use RMB_TASK_TITLE or the
+/// default "Agent 任务".
+static AI_TASK_TITLE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Remember the task title announced by `browser_task start` (also names the task Space).
+pub fn set_task_title(title: &str) {
+    if let Ok(mut g) = AI_TASK_TITLE.lock() {
+        *g = title.trim().to_string();
+    }
+}
+
+pub fn current_task_title() -> String {
+    let t = AI_TASK_TITLE
+        .lock()
+        .map(|g| g.trim().to_string())
+        .unwrap_or_default();
+    if !t.is_empty() {
+        return t;
+    }
+    std::env::var("RMB_TASK_TITLE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "Agent 任务".to_string())
+}
 
 fn control_port() -> Option<u16> {
     match std::env::var("RMB_CONTROL_PORT") {
@@ -117,10 +142,16 @@ fn ws_port(ws: &str) -> Option<u16> {
 
 /// Tiny blocking HTTP round-trip to an rmb-shell control endpoint (127.0.0.1 only).
 fn control_http_on(port: u16, method: &str, path: &str) -> Option<Value> {
+    control_http_timeout_on(port, method, path, Duration::from_millis(500))
+}
+
+/// Like `control_http_on` but with an explicit read timeout (Space create/rename answers from
+/// the UI thread, which can take a moment right after startup).
+fn control_http_timeout_on(port: u16, method: &str, path: &str, read_timeout: Duration) -> Option<Value> {
     use std::io::{Read, Write};
     let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    stream.set_read_timeout(Some(read_timeout)).ok()?;
     stream.set_write_timeout(Some(Duration::from_millis(300))).ok()?;
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
@@ -150,11 +181,45 @@ fn is_rmb_shell_control(port: u16) -> bool {
 }
 
 /// Ask the attached rmb-shell to open `url` in a new tab in its own window (instead of
-/// `Target.createTarget`, which makes CEF pop a separate default browser window).
+/// `Target.createTarget`, which makes CEF pop a separate default browser window). When an AI
+/// task Space exists the tab opens in that Space (and that Space becomes active).
 pub fn control_open_url(url: &str) -> bool {
-    control_http("POST", &format!("/control/open?url={}", query_encode(url)))
+    let mut path = format!("/control/open?url={}", query_encode(url));
+    let space = AI_SPACE_ID.load(AtomicOrdering::Relaxed);
+    if space != 0 {
+        path.push_str(&format!("&space={space}"));
+    }
+    control_http("POST", &path)
         .and_then(|v| v.get("ok").and_then(|x| x.as_bool()))
         .unwrap_or(false)
+}
+
+/// Create a new AI task Space (ego-style TaskSpace) in the attached rmb-shell through
+/// `POST /control/space?op=new&title=...` and remember it as the destination for all following
+/// tabs of this task. `title` None = the current task title / RMB_TASK_TITLE / "Agent 任务".
+pub fn new_ai_space(title: Option<&str>) -> Option<(u64, String)> {
+    let port = control_port()?;
+    let t = title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(current_task_title);
+    let path = format!("/control/space?op=new&title={}", query_encode(&t));
+    let v = control_http_timeout_on(port, "POST", &path, Duration::from_secs(4))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return None;
+    }
+    let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+    if id == 0 {
+        return None;
+    }
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or(&t)
+        .to_string();
+    AI_SPACE_ID.store(id, AtomicOrdering::Relaxed);
+    eprintln!("[rust-mcp-browser] AI task space ready: id={id} name={name}");
+    Some((id, name))
 }
 
 /// Tell rmb-shell the AI is driving the browser now; returns the user's takeover / stop flags.
@@ -517,6 +582,12 @@ impl Tab {
 /// window) and learn the new target id by diffing `Target.getTargets`. Falls back to
 /// `Target.createTarget` for non-shell CDP endpoints.
 async fn create_attached_tab(client: &Arc<CdpClient>, url: &str) -> Result<RawTab> {
+    // First AI tab of this task: give it its own new Space in the shell (visible, named after
+    // the task) so AI pages never land in a Space the user was viewing. Best-effort: an older
+    // shell without /control/space simply falls back to the active Space.
+    if control_port().is_some() && AI_SPACE_ID.load(AtomicOrdering::Relaxed) == 0 {
+        let _ = new_ai_space(None);
+    }
     let before: Vec<String> = client.page_targets().await.unwrap_or_default();
     if control_open_url(url) {
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -1454,32 +1525,37 @@ impl BrowserSession {
         }
     }
 
-    /// Connect to an existing CDP endpoint (rmb-shell or fallback browser) and attach every
-    /// page target.
-    async fn attach_ws(&self, ws: String) -> Result<State> {
+    /// Connect to an existing CDP endpoint (rmb-shell or fallback browser). For a generic
+    /// browser attach every existing page target; for an rmb-shell (`shell == true`) start
+    /// with no tabs instead: the user's tabs belong to the user, and every AI tab opens in the
+    /// task's own new Space on demand (first browser_open).
+    async fn attach_ws(&self, ws: String, shell: bool) -> Result<State> {
         let client = CdpClient::connect_with_net(&ws, self.net.clone())
             .await
             .with_context(|| format!("attach to browser CDP at {ws}"))?;
         eprintln!("[rust-mcp-browser] connected via CDP: {ws}");
         let att = Attached::new(client.clone());
         let mut tabs = Vec::new();
-        let target_ids = client.page_targets().await.context("list page targets")?;
-        for tid in &target_ids {
-            match att.attach(tid).await {
-                Ok(t) => tabs.push(Tab::Raw(t)),
-                Err(e) => eprintln!("[rust-mcp-browser] skip target {tid}: {e:#}"),
+        if !shell {
+            let target_ids = client.page_targets().await.context("list page targets")?;
+            for tid in &target_ids {
+                match att.attach(tid).await {
+                    Ok(t) => tabs.push(Tab::Raw(t)),
+                    Err(e) => eprintln!("[rust-mcp-browser] skip target {tid}: {e:#}"),
+                }
+            }
+            if tabs.is_empty() {
+                tabs.push(Tab::Raw(
+                    create_attached_tab(&client, "about:blank")
+                        .await
+                        .context("open first tab")?,
+                ));
             }
         }
-        if tabs.is_empty() {
-            tabs.push(Tab::Raw(
-                create_attached_tab(&client, "about:blank")
-                    .await
-                    .context("open first tab")?,
-            ));
-        }
         eprintln!(
-            "[rust-mcp-browser] attached to {ws} with {} tab(s)",
-            tabs.len()
+            "[rust-mcp-browser] attached to {ws} with {} tab(s){}",
+            tabs.len(),
+            if shell { " (rmb-shell: AI tabs go to a new task Space)" } else { "" }
         );
         Ok(State {
             browser: None,
@@ -1491,24 +1567,15 @@ impl BrowserSession {
         })
     }
 
-    /// Start our own rmb-shell on a free localhost port pair (CDP / control). With `hidden` it
-    /// gets `--hidden` so no window, taskbar button or focus change appears.
-    async fn launch_rmb_shell(&self, exe: &Path, hidden: bool) -> Result<(String, u16)> {
+    /// Start our own rmb-shell on a free localhost port pair (CDP / control) as a normal
+    /// visible window (`--show`): no hidden mode — the AI works in a new Space the user can
+    /// see and take over (0.7.20, ego-style TaskSpace).
+    async fn launch_rmb_shell(&self, exe: &Path) -> Result<(String, u16)> {
         let (cdp, ctl) = pick_shell_ports()
             .ok_or_else(|| anyhow!("no free localhost port pair for rmb-shell"))?;
         let mut cmd = std::process::Command::new(exe);
-        if hidden {
-            cmd.arg("--hidden");
-        }
+        cmd.arg("--show");
         cmd.arg("--url=about:blank");
-        if hidden {
-            // Keep CEF compositing frames coming for the hidden window so CDP
-            // `Page.captureScreenshot` does not hang (20s timeout). Must go through argv:
-            // CEF merges argv `--disable-features` with its own defaults, while the shell's
-            // in-process append gets dropped (acceptance 2026-12-26).
-            cmd.arg("--disable-backgrounding-occluded-windows");
-            cmd.arg("--disable-features=CalculateNativeWinOcclusion");
-        }
         // CEF's windowed browser misbehaves when the profile path uses `/` separators
         // (hidden-mode CDP screenshots hang); pass a native-separator path on Windows.
         let profile_env = {
@@ -1539,8 +1606,7 @@ impl BrowserSession {
             .spawn()
             .with_context(|| format!("spawn rmb-shell {}", exe.display()))?;
         eprintln!(
-            "[rust-mcp-browser] starting rmb-shell{} pid {} on CDP {cdp} / control {ctl}: {}",
-            if hidden { " (hidden)" } else { "" },
+            "[rust-mcp-browser] starting rmb-shell (visible) pid {} on CDP {cdp} / control {ctl}: {}",
             child.id(),
             exe.display()
         );
@@ -1570,7 +1636,7 @@ impl BrowserSession {
         }
     }
 
-    async fn ensure_started(&self) -> Result<()> {
+    pub(crate) async fn ensure_started(&self) -> Result<()> {
         let mut guard = self.state.lock().await;
         if guard.is_some() {
             return Ok(());
@@ -1582,38 +1648,37 @@ impl BrowserSession {
         // 1) Explicit RMB_CDP_WS / RMB_CDP_PORT keeps its old priority.
         if let Some(ws) = attach_target().await? {
             // If that CDP port is an rmb-shell (control at port+1 answers with its shape),
-            // remember the control endpoint so new tabs open in its own window.
-            if let Some(ctl) = ws_port(&ws).and_then(|p| p.checked_add(1)) {
-                if is_rmb_shell_control(ctl) {
-                    ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
-                }
+            // remember the control endpoint so AI tabs open in the shell's own new task Space.
+            let shell_ctl = ws_port(&ws)
+                .and_then(|p| p.checked_add(1))
+                .filter(|ctl| is_rmb_shell_control(*ctl));
+            if let Some(ctl) = shell_ctl {
+                ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
             }
-            *guard = Some(self.attach_ws(ws).await?);
+            *guard = Some(self.attach_ws(ws, shell_ctl.is_some()).await?);
             return Ok(());
         }
 
-        // 2) Quiet default: reuse an rmb-shell that is already running (main instance, or a
-        //    hidden instance another MCP session started). Verified via its control endpoint.
-        if !show_window_mode() {
-            for port in probe_ports() {
-                if let Some((ws, ctl)) = probe_rmb_shell(port).await {
-                    ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
-                    eprintln!(
-                        "[rust-mcp-browser] auto-attach rmb-shell on CDP port {port} (control {ctl})"
-                    );
-                    *guard = Some(self.attach_ws(ws).await?);
-                    return Ok(());
-                }
+        // 2) Reuse an rmb-shell that is already running (the user's visible main instance, or
+        //    one another MCP session started). Verified via its control endpoint. The AI does
+        //    not touch the user's tabs: it creates its own Space for the task.
+        for port in probe_ports() {
+            if let Some((ws, ctl)) = probe_rmb_shell(port).await {
+                ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
+                eprintln!(
+                    "[rust-mcp-browser] auto-attach rmb-shell on CDP port {port} (control {ctl})"
+                );
+                *guard = Some(self.attach_ws(ws, true).await?);
+                return Ok(());
             }
         }
 
-        // 3) None running: start rmb-shell quietly (visible only with RMB_SHOW_WINDOW=1).
+        // 3) None running: start rmb-shell as a normal visible window (no hidden mode).
         if let Some(exe) = find_rmb_shell() {
-            let hidden = !show_window_mode();
-            match self.launch_rmb_shell(&exe, hidden).await {
+            match self.launch_rmb_shell(&exe).await {
                 Ok((ws, ctl)) => {
                     ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
-                    *guard = Some(self.attach_ws(ws).await?);
+                    *guard = Some(self.attach_ws(ws, true).await?);
                     return Ok(());
                 }
                 Err(e) => eprintln!(
@@ -1711,7 +1776,7 @@ impl BrowserSession {
         st.tabs
             .get(st.active)
             .cloned()
-            .ok_or_else(|| anyhow!("no active tab"))
+            .ok_or_else(|| anyhow!("no active tab yet — call browser_open first"))
     }
 
     pub async fn open(&self, url: &str, new_tab: bool, wait_ms: Option<u64>) -> Result<Value> {
@@ -2019,11 +2084,8 @@ impl BrowserSession {
                 st.active = i;
                 let tab = st.tabs[i].clone();
                 drop(guard);
-                // Only the explicit visible mode may raise a window; quiet/attach never calls
-                // Page.bringToFront (keeps the user's foreground window and focus untouched).
-                if show_window_mode() {
-                    tab.bring_to_front().await;
-                }
+                // Windows are always visible now; switching a tab brings it to front.
+                tab.bring_to_front().await;
                 if let Some(d) = tab.open_dialog() {
                     return Ok(json!({ "tab": i, "url": Value::Null, "title": Value::Null, "dialog": d }));
                 }

@@ -5,7 +5,7 @@
 - `url` → 下载按钮的直链
 - `size` → 按钮上的安装包大小
 
-## 当前部署（0.7.18）
+## 当前部署（0.7.20）
 
 - 公网入口：`https://rmb.supay.tech/rmb/`（`index.html` 下载引导页）、`https://rmb.supay.tech/update.json`（清单）、`https://rmb.supay.tech/RMB-Browser-Setup-<版本>.exe`（安装包）
 - 主机：`root@118.25.58.17`（腾讯云轻量，仅密钥登录），文件在 `/var/www/rmb-download/`：

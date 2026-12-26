@@ -2,10 +2,15 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-## 当前状态（0.7.19：密码库窗口文案全部中文化；含 0.7.18 浏览器右键菜单全中文 + 不再强制 http→https + 下载页加微信客服二维码 + 撤掉 IP 入口，只留 https://rmb.supay.tech/rmb/；含 0.7.17 公网 HTTPS 更新源、0.7.16 账号备份窗口重做 + 深色滚动列表修复、0.7.15 静默启动不弹微信小窗、0.7.14 微信登录小窗修复、0.7.13 次级窗口统一牛标、0.7.12 暗色主题 + AI 调用默认静默）
+## 当前状态（0.7.20：取消 hidden 模式——AI 调用改为可见窗口 + ego 式任务空间（TaskSpace），并为安装完成页补上「重启 WorkBuddy → 连接器 → 自定义连接器 → 点信任 rmb-browser」引导；含 0.7.19 密码库窗口全中文化、0.7.18 右键菜单全中文 + 不强制 http→https + 下载页微信客服二维码 + 撤 IP 入口、0.7.17 公网 HTTPS 更新源）
 
 RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-browser`**，定位「无广告 · 无捆绑推荐 · 默认本地」。
 
+- **取消 hidden 模式 + AI 任务空间 + 清掉 Chromium 提示（0.7.20）**：
+  - **AI 调用不再隐藏**：`rmb-shell` 只有显式 `--hidden` 或 `RMB_HIDDEN=1` 才隐藏（`--show` / `RMB_SHOW_WINDOW=1` 优先）；MCP `ensure_started` 附着或拉起都是可见窗口（去掉 `--hidden` 和隐藏专用参数，`RMB_HEADLESS=1` 才无头回退）。
+  - **ego 式任务空间**：MCP 新增 / 重写 `browser_task`——`action=start title=<任务名>` 先确保可见实例，再 `POST /control/space?op=new&title=…` 新建并激活同名空间，之后 AI 开的标签都带 `&space=<id>` 落在这个空间（点 `browser_task end` 结束任务条）；附着已有 `rmb-shell` 时不再把用户当前标签吸进 AI 标签列表。壳新增 `/control/space`（`op=new|rename|use`）与 `/control/open?space=<id>`，CLI `rmb-browser.py` 同步改为可见启动、`--title` 新建任务空间并在其中开标签。
+  - **清掉 Chromium 两个提示**：进程启动时改写 PEB 命令行追加 `--hide-crash-restore-bubble --test-type`，抑制「要恢复页面吗？Chromium 未正确关闭」气泡与「您使用的是不受支持的命令行标记：--no-sandbox」黄色信息栏；同时启动前把 `Default` 与各 `space-*/Preferences` 里 `profile.exit_type="Crashed"` 重置为 `"Normal"`（安装升级强杀进程后不再触发恢复提示）。
+  - **安装完成页引导**：安装向导最后一页新增 3 步——完全退出并重新启动 WorkBuddy（或其他 AI 工具）→ 打开「连接器」右上角「自定义连接器」→ 在 `rmb-browser` 旁点「信任」，并提示不重启仍会按旧配置启动旧版本。
 - **密码库窗口中文化（0.7.19）**：`shell/src/main.rs` 密码库（RMB Vault）窗口全部文案改中文——标题 `RMB 密码库 — N 条登录`、筛选框「按网站或用户名筛选」、表头按钮 `导入/备份/新建`、行内按钮 `填入/删除`、表单标签 `网站/用户名/密码` 与占位提示（`example.com 或 https://example.com` / `用户名 / 邮箱` / `密码`）、操作按钮 `保存/新建/删除所选/生成随机密码`、底部状态（`显示 10 / 381 条 — 输入关键词筛选`、`匹配 N / M 条`、`共 N 条登录`、`正在编辑…`、`已保存…`、失败提示）及全部 tooltip；`shell/src/backup_ui.rs` 表头备份按钮 `Backup` → `备份`。
 - **右键菜单中文 + 不强制 HTTPS + 在线客服 + 撤 IP 入口（0.7.18）**：
   - **右键菜单全中文**：CEF `Settings.locale="zh-CN"` + `accept_language_list="zh-CN,zh,en-US,en"`，Chromium 原生控件菜单（地址栏、网页原生输入框、JS 弹窗、错误页）从英文变简体中文；网页内容右键菜单继续走自研 `RmbContextMenuHandler` 中文菜单。
@@ -19,10 +24,10 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 - **微信登录小窗修复（0.7.14）**：小窗改为等登录页真正加载完成后再显示；若 WebView2 的渲染进程在当前进程树里起不来（例如浏览器是由受限任务 / IDE / Agent 沙箱启动的），自动关掉本次尝试并以 `--no-sandbox` 重试一次，不再停在空白白屏——正常桌面启动不会触发重试、照旧保留 WebView2 沙箱。同步去掉「新开弹窗」回调事件里对 WebView2 的引用环。
 - **次级窗口统一牛标（0.7.13）**：Vault（密码库）、账号备份、设置、下载内容、历史记录、收藏夹管理、新建空间、微信登录小窗与弹窗的标题栏 / 任务栏 / Alt+Tab 全部改用与主窗口相同的精工版牛标；此前只有主窗口在 `init_control_ui` 里设置了 exe 图标，其余窗口显示 CEF 默认的蓝色圆标。账号备份窗口「未填验证码」提示改为「请填邮箱收到的 6 位数字验证码」。
 - **暗色主题（0.7.12）**：设置 → 「外观」可选 浅色 / 深色 / 跟随系统（写入 `settings.json` 的 `theme`，默认浅色；环境变量 `RMB_THEME=dark|light|auto` 优先，`auto` 跟随 Windows 应用浅色/深色设置），改后重启生效。整套界面走一份调色板（`shell/src/ui_theme.rs`：亮色与 0.7.11 逐值相等、深色顶栏/窗底 `#202124`、卡片 `#28292C`、输入框 `#303134`），工具栏图标配 55 张暗色变体，新标签页与空间总览输出 `html.dark` 暗色样式，次级窗口（设置/下载/历史/收藏夹管理/Vault/新建空间）的原生标题栏与菜单走系统暗色。亮色模式与 0.7.11 逐像素一致。已知缺口：CEF Views 滚动条在深色下仍为浅色。
-- **AI 调用默认静默（0.7.12）**：带 `--remote-debugging-port` / `--user-data-dir` 或设了非空 `RMB_REMOTE_DEBUG_PORT` / `RMB_CONTROL_PORT` 的自动化启动默认隐藏（`--hidden` / `RMB_HIDDEN` 同理），显式 `--show` 或 `RMB_SHOW_WINDOW=1` 才显示；agent 统一入口 `python tools/rmb-browser.py status|ensure|open|stop`，规范见 [`docs/agent-invocation.md`](docs/agent-invocation.md)，WorkBuddy 技能在 `skills/rmb-browser/`。
+- ~~AI 调用默认静默（0.7.12）~~（0.7.20 已取消，全部改为可见窗口）：agent 统一入口 `python tools/rmb-browser.py status|ensure|open|stop`，规范见 [`docs/agent-invocation.md`](docs/agent-invocation.md)，WorkBuddy 技能在 `skills/rmb-browser/`。
 - **界面美观度精修（0.7.11）**：对照 ego 逐按钮、逐菜单走查后做的视觉升级——标签栏 38 / 工具栏 36 / 书签栏 30 DIP，活动标签改为带上下留白的 `#EBEBEB` 胶囊，地址栏改为白底药丸；新标签页去掉过重蓝块、改居中轻量排版（新徽标 + 搜索框 + 书签卡片）；收藏夹管理、历史、下载、设置四个次级窗口统一一套控件规格（填色卡片、行 hover、主/次/危险按钮、12px `#80868B` 状态行、空状态文案居中），设置窗首次修掉主题重置导致的白化。功能路径与文案不变。
 - **界面与内核**：原生窗口、工具栏（后退/前进/刷新 + 地址栏）、多标签栏、Space 隔离（独立 Cookie / 缓存，`spaces.json` 持久化）、无痕浏览（内存上下文，不写历史）、历史与搜索面板（`Ctrl+Shift+A`）。
-- **AI 调用静默不弹窗（0.7.10）**：AI 通过 MCP 驱动浏览器时不再弹可见窗口、不抢鼠标——有正在运行的 `rmb-shell` 就直接附着（新标签开在它自己的窗口里，走控制口 `/control/open`）；没有实例就用 `--hidden` 静默拉起（窗口不进任务栏、不激活，但 CEF 照常渲染，截图 / 快照 / 求值都能用）；找不到壳才回退无头 Edge/Chrome（不再是可见窗口）。要原来的可见窗口设 `RMB_SHOW_WINDOW=1`。详见下文「AI 调用默认静默」。**0.7.12 起**：带 `--remote-debugging-port` / `--user-data-dir` 或设了非空 `RMB_REMOTE_DEBUG_PORT` / `RMB_CONTROL_PORT` 的自动化启动也默认隐藏，显式 `--show` 或 `RMB_SHOW_WINDOW=1` 才显示；agent 统一入口 `python tools/rmb-browser.py open <url>`，规范见 [`docs/agent-invocation.md`](docs/agent-invocation.md)。
+- ~~AI 调用静默不弹窗（0.7.10）~~（0.7.20 取消 hidden 模式，改为可见窗口 + 任务空间，见上）
 - **工具栏图标换新（0.7.10，V4 精工版）**：顶栏 / 工具栏 / 标签栏上的文字与符号按钮整套换成 V4 图标（24 格网、1.5 线宽，27 个 glyph 素材 + 4 个音频状态图标），前进后退、刷新、收藏、密码、下载、空间、检查更新、标签操作等按钮全部对齐同一套画法；旧 `shell/tools/gen_icons.py` 已标注作废。
 - **站点 favicon 与本地新标签页（0.7.10）**：标签、书签栏、收藏夹管理器、历史面板 / 历史窗口显示网站自己的图标（CEF 取图后自写 PNG 编码缓存在 `<profile>/favicons/`，离线重启仍显示，取不到回退地球）；新标签页改为本地生成的 `rmb://newtab/`（牛标 + 按设置引擎的搜索框 + 最多 8 个书签卡片带图标），`Ctrl+T` / `+` / 新窗口都走它，`about:blank` 语义保留。另加下载暂停 / 继续 / 取消 / 重试、标签静音（右键或点喇叭）、缩放提示。已知未做：标签拖动排序（CEF Views 无鼠标事件回调）、页面翻译。
 - **无头离屏截图（0.7.10）**：`rmb-shell.exe --headless --screenshot=<out.png> --window-size=W,H <url>` 走 CEF OSR 离屏渲染，不建可见窗口、不转发单实例、不占 9222/9223、不启控制口，默认用独占临时目录（不碰主实例数据），退出码 0/1/2/3。详见下文「无头渲染 / 离屏截图」。
@@ -153,8 +158,8 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 | `RMB_BROWSER_PATH` | 回退浏览器可执行文件；不设（或不是 `rmb-shell`）时自动找系统 Edge / Chrome / Chromium（以无头运行）；显式指向 `rmb-shell.exe` 时等同 `RMB_SHELL_PATH` |
 | `RMB_SHELL_PATH` | 指定 `rmb-shell.exe` 的路径（优先于自动探测：开发构建产物、`%LOCALAPPDATA%\Programs\RMB Browser\rmb-shell.exe`、`Program Files\RMB Browser\`；多个候选取最新修改的一个） |
 | `RMB_CDP_PROBE_PORTS` | 静默自动附着 / 启动 `rmb-shell` 时探测的 CDP 端口（逗号分隔，默认 `9222`；每个 CDP 端口的控制口取 `端口+1`） |
-| `RMB_SHOW_WINDOW` | `1` 恢复旧的可见窗口行为（不复用已有 `rmb-shell`，直接拉起带可见窗口的实例）；等价于给独立启动的 `rmb-shell` 传 `--show`，覆盖 `--hidden` / `RMB_HIDDEN` / 自动化默认隐藏（0.7.12）；默认不设 = 静默（AI 调用不弹窗） |
-| `RMB_HIDDEN` | `1` 等价于给独立启动的 `rmb-shell` 传 `--hidden`（MCP 静默拉起时默认已带 `--hidden`；`--show` / `RMB_SHOW_WINDOW=1` 优先） |
+| `RMB_SHOW_WINDOW` | `1` 强制可见（等价于 `--show`，覆盖 `--hidden` / `RMB_HIDDEN`）；0.7.20 起默认已可见，可不设 |
+| `RMB_HIDDEN` | `1` 等价于给独立启动的 `rmb-shell` 传 `--hidden`（仅调试；AI/MCP 不再使用，`--show` / `RMB_SHOW_WINDOW=1` 优先） |
 | `RMB_SHELL_EXE` | `tools/rmb-browser.py` 指定 `rmb-shell(.exe)` 路径（优先于 `RMB_SHELL_PATH` 与自动探测；找不到会列出试过的路径） |
 | `RMB_AGENT_DATA_DIR` | `tools/rmb-browser.py` 拉起 agent 实例用的独立数据目录（默认 Windows `%LOCALAPPDATA%\RMB Browser\agent-data`，其它 `~/.local/share/rmb-browser/agent-data`）；不与用户主 profile 共用 |
 | `RMB_USER_DATA_DIR` | 浏览器 profile 目录，默认 `%LOCALAPPDATA%\rust-mcp-browser\profile`（Windows）或 `~/.local/share/rust-mcp-browser/profile`（Linux） |
@@ -162,7 +167,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 | `RMB_CDP_PORT` | 附着到已运行的浏览器/`rmb-shell` 的 CDP 端口（如 `9222`），不再自己启动浏览器；不设时默认先探测本机已运行的 `rmb-shell` |
 | `RMB_CDP_WS` | 直接给出浏览器级 CDP WebSocket 地址（优先于 `RMB_CDP_PORT`） |
 | `RMB_DOWNLOAD_DIR` | 下载保存目录（MCP 服务与 `rmb-shell` 共用），默认 `%USERPROFILE%\Downloads`；内置导入也从这里扫描浏览器导出的 `*Passwords*.csv` / `*密码*.csv` |
-| `RMB_REMOTE_DEBUG_PORT` | `rmb-shell` 的 CDP 端口（默认 `9222`）；脚本/自动化里非空即视为自动化启动特征 → 窗口默认隐藏（0.7.12，`--show` / `RMB_SHOW_WINDOW=1` 可恢复可见） |
+| `RMB_REMOTE_DEBUG_PORT` | `rmb-shell` 的 CDP 端口（默认 `9222`）；0.7.20 起不再因自动化特征隐藏窗口 |
 | `RMB_CONTROL_PORT` | `rmb-shell` 的本地 AI 控制/接手端口，默认 `9223`（自动附着/启动时取对应 CDP 端口 +1 并校验）；`0` 关闭浮层与控制口（不给 rmb-shell 发新标签请求）；非空即视为自动化启动特征 → 窗口默认隐藏（0.7.12） |
 | `RMB_UPDATE_URL` | 覆盖 `rmb-shell` 启动时检查更新的 `update.json` 地址（分号分隔多个；空串 = 关闭检查），用于自建镜像或测试 |
 | `RMB_DOWNLOAD_PAGE` | 覆盖更新失败 / 手动检查失败时打开的下载引导页地址（默认 `DOWNLOAD_GUIDE_URL`，`https://rmb.supay.tech/rmb/`；清单里的 `page` 优先于默认常量） |
@@ -217,17 +222,16 @@ rmb-shell.exe --headless=new --screenshot=out.png --window-size=96,96 \
 
 附着模式（`RMB_CDP_PORT` / `RMB_CDP_WS`）不经过 chromiumoxide，改用自带的轻量 CDP 客户端（`src/cdp.rs`，单条浏览器级 WebSocket + `Target.attachToTarget { flatten: true }`），因此能完整驱动 CEF 里的页面：导航、快照、点击/填表、eval、截图、多标签都已在 `rmb-shell` 上通过冒烟测试，与默认启动模式等价。附着模式下退出服务不会关闭被附着的浏览器。
 
-**AI 调用默认静默（0.7.10）**：不配置任何环境变量时，MCP 服务不再拉起可见的 Edge/Chrome，而是按顺序：
+**AI 调用：可见窗口 + 任务空间（0.7.20，取消 hidden 模式）**：MCP 服务不再隐藏窗口，流程为：
 
-1. 显式 `RMB_CDP_WS` / `RMB_CDP_PORT`（保持原有最高优先级）；
-2. 探测本机已运行的 `rmb-shell`（`RMB_CDP_PROBE_PORTS`，默认 `9222`，并用 `端口+1` 的 `/control/state` 返回 `{busy,takenOver,stopped}` 指纹确认它是 `rmb-shell` 而不是任意 Chrome/Edge 调试端口）→ 直接附着；新标签走控制口 `POST /control/open` 在它自己的窗口里开标签（不会让 CEF 另弹一个默认浏览器窗口），标签切换不调用 `Page.bringToFront`；
-3. 没有已运行的实例 → 找到 `rmb-shell.exe` 后在空闲的连续端口对（CDP / 控制口）上以 `--hidden` 拉起：窗口创建后立即隐藏、不进任务栏（`WS_EX_TOOLWINDOW`）、不激活（`WS_EX_NOACTIVATE`）、不抢焦点，同时保持 CEF 渲染以便 CDP 截图 / 快照 / 求值照常；跳过启动更新检查与导入提示；标签 / 焦点相关调用全部跳过；
-4. 找不到 `rmb-shell`（或启动失败）→ 回退无头 Edge/Chrome（不会出现可见窗口）；
-5. 需要原来的可见窗口（调试或用户主动打开）时设 `RMB_SHOW_WINDOW=1`：直接拉起可见的 `rmb-shell`（不附着已有实例），`Page.bringToFront` 等恢复旧行为；独立运行 `rmb-shell.exe --hidden`（或 `RMB_HIDDEN=1`）同样得到隐藏窗口。
+1. 显式 `RMB_CDP_WS` / `RMB_CDP_PORT` 仍最高优先（0.7.20 起附着只要是 `rmb-shell` 也走可见 + 任务空间语义）；
+2. 探测本机已运行的 `rmb-shell`（`RMB_CDP_PROBE_PORTS`，默认 `9222`，用 `端口+1` 的 `/control/state` 返回 `{busy,takenOver,stopped}` 指纹确认）→ 直接附着；附着时**不接管用户已有标签**，AI 标签走控制口 `POST /control/open` 进自己的任务空间；
+3. 没有已运行的实例 → 找到 `rmb-shell.exe` 后在空闲连续端口对（CDP / 控制口）上以 `--show` 拉起**可见**窗口（不再传 `--hidden` 及隐藏专用参数）；
+4. 找不到 `rmb-shell`（或启动失败）→ 回退可见 Edge/Chrome（设 `RMB_HEADLESS=1` 才无头）；
+5. `browser_task action=start title=<任务名>`：确保实例 → `POST /control/space?op=new&title=…` 新建同名空间并激活（状态栏可见任务条）→ 返回 `space:{id,name}`；随后 `browser_open` 自动带 `&space=<id>` 在任务空间开标签。`action=end` 结束任务条。壳还支持空间总览（`rmb-overview://`）、`Ctrl+Shift+N` 新建空间等手动管理。
+6. 只有显式 `--hidden` / `RMB_HIDDEN=1`（且未给 `--show`/`RMB_SHOW_WINDOW=1`）才会隐藏窗口——保留作调试开关，AI 不用。
 
-静默/附着模式不会调用 `Page.bringToFront`、`Target.activateTarget`、`SetForegroundWindow` 或移动系统光标。
-
-**自动化启动默认隐藏 + `--show` 逃生口（0.7.12）**：`rmb-shell` 的隐藏判定扩展为——`show_explicit = RMB_SHOW_WINDOW || --show`；`automation = --remote-debugging-port || --user-data-dir || 非空 RMB_REMOTE_DEBUG_PORT || 非空 RMB_CONTROL_PORT`；`hidden = !show_explicit && (--hidden || RMB_HIDDEN || automation)`。普通双击/快捷方式照旧可见；`--remote-debugging-port=9345 ...` 这类视觉走查 / 自动化脚本原命令不改也会**自动隐藏**；要看到窗口必须显式 `--show` 或 `RMB_SHOW_WINDOW=1`（优先级最高）。因 automation 隐藏时 stderr 记一行 `hidden launch for automation (...); pass --show or RMB_SHOW_WINDOW=1 to show the window`（只列触发名，不打印参数值）。agent 统一入口 `python tools/rmb-browser.py {status|ensure|open|stop} [--json]`（Python 3.8+ 标准库，无第三方依赖）：`ensure` 复用自己管理的隐藏常驻实例（状态文件 `agent-cli-state.json`；默认不探测、不附着用户的 9222 主实例，控制口只认 `CDP+1`，`RMB_CDP_PROBE_PORTS` / `--cdp-port` 才显式指定复用端口）或拉起常驻隐藏实例（`--hidden --url=about:blank --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion`，独立 `RMB_AGENT_DATA_DIR`，`CREATE_NO_WINDOW`），`open <url>` 走控制口 `POST /control/open` 在实例窗口里开新标签，默认永不带 `--show`。完整调用规范、参数/环境变量表与示例见 [`docs/agent-invocation.md`](docs/agent-invocation.md)；用户级技能模板见 `skills/rmb-browser/SKILL.md`。
+agent 统一入口 `python tools/rmb-browser.py {status|ensure|open|stop} [--json]`（Python 3.8+ 标准库，无第三方依赖）：`ensure` 复用自己管理的可见常驻实例（状态文件 `agent-cli-state.json`；默认不探测、不附着用户的 9222 主实例，控制口只认 `CDP+1`，`RMB_CDP_PROBE_PORTS` / `--cdp-port` 才显式指定复用端口）或可见拉起新实例并新建任务空间（`--title` / `RMB_TASK_TITLE`，默认「Agent 任务」），`open <url>` 走控制口在任务空间里开新标签。完整调用规范、参数/环境变量表与示例见 [`docs/agent-invocation.md`](docs/agent-invocation.md)；用户级技能模板见 `skills/rmb-browser/SKILL.md`。
 
 ## 构建
 
@@ -257,7 +261,7 @@ cargo build --release
 
 `command` 指向构建产物（Windows 用 `rust-mcp-browser.exe`，Linux/macOS 用 `rust-mcp-browser`）；可把产物目录加入 `PATH` 后直接写 `rust-mcp-browser`。
 
-服务走 stdio（`rmcp`，MCP 协议 2025-11-25），stdout 只输出 JSON-RPC，日志全部走 stderr。可用环境变量 `RMB_HEADLESS=1` 让它跑在后台。
+服务走 stdio（`rmcp`，MCP 协议 2025-11-25），stdout 只输出 JSON-RPC，日志全部走 stderr。回退的 Edge/Chrome 可设 `RMB_HEADLESS=1` 走无头（`rmb-shell` 始终可见）。
 
 **WorkBuddy 的入口**是「连接器 → 自定义连接器」：在 `%USERPROFILE%\.workbuddy\mcp.json` 的 `mcpServers` 里加一项 `"rmb-browser": { "command": "<…>\\rust-mcp-browser.exe" }`，重启 WorkBuddy 后在「连接器 → 自定义连接器」里给 `rmb-browser` 点「信任」，接下来就可以直接让 AI 操作 RMB 浏览器（导入书签 / 密码、填表、截图等）。
 

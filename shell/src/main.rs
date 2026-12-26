@@ -449,26 +449,19 @@ fn env_present(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Pure decision for `HIDDEN_LAUNCH`: `--show` / `RMB_SHOW_WINDOW=1` always wins; otherwise
-/// `--hidden`, `RMB_HIDDEN=1`, or an automation feature (`--remote-debugging-port` /
-/// `--user-data-dir` switches, or non-empty `RMB_REMOTE_DEBUG_PORT` / `RMB_CONTROL_PORT`)
-/// keeps the main window hidden. Returns `(hidden, hidden_by_automation)`; the second flag
-/// is only for the `--show` hint log and never changes behaviour.
+/// Pure decision for `HIDDEN_LAUNCH`: only an explicit `--hidden` / `RMB_HIDDEN=1` hides the
+/// main window; `--show` / `RMB_SHOW_WINDOW=1` wins over it (0.7.20).
+/// Automation switches (`--remote-debugging-port` / `--user-data-dir`, `RMB_REMOTE_DEBUG_PORT`,
+/// `RMB_CONTROL_PORT`) no longer imply hidden: AI-driven browsing opens the normal visible
+/// window and works in its own new Space (ego-style TaskSpace), like a user would.
 fn resolve_hidden_launch(
     hidden_switch: bool,
     show_switch: bool,
-    debug_port_switch: bool,
-    user_data_switch: bool,
     hidden_env: bool,
     show_window_env: bool,
-    debug_port_env: bool,
-    control_port_env: bool,
-) -> (bool, bool) {
+) -> bool {
     let show_explicit = show_window_env || show_switch;
-    let automation = debug_port_switch || user_data_switch || debug_port_env || control_port_env;
-    let hidden = !show_explicit && (hidden_switch || hidden_env || automation);
-    let hidden_by_automation = hidden && automation;
-    (hidden, hidden_by_automation)
+    !show_explicit && (hidden_switch || hidden_env)
 }
 
 fn hidden_launch() -> bool {
@@ -1381,6 +1374,11 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             let profile = query_param(query, "profile")
                 .map(|u| settings::percent_decode(&u))
                 .unwrap_or_default();
+            // AI task Space: open the tab there (and make that Space active) so AI tabs never
+            // land in whichever Space the user happens to be viewing. 0 = active Space.
+            let space = query_param(query, "space")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
             if url.is_empty() {
                 ("400 Bad Request", "{\"ok\":false,\"error\":\"url required\"}".to_string())
             } else if !profile.is_empty()
@@ -1388,9 +1386,34 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             {
                 ("409 Conflict", "{\"ok\":false,\"error\":\"different profile\"}".to_string())
             } else {
-                let mut task = RmbOpenUrlTask::new(url);
+                let mut task = RmbOpenUrlTask::new(url, space);
                 post_task(ThreadId::UI, Some(&mut task));
                 ("200 OK", "{\"ok\":true}".to_string())
+            }
+        }
+        // AI task Space management (ego-style TaskSpace): `op=new` creates a fresh Space
+        // named `title` (default "Agent 任务") for the AI task and switches to it; `op=rename`
+        // renames the Space `id`; `op=use` switches to `id`. Answers with {ok, id, name}.
+        ("POST", "/control/space") => {
+            let op = query_param(query, "op").unwrap_or_else(|| "new".to_string());
+            let name = query_param(query, "title")
+                .or_else(|| query_param(query, "name"))
+                .map(|v| settings::percent_decode(&v))
+                .unwrap_or_default();
+            let id = query_param(query, "id")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+            let mut task = RmbAiSpaceTask::new(op, id, name, Some(tx));
+            post_task(ThreadId::UI, Some(&mut task));
+            match rx.recv_timeout(Duration::from_secs(4)) {
+                Ok(json) => (
+                    if json.contains("\"ok\":true") { "200 OK" } else { "409 Conflict" },
+                    json,
+                ),
+                Err(_) => {
+                    ("504 Gateway Timeout", "{\"ok\":false,\"error\":\"space request timed out\"}".to_string())
+                }
             }
         }
         // Debug-only: open helper windows / trigger tab actions for automated checks.
@@ -1513,6 +1536,7 @@ wrap_task! {
 wrap_task! {
     struct RmbOpenUrlTask {
         url: String,
+        space: u64,
     }
     impl Task {
         fn execute(&self) {
@@ -1520,10 +1544,64 @@ wrap_task! {
             if url.is_empty() {
                 return;
             }
+            if self.space != 0 {
+                if open_new_tab_in_space(self.space, url).is_none() {
+                    navigate_active_tab(url);
+                }
+                rmb_log!("[rmb-shell] opened external url {url} space={}", self.space);
+                return;
+            }
             if open_new_tab(url).is_none() {
                 navigate_active_tab(url);
             }
             rmb_log!("[rmb-shell] opened external url {url}");
+        }
+    }
+}
+
+/// AI task Space (ego-style TaskSpace) operations requested over `/control/space`.
+/// Runs on the UI thread and answers through `reply` so the HTTP caller gets the new id/name.
+wrap_task! {
+    struct RmbAiSpaceTask {
+        op: String,
+        id: u64,
+        name: String,
+        reply: Option<std::sync::mpsc::SyncSender<String>>,
+    }
+    impl Task {
+        fn execute(&self) {
+            let payload = match self.op.as_str() {
+                "rename" => match rename_space_now(self.id, &self.name) {
+                    Some(title) => {
+                        serde_json::json!({ "ok": true, "id": self.id, "name": title })
+                    }
+                    None => serde_json::json!({
+                        "ok": false,
+                        "error": "space not found or empty name"
+                    }),
+                },
+                "use" => {
+                    let exists = UI.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .map(|ui| ui.space_index_of(self.id).is_some())
+                            .unwrap_or(false)
+                    });
+                    if exists {
+                        switch_space_now(self.id);
+                    }
+                    serde_json::json!({ "ok": exists, "id": self.id })
+                }
+                _ => match create_ai_space_now(&self.name) {
+                    Some((id, title)) => {
+                        serde_json::json!({ "ok": true, "id": id, "name": title })
+                    }
+                    None => serde_json::json!({ "ok": false, "error": "browser UI not ready" }),
+                },
+            };
+            if let Some(tx) = &self.reply {
+                let _ = tx.send(payload.to_string());
+            }
         }
     }
 }
@@ -6685,6 +6763,28 @@ fn open_new_tab(url: &str) -> Option<u64> {
     open_new_tab_attempt(url, 0)
 }
 
+/// Open a new tab in the Space `space_id` (the AI task Space): make that Space active first,
+/// then run the normal new-tab path. Falls back to the active Space when the id is unknown
+/// (e.g. the Space was closed or the id came from another profile).
+fn open_new_tab_in_space(space_id: u64, url: &str) -> Option<u64> {
+    let switched = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let ui = borrow.as_mut()?;
+        let idx = ui.space_index_of(space_id)?;
+        if ui.active_space != idx {
+            ui.active_space = idx;
+            rebuild_tab_bar(ui);
+            update_tab_styles(ui);
+            session_save_now(ui);
+        }
+        Some(())
+    });
+    if switched.is_none() {
+        dbg_ui!("[rmb-space] open in space {space_id} failed; falling back to active space");
+    }
+    open_new_tab(url)
+}
+
 fn open_new_tab_attempt(url: &str, attempts: u32) -> Option<u64> {
     let context = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -7593,6 +7693,71 @@ fn add_space_now_named(name: String, color: u32) {
     if created {
         open_new_tab(ntp::NEWTAB_URL);
     }
+}
+
+/// Clamp a Space name the same way the 新建空间 dialog does (1..=24 chars).
+fn clamp_space_name(name: &str, fallback: &str) -> String {
+    let n: String = name.trim().chars().take(24).collect();
+    if n.is_empty() {
+        fallback.chars().take(24).collect()
+    } else {
+        n
+    }
+}
+
+/// Create the AI task Space (ego-style TaskSpace, 0.7.20): a fresh Space with its own name
+/// (the AI task title), accent colour and isolated request context, made active so the AI's
+/// tabs are visible in the normal browser window. No new-tab page is opened: the first
+/// `/control/open?space=<id>` fills it right away. UI thread only.
+fn create_ai_space_now(name: &str) -> Option<(u64, String)> {
+    let title = clamp_space_name(name, "Agent 任务");
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let ui = borrow.as_mut()?;
+        ui.next_space_id += 1;
+        let id = ui.next_space_id;
+        let color = SPACE_COLORS[ui.spaces.len() % SPACE_COLORS.len()].0;
+        let context = create_space_context(&ui.profile_dir, id);
+        dbg_ui!("[rmb-space] ai task space created id={id} name={title}");
+        ui.spaces.push(SpaceState {
+            id,
+            name: title.clone(),
+            color,
+            tabs: Vec::new(),
+            active_id: None,
+            context,
+            incognito: false,
+            incognito_ctx: None,
+        });
+        ui.active_space = ui.spaces.len() - 1;
+        save_spaces(ui);
+        rebuild_tab_bar(ui);
+        update_tab_styles(ui);
+        // The new Space has no tab yet: detach whatever the previous Space was showing so the
+        // window doesn't keep displaying another Space's page under the new Space's name.
+        show_tab_in_content(ui, None);
+        Some((id, title))
+    })
+}
+
+/// Rename Space `id` (used when an AI task announces its title). UI thread only.
+fn rename_space_now(id: u64, name: &str) -> Option<String> {
+    let title = clamp_space_name(name, "");
+    if title.is_empty() {
+        return None;
+    }
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let ui = borrow.as_mut()?;
+        let idx = ui.space_index_of(id)?;
+        ui.spaces[idx].name = title.clone();
+        save_spaces(ui);
+        rebuild_tab_bar(ui);
+        update_tab_styles(ui);
+        session_save_now(ui);
+        dbg_ui!("[rmb-space] renamed space id={id} name={title}");
+        Some(title)
+    })
 }
 
 struct RemovePlan {
@@ -11586,11 +11751,38 @@ fn disable_features_value(existing: &str, hidden: bool) -> String {
     out.join(",")
 }
 
-/// Rewrite this process's command line (in the PEB) so the no-HTTPS-upgrade features are
-/// present before Chromium's browser process parses `--disable-features`. CEF's
+/// Switches merged into the real process command line before Chromium parses it:
+/// - `--hide-crash-restore-bubble`: never show Chromium's "要恢复页面吗？Chromium 未正确关闭"
+///   bubble. RMB keeps its own tabs/spaces session (session.json); forced exits (installer
+///   `taskkill` during an upgrade, killed automation runs) would otherwise pop that bubble on
+///   the next launch.
+/// - `--test-type`: suppresses the "您使用的是不受支持的命令行标记：--no-sandbox" info bar
+///   Chromium shows because CEF runs with `no_sandbox` (the sandbox helper is not linked).
+const STARTUP_EXTRA_SWITCHES: &[&str] = &["--hide-crash-restore-bubble", "--test-type"];
+
+fn has_cmdline_switch(cmdline: &str, sw: &str) -> bool {
+    let with_eq = format!("{sw}=");
+    cmdline
+        .split_whitespace()
+        .any(|tok| tok == sw || tok == with_eq || tok.starts_with(&with_eq))
+}
+
+/// Append any of `switches` that are not already present as whitespace-separated tokens.
+fn append_missing_switches(mut cmdline: String, switches: &[&str]) -> String {
+    for sw in switches {
+        if !has_cmdline_switch(&cmdline, sw) {
+            cmdline.push(' ');
+            cmdline.push_str(sw);
+        }
+    }
+    cmdline
+}
+
+/// Rewrite this process's command line (in the PEB) so the no-HTTPS-upgrade features and the
+/// startup switches above are present before Chromium's browser process parses it. CEF's
 /// `on_before_command_line_processing` runs after that point: switches appended there only
 /// reach helper processes, and the browser process still upgraded `http://` navigations.
-/// Doing it on the real command line behaves exactly like the user passing the flag.
+/// Doing it on the real command line behaves exactly like the user passing the flags.
 #[cfg(target_os = "windows")]
 fn ensure_no_https_upgrade_flags_on_command_line() {
     const PREFIX: &str = "--disable-features=";
@@ -11614,7 +11806,7 @@ fn ensure_no_https_upgrade_flags_on_command_line() {
         return;
     };
     let bytes = text.as_bytes();
-    let patched = if let Some(pos) = find_bytes(bytes, PREFIX.as_bytes()) {
+    let with_features = if let Some(pos) = find_bytes(bytes, PREFIX.as_bytes()) {
         let vstart = pos + PREFIX.len();
         let vend = bytes[vstart..]
             .iter()
@@ -11635,16 +11827,21 @@ fn ensure_no_https_upgrade_flags_on_command_line() {
             }
         }
         if !changed {
-            return;
+            text.clone()
+        } else {
+            let mut s = String::with_capacity(text.len() + 160);
+            s.push_str(&text[..vstart]);
+            s.push_str(&list.join(","));
+            s.push_str(&text[vend..]);
+            s
         }
-        let mut s = String::with_capacity(text.len() + 160);
-        s.push_str(&text[..vstart]);
-        s.push_str(&list.join(","));
-        s.push_str(&text[vend..]);
-        s
     } else {
         format!("{text} {PREFIX}{}", NO_HTTPS_UPGRADE_FEATURES.join(","))
     };
+    let patched = append_missing_switches(with_features, STARTUP_EXTRA_SWITCHES);
+    if patched == text {
+        return;
+    }
     let mut new_wide: Vec<u16> = patched.encode_utf16().collect();
     new_wide.push(0);
     let byte_len = (new_wide.len() - 1) * 2;
@@ -12481,6 +12678,47 @@ mod crash_guard {
     }
 }
 
+/// Chromium writes `"profile": {"exit_type": "Crashed"}` into every profile's Preferences while
+/// running and only rewrites it to `"Normal"` on a clean shutdown. Forced exits (the installer's
+/// `taskkill /F` during an upgrade, killed automation instances) leave it `"Crashed"`, and the
+/// next launch then shows Chromium's "要恢复页面吗？Chromium 未正确关闭" bubble on top of RMB's
+/// own session restore. Reset the flag (main profile + every `space-<id>` profile) before CEF
+/// reads it; the `--hide-crash-restore-bubble` switch guards the rest.
+fn sanitize_crash_exit_state(data_dir: &std::path::Path) {
+    let mut prefs = vec![data_dir.join("Default").join("Preferences")];
+    if let Ok(entries) = std::fs::read_dir(data_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if name.to_string_lossy().starts_with("space-") {
+                prefs.push(e.path().join("Preferences"));
+            }
+        }
+    }
+    for p in prefs {
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(profile) = v.get_mut("profile").and_then(|x| x.as_object_mut()) else {
+            continue;
+        };
+        if profile.get("exit_type").and_then(|x| x.as_str()) != Some("Crashed") {
+            continue;
+        }
+        profile.insert(
+            "exit_type".to_string(),
+            serde_json::Value::String("Normal".to_string()),
+        );
+        if let Ok(out) = serde_json::to_string(&v) {
+            if std::fs::write(&p, out).is_ok() {
+                rmb_log!("[rmb-shell] cleared Chromium crash flag {}", p.display());
+            }
+        }
+    }
+}
+
 fn main() {
     // Keep `http://` addresses on http: must run before CEF starts (see the function docs).
     #[cfg(target_os = "windows")]
@@ -12495,6 +12733,9 @@ fn main() {
     let data_dir = std::env::var("RMB_USER_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| exe_dir.join("rmb-shell-data"));
+    // Forced exits (installer taskkill / killed automation) leave Chromium's crash flag set,
+    // which pops its own "Restore pages?" bubble on the next launch. Clear it before CEF reads it.
+    sanitize_crash_exit_state(&data_dir);
     // Appearance: settings.json `theme` (light / dark / auto), `RMB_THEME` overrides it,
     // `auto` follows the Windows app colour mode. Resolved once here so every helper process
     // and the browser process agree on `ui_theme::is_dark()`; changing it needs a restart.
@@ -12519,53 +12760,24 @@ fn main() {
         rmb_log!("rmb-shell: failed to parse command line");
         std::process::exit(1);
     };
-    // AI quiet launch: `--hidden` (or RMB_HIDDEN=1) keeps the main window invisible and out
-    // of the taskbar; automation launches (`--remote-debugging-port` / `--user-data-dir`, or
-    // non-empty RMB_REMOTE_DEBUG_PORT / RMB_CONTROL_PORT, e.g. scripts and visual
-    // walk-throughs) default to hidden too (0.7.12); `--show` or `RMB_SHOW_WINDOW=1`
-    // explicitly opts back into a visible window.
+    // Quiet launch is opt-in only (0.7.20): `--hidden` (or RMB_HIDDEN=1) still hides the
+    // main window out of the taskbar, but automation / AI launches (`--remote-debugging-port`,
+    // `--user-data-dir`, RMB_REMOTE_DEBUG_PORT, RMB_CONTROL_PORT) stay visible: the AI works
+    // in a brand-new Space instead of an invisible window. `--show` / RMB_SHOW_WINDOW=1
+    // overrides `--hidden`.
     let hidden_switch = cmd_line.has_switch(Some(&CefString::from("hidden"))) != 0;
     let show_switch = cmd_line.has_switch(Some(&CefString::from("show"))) != 0;
-    let debug_port_switch =
-        cmd_line.has_switch(Some(&CefString::from("remote-debugging-port"))) != 0;
-    let user_data_switch = cmd_line.has_switch(Some(&CefString::from("user-data-dir"))) != 0;
-    let debug_port_env = env_present("RMB_REMOTE_DEBUG_PORT");
-    let control_port_env = env_present("RMB_CONTROL_PORT");
-    let (hidden, hidden_by_automation) = resolve_hidden_launch(
+    let hidden = resolve_hidden_launch(
         hidden_switch,
         show_switch,
-        debug_port_switch,
-        user_data_switch,
         env_flag("RMB_HIDDEN"),
         env_flag("RMB_SHOW_WINDOW"),
-        debug_port_env,
-        control_port_env,
     );
     HIDDEN_LAUNCH.store(hidden, Ordering::Relaxed);
 
     // Sub-processes spawned by CEF re-enter main; execute_process handles them and tells us
     // whether this is the browser process (ret == -1) or a helper process (ret >= 0).
     let is_browser_process = cmd_line.has_switch(Some(&CefString::from("type"))) != 1;
-    if hidden_by_automation && is_browser_process {
-        // Names only — never log switch/env values (user-data-dir can carry a local path).
-        let mut triggers: Vec<&str> = Vec::new();
-        if debug_port_switch {
-            triggers.push("--remote-debugging-port");
-        }
-        if user_data_switch {
-            triggers.push("--user-data-dir");
-        }
-        if debug_port_env {
-            triggers.push("RMB_REMOTE_DEBUG_PORT");
-        }
-        if control_port_env {
-            triggers.push("RMB_CONTROL_PORT");
-        }
-        rmb_log!(
-            "rmb-shell: hidden launch for automation ({}); pass --show or RMB_SHOW_WINDOW=1 to show the window",
-            triggers.join(", ")
-        );
-    }
     let ret = execute_process(Some(args.as_main_args()), None::<&mut App>, std::ptr::null_mut());
     if !is_browser_process {
         std::process::exit(if ret >= 0 { 0 } else { 1 });
@@ -12728,29 +12940,64 @@ mod tests {
     }
 
     #[test]
-    fn automation_launches_default_to_hidden() {
-        // args: (hidden_switch, show_switch, debug_port_switch, user_data_switch,
-        //        hidden_env, show_window_env, debug_port_env, control_port_env)
-        let call = |a: [bool; 8]| {
-            resolve_hidden_launch(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7])
+    fn only_explicit_hidden_hides_the_window() {
+        // args: (hidden_switch, show_switch, hidden_env, show_window_env)
+        // Plain launch: visible.
+        assert!(!resolve_hidden_launch(false, false, false, false));
+        // Explicit --hidden / RMB_HIDDEN=1 still hides.
+        assert!(resolve_hidden_launch(true, false, false, false));
+        assert!(resolve_hidden_launch(false, false, true, false));
+        // --show / RMB_SHOW_WINDOW=1 always wins.
+        assert!(!resolve_hidden_launch(true, true, true, false));
+        assert!(!resolve_hidden_launch(true, false, true, true));
+        // Automation launches (`--remote-debugging-port` / RMB_REMOTE_DEBUG_PORT /
+        // RMB_CONTROL_PORT) are visible too: `resolve_hidden_launch` no longer takes them.
+    }
+
+    #[test]
+    fn crashed_profile_flag_is_reset_for_default_and_spaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "rmb-crash-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mk = |rel: &str, exit_type: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(
+                &p,
+                format!("{{\"profile\":{{\"exit_type\":\"{exit_type}\"}},\"x\":1}}"),
+            )
+            .unwrap();
+            p
         };
-        // Plain double-click / shortcut: visible as before.
-        assert_eq!(call([false; 8]), (false, false));
-        // Explicit --hidden / RMB_HIDDEN=1 (0.7.10 behaviour, unchanged).
-        assert_eq!(call([true, false, false, false, false, false, false, false]), (true, false));
-        assert_eq!(call([false, false, false, false, true, false, false, false]), (true, false));
-        // Automation switches alone: hidden by default, flagged for the hint log.
-        assert_eq!(call([false, false, true, false, false, false, false, false]), (true, true));
-        assert_eq!(call([false, false, false, true, false, false, false, false]), (true, true));
-        assert_eq!(call([false, false, true, true, false, false, false, false]), (true, true));
-        // Automation env vars alone (same as a visual walk-through exporting a port).
-        assert_eq!(call([false, false, false, false, false, false, true, false]), (true, true));
-        assert_eq!(call([false, false, false, false, false, false, false, true]), (true, true));
-        // --show / RMB_SHOW_WINDOW=1 wins over automation and over --hidden.
-        assert_eq!(call([false, true, true, true, false, false, false, false]), (false, false));
-        assert_eq!(call([true, false, true, true, true, true, true, true]), (false, false));
-        assert_eq!(call([false, false, false, false, false, true, true, true]), (false, false));
-        // --hidden together with automation stays hidden and still logs the hint.
-        assert_eq!(call([true, false, true, false, false, false, false, false]), (true, true));
+        let default_pref = mk("Default/Preferences", "Crashed");
+        let space_pref = mk("space-3/Preferences", "Crashed");
+        let clean_pref = mk("space-4/Preferences", "Normal");
+        sanitize_crash_exit_state(&dir);
+        let read = |p: &std::path::Path| {
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(p).unwrap()).unwrap()
+        };
+        assert_eq!(read(&default_pref)["profile"]["exit_type"], "Normal");
+        assert_eq!(read(&space_pref)["profile"]["exit_type"], "Normal");
+        assert_eq!(read(&clean_pref)["profile"]["exit_type"], "Normal");
+        assert_eq!(read(&default_pref)["x"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_extra_switches_are_appended_once() {
+        let cmd = "rmb-shell.exe --url=https://example.com/";
+        let once = append_missing_switches(cmd.to_string(), STARTUP_EXTRA_SWITCHES);
+        assert!(once.contains("--hide-crash-restore-bubble"));
+        assert!(once.ends_with("--test-type"));
+        let twice = append_missing_switches(once.clone(), STARTUP_EXTRA_SWITCHES);
+        assert_eq!(once, twice);
+        assert!(has_cmdline_switch(&once, "--test-type"));
+        assert!(!has_cmdline_switch(&once, "--test"));
+        assert!(has_cmdline_switch("x --test-type=1", "--test-type"));
     }
 }

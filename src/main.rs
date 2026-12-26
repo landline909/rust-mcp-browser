@@ -95,10 +95,12 @@ impl ActStep {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct TaskParams {
-    /// "start" announces a new task (its title appears on the browser's bottom task bar),
-    /// "end" finishes the task and hides the task bar.
+    /// "start" announces a new task: opens a new AI Space named after the task in the visible
+    /// browser and shows the title on the bottom task bar; "end" finishes the task and hides
+    /// the task bar.
     action: String,
-    /// Task title shown on the task bar (start only; default "Agent 任务").
+    /// Task title, shown on the task bar and used as the new Space's name (start only;
+    /// default "Agent 任务").
     title: Option<String>,
 }
 
@@ -282,7 +284,7 @@ impl BrowserServer {
     }
 
     #[tool(
-        description = "Announce or finish a named AI task on the browser's bottom task bar. action=start (optional title, default \"Agent 任务\") shows the bar with the title, \"Agent 正在控制\" and the 接管 / 终止任务 buttons; action=end hides it. Every other browser_* tool also keeps the bar alive while the task runs. If the user clicked 接管 or 终止任务, start is refused with user_takeover / task_stopped."
+        description = "Start or finish a named AI task in the browser (ego-style TaskSpace). action=start brings up the visible RMB Browser if needed, shows the bottom task bar with the title, \"Agent 正在控制\" and the 接管 / 终止任务 buttons, and opens a NEW Space named after the task (default title \"Agent 任务\") — all following browser_* tabs open in that Space so the user can watch and take over without their own tabs being touched. Returns { ok, action, task, space: { id, name } }. Call it again with a new title for a new goal to get another fresh Space. action=end finishes the task and hides the bar (the Space stays for review). If the user clicked 接管 or 终止任务, start is refused with user_takeover / task_stopped."
     )]
     async fn browser_task(&self, Parameters(p): Parameters<TaskParams>) -> Result<String, ErrorData> {
         let op = p.action.trim().to_ascii_lowercase();
@@ -290,21 +292,36 @@ impl BrowserServer {
             return Err(ErrorData::invalid_params("action must be start or end", None));
         }
         let title = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
-        if let Some(ack) = browser::control_task(&op, title) {
+        if op == "end" {
+            let _ = browser::control_task("end", None);
+            let cur = browser::current_task_title();
+            return pretty(serde_json::json!({
+                "ok": true,
+                "action": op,
+                "task": title.unwrap_or(cur.as_str()),
+            }));
+        }
+        // start: visible browser first (attach or launch), then announce + create the Space.
+        self.session.ensure_started().await.map_err(mcp_err)?;
+        let task_title = title.unwrap_or("Agent 任务");
+        browser::set_task_title(task_title);
+        if let Some(ack) = browser::control_task("start", Some(task_title)) {
             if ack.stopped {
                 return Err(ErrorData::invalid_request(browser::TASK_STOPPED_MSG.to_string(), None));
             }
-            if ack.taken_over && op == "start" {
+            if ack.taken_over {
                 return Err(ErrorData::invalid_request(
                     browser::USER_TAKEOVER_MSG.to_string(),
                     None,
                 ));
             }
         }
+        let space = browser::new_ai_space(Some(task_title));
         pretty(serde_json::json!({
             "ok": true,
             "action": op,
-            "task": title.unwrap_or("Agent 任务"),
+            "task": task_title,
+            "space": space.map(|(id, name)| serde_json::json!({ "id": id, "name": name })),
         }))
     }
 
@@ -563,7 +580,7 @@ impl BrowserServer {
 impl ServerHandler for BrowserServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Local Chromium browser driven over CDP from Rust. Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_upload for file inputs, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_network for request blocking/mocking/headers/offline/logging, browser_import to pull bookmarks and saved passwords from other browsers installed on this PC, browser_eval for custom JS, browser_screenshot for visuals and browser_ocr for offline text recognition (images / canvas / CAPTCHA screenshots / page screenshots).",
+            "Local Chromium browser driven over CDP from Rust. The browser is a normal visible window; AI tabs open in the task's own new Space (ego-style TaskSpace) — call browser_task action=start with a goal title first to name it (all tabs then live in that Space and the user can watch or take over from the bottom bar). Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_upload for file inputs, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_network for request blocking/mocking/headers/offline/logging, browser_import to pull bookmarks and saved passwords from other browsers installed on this PC, browser_eval for custom JS, browser_screenshot for visuals and browser_ocr for offline text recognition (images / canvas / CAPTCHA screenshots / page screenshots).",
         )
     }
 }
