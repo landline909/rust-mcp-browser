@@ -1,15 +1,18 @@
-//! Account-backup window (0.4.0): "收藏夹网址的账号密码 → 邮箱 / 一键导出到本地".
+//! Account-backup window: "收藏夹网址的账号密码 → 邮箱 / 本地导出".
 //!
-//! UI layer for [`crate::backup`]. One window with three cards:
+//! UI layer for [`crate::backup`]. One window with a grouped preview list plus three cards:
 //!   ① 邮箱验证 — send a 6-digit code through the RMB Mail relay, verify it, remember the
 //!      address + token in `<profile>/backup-account.json` (30 days);
 //!   ② 导出 — "发送到我的邮箱" (same CSV as email attachment) and "一键导出到本地"
 //!      (write that exact file into the download folder without overwriting older backups);
-//!   ③ 会员方案 — placeholder pricing ¥1 / 年 · ¥9.9 / 终身. Picking a plan only records
-//!      `license.json`; nothing is charged and nothing is ever locked ("付不付费都不影响使用").
+//!   ③ 会员方案 — ¥1 / 年 · ¥9.9 / 终身. While the checkout is a placeholder it only records
+//!      `license.json`; nothing is charged and nothing is locked ("付不付费都不影响使用").
 //!
 //! Network calls for the relay run on worker threads and post a `RmbBackup*DoneTask` back to
 //! the UI thread, mirroring the startup update check.
+//!
+//! Layout follows `ui_kit` (the 0.7.11 secondary-window kit): labelled fields, primary /
+//! secondary plates, 36px list rows with favicons and hover plates, dark palette aware.
 
 use super::*;
 use crate::{dbg_ui, rmb_log};
@@ -20,16 +23,18 @@ struct BackupUi {
     window: Option<Window>,
     email: Textfield,
     code: Textfield,
+    // Button handles kept for the geometry log (`[rmb-bhit]`).
     send_code_button: LabelButton,
     verify_button: LabelButton,
-    email_status: LabelButton,
-    summary: LabelButton,
-    list: Panel,
     email_button: LabelButton,
     local_button: LabelButton,
-    action_status: LabelButton,
     plan_year_button: LabelButton,
     plan_life_button: LabelButton,
+    // Labels mutated after creation.
+    summary: LabelButton,
+    list: Panel,
+    email_status: LabelButton,
+    action_status: LabelButton,
     plan_status: LabelButton,
 }
 
@@ -54,7 +59,7 @@ fn backup_finish() {
     BACKUP_BUSY.with(|b| b.set(false));
 }
 
-// ------------------------------------------------------------------ helpers
+// ------------------------------------------------------------------ tiny widgets
 
 wrap_button_delegate! {
     struct RmbBackupTextLabel {
@@ -69,23 +74,142 @@ wrap_button_delegate! {
     impl ButtonDelegate {}
 }
 
-fn backup_label(text: &str, w: i32, h: i32, color: u32, left: bool) -> Option<LabelButton> {
+wrap_button_delegate! {
+    struct RmbBackupRowLabel {
+        w: i32,
+        h: i32,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: self.w, height: self.h }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+/// Fixed-size text label painted on `surface` and remembered so a theme reset cannot turn it
+/// into a white block (CEF wipes painted backgrounds on the first theme it receives).
+fn kit_label(
+    text: &str,
+    w: i32,
+    h: i32,
+    font: &str,
+    color: u32,
+    surface: u32,
+    left: bool,
+) -> Option<LabelButton> {
     let mut d = RmbBackupTextLabel::new(w, h);
     let b = label_button_create(Some(&mut d), Some(&CefString::from(text)))?;
+    b.set_font_list(Some(&CefString::from(font)));
     if left {
         b.set_horizontal_alignment(HorizontalAlignment::LEFT);
     }
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
         b.set_text_color(state, color);
     }
+    ui_kit::keep_surface(&View::from(&b), surface);
     Some(b)
+}
+
+fn surface_panel(surface: u32) -> Option<Panel> {
+    let p = panel_create(None)?;
+    ui_kit::keep_surface(&View::from(&p), surface);
+    Some(p)
+}
+
+fn hrow(surface: u32, spacing: i32) -> Option<(Panel, BoxLayout)> {
+    let p = surface_panel(surface)?;
+    let l = p.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: spacing,
+        inside_border_insets: Insets { top: 0, left: 0, bottom: 0, right: 0 },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    Some((p, l))
+}
+
+fn vpanel(surface: u32, spacing: i32, hpad: i32, vpad: i32) -> Option<(Panel, BoxLayout)> {
+    let p = surface_panel(surface)?;
+    let l = p.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        between_child_spacing: spacing,
+        inside_border_insets: Insets { top: vpad, left: hpad, bottom: vpad, right: hpad },
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    Some((p, l))
+}
+
+fn add_view(parent: &Panel, layout: Option<&BoxLayout>, mut view: View, flex: i32) {
+    parent.add_child_view(Some(&mut view));
+    if flex > 0 {
+        if let Some(l) = layout {
+            l.set_flex_for_view(Some(&mut view), flex);
+        }
+    }
+}
+
+/// Wrap a button in its ui_kit hover plate when the plate could be created, else bare view.
+fn plate_view(button: &LabelButton, plate: Option<Panel>) -> View {
+    match plate {
+        Some(p) => View::from(&p),
+        None => View::from(button),
+    }
+}
+
+// ------------------------------------------------------------------ status notes
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Note {
+    Muted,
+    Ok,
+    Err,
+}
+
+fn note_color(tone: Note) -> u32 {
+    let c = ui_theme::colors();
+    match tone {
+        Note::Ok => c.ok_green,
+        Note::Err => c.danger,
+        Note::Muted => c.text_muted,
+    }
+}
+
+/// Keep the colour meaningful without threading a tone through every call site: confirmations
+/// turn green, anything that asks the user to fix something turns red, progress stays muted.
+fn note_tone(text: &str) -> Note {
+    if text.starts_with('✓') || text.starts_with("已选：") {
+        return Note::Ok;
+    }
+    if text.contains("失败")
+        || text.contains("过期")
+        || text.contains("还没")
+        || text.contains("尚未")
+        || text.contains("不可用")
+        || text.starts_with("请")
+        || text.starts_with("没有可")
+    {
+        return Note::Err;
+    }
+    Note::Muted
+}
+
+fn set_note(label: &LabelButton, text: &str) {
+    let color = note_color(note_tone(text));
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        label.set_text_color(state, color);
+    }
+    label.set_text(Some(&CefString::from(text)));
 }
 
 fn set_backup_email_status(text: &str) {
     dbg_ui!("[rmb-backup-ui] email_status={text}");
     BACKUP_UI.with(|cell| {
         if let Some(ui) = cell.borrow().as_ref() {
-            ui.email_status.set_text(Some(&CefString::from(text)));
+            set_note(&ui.email_status, text);
         }
     });
 }
@@ -94,7 +218,7 @@ fn set_backup_action_status(text: &str) {
     rmb_log!("[rmb-backup-ui] action={text}");
     BACKUP_UI.with(|cell| {
         if let Some(ui) = cell.borrow().as_ref() {
-            ui.action_status.set_text(Some(&CefString::from(text)));
+            set_note(&ui.action_status, text);
         }
     });
 }
@@ -103,7 +227,7 @@ fn set_backup_plan_status(text: &str) {
     dbg_ui!("[rmb-backup-ui] plan_status={text}");
     BACKUP_UI.with(|cell| {
         if let Some(ui) = cell.borrow().as_ref() {
-            ui.plan_status.set_text(Some(&CefString::from(text)));
+            set_note(&ui.plan_status, text);
         }
     });
 }
@@ -128,10 +252,36 @@ fn backup_loaded_count() -> usize {
 
 // ------------------------------------------------------------------ preview
 
+fn folder_display(raw: &str) -> String {
+    let f = raw.trim();
+    if f.is_empty() {
+        "收藏栏".to_string()
+    } else {
+        f.to_string()
+    }
+}
+
+fn backup_row(title: &str, username: &str, url: &str, profile_dir: Option<&std::path::Path>) -> Option<Panel> {
+    let user = if username.trim().is_empty() {
+        "（无账号）".to_string()
+    } else {
+        truncate_label(username, 26)
+    };
+    let text = format!("{}  ·  {}  ·  ••••••", truncate_label(title, 46), user);
+    let mut d = RmbBackupRowLabel::new(700, 28);
+    let b = label_button_create(Some(&mut d), Some(&CefString::from(text.as_str())))?;
+    b.set_tooltip_text(Some(&CefString::from(url)));
+    // Only reserve the 16px icon slot when a cached favicon exists: an empty slot renders as a
+    // tofu box in CEF's font.
+    let icon = profile_dir.filter(|d| favicon::bytes_for_url(d, url).is_some());
+    ui_kit::list_row(&b, icon, if icon.is_some() { Some(url) } else { None })
+}
+
 fn backup_refresh_preview() {
-    let Some((_dir, col)) = backup_snapshot() else {
+    let Some((dir, col)) = backup_snapshot() else {
         return;
     };
+    let c = *ui_theme::colors();
     let summary_text = format!(
         "收藏夹 {} 条（网页 {}）· 密码库 {} 个账号 · 可备份 {} 条，来自 {} 个收藏夹",
         col.bookmarks_total, col.bookmarks_web, col.vault_total, col.rows.len(), col.folders
@@ -143,40 +293,37 @@ fn backup_refresh_preview() {
         };
         set_label_text(&ui.summary, &summary_text);
         clear_children(&ui.list);
+        ui_kit::clear_dialog_rows_hover();
         if col.rows.is_empty() {
-            if let Some(btn) = backup_label(
+            if let Some(hint) = ui_kit::empty_hint(
                 "还没有可备份的账号：先在密码库保存登录，再给这个网站加书签（Ctrl+D）。",
-                700,
-                24,
-                ui_theme::colors().text_inactive,
-                true,
+                680,
             ) {
-                let mut v = View::from(&btn);
+                let mut v = View::from(&hint);
                 ui.list.add_child_view(Some(&mut v));
             }
             return;
         }
-        for r in &col.rows {
-            let folder = if r.folder.trim().is_empty() {
-                "收藏栏".to_string()
-            } else {
-                format!("📁 {}", r.folder)
-            };
-            let user = if r.username.trim().is_empty() {
-                "（无账号）".to_string()
-            } else {
-                truncate_label(&r.username, 22)
-            };
-            let label = format!(
-                "{}  ·  {}  ·  {}  ·  ••••••",
-                truncate_label(&folder, 34),
-                truncate_label(&r.title, 24),
-                user
-            );
-            if let Some(btn) = backup_label(&label, 720, 24, ui_theme::colors().text_active, true) {
-                let mut v = View::from(&btn);
+        let profile = Some(dir.as_path());
+        let mut i = 0;
+        while i < col.rows.len() {
+            let folder = folder_display(&col.rows[i].folder);
+            let mut j = i;
+            while j < col.rows.len() && folder_display(&col.rows[j].folder) == folder {
+                j += 1;
+            }
+            let head = format!("📁 {}  ·  {} 条", truncate_label(&folder, 44), j - i);
+            if let Some(h) = kit_label(&head, 700, 28, UI_FONT_SECTION, c.text_active, c.bg, true) {
+                let mut v = View::from(&h);
                 ui.list.add_child_view(Some(&mut v));
             }
+            for r in &col.rows[i..j] {
+                if let Some(row) = backup_row(&r.title, &r.username, &r.url, profile) {
+                    let mut v = View::from(&row);
+                    ui.list.add_child_view(Some(&mut v));
+                }
+            }
+            i = j;
         }
     });
     dbg_ui!(
@@ -565,7 +712,7 @@ wrap_button_delegate! {
     struct RmbBackupSendCodeButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 116, height: 32 }
+            Size { width: 108, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -579,7 +726,7 @@ wrap_button_delegate! {
     struct RmbBackupVerifyButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 104, height: 32 }
+            Size { width: 96, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -593,7 +740,7 @@ wrap_button_delegate! {
     struct RmbBackupEmailButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 172, height: 34 }
+            Size { width: 136, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -607,7 +754,7 @@ wrap_button_delegate! {
     struct RmbBackupLocalButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 172, height: 34 }
+            Size { width: 136, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -621,7 +768,7 @@ wrap_button_delegate! {
     struct RmbBackupPlanYearButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 110, height: 32 }
+            Size { width: 96, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -635,7 +782,7 @@ wrap_button_delegate! {
     struct RmbBackupPlanLifeButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 180, height: 32 }
+            Size { width: 168, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -678,7 +825,7 @@ pub(crate) fn make_vault_backup_button() -> Option<LabelButton> {
     let mut d = RmbVaultBackupButton::new();
     let b = label_button_create(Some(&mut d), Some(&CefString::from("Backup")))?;
     b.set_tooltip_text(Some(&CefString::from(
-        "Backup saved logins of bookmarked sites to your email or a local CSV (pricing placeholder: no payment needed)",
+        "把收藏夹网址的账号密码备份到邮箱，或一键导出 CSV 到本地",
     )));
     Some(b)
 }
@@ -697,7 +844,7 @@ wrap_textfield_delegate! {
     struct RmbBackupEmailFieldDelegate {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 380, height: 30 }
+            Size { width: 380, height: 32 }
         }
     }
     impl TextfieldDelegate {
@@ -722,7 +869,7 @@ wrap_textfield_delegate! {
     struct RmbBackupCodeFieldDelegate {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 200, height: 30 }
+            Size { width: 150, height: 32 }
         }
     }
     impl TextfieldDelegate {
@@ -789,53 +936,24 @@ fn log_backup_hits() {
             fmt(ui.list.bounds())
         );
         dbg_ui!("[rmb-bhit] rows={}", ui.list.child_view_count());
+        if debug_ui() {
+            let mut sample = String::new();
+            for i in 0..ui.list.child_view_count().min(3) {
+                if let Some(ch) = ui.list.child_view_at(i as i32) {
+                    let b = ch.bounds();
+                    sample.push_str(&format!(" [{i}]=({},{},{}x{})", b.x, b.y, b.width, b.height));
+                }
+            }
+            dbg_ui!("[rmb-bhit] list={} children{sample}", fmt(ui.list.bounds()));
+        }
     });
 }
 
 // ------------------------------------------------------------------ window
 
-fn backup_hbox(spacing: i32) -> (Panel, BoxLayout) {
-    let p = panel_create(None).expect("backup hbox");
-    let l = p
-        .set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 1,
-            between_child_spacing: spacing,
-            inside_border_horizontal_spacing: 0,
-            inside_border_vertical_spacing: 0,
-            cross_axis_alignment: AxisAlignment::CENTER,
-            default_flex: 0,
-            ..Default::default()
-        }))
-        .expect("backup hbox layout");
+fn backup_card(card: u32) -> (Panel, BoxLayout) {
+    let (p, l) = vpanel(card, 8, 14, 10).expect("backup card");
     (p, l)
-}
-
-fn backup_card() -> (Panel, BoxLayout) {
-    let p = panel_create(None).expect("backup card");
-    p.set_background_color(ui_theme::colors().card_bg);
-    let l = p
-        .set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 0,
-            between_child_spacing: 5,
-            inside_border_horizontal_spacing: 10,
-            inside_border_vertical_spacing: 8,
-            cross_axis_alignment: AxisAlignment::STRETCH,
-            default_flex: 0,
-            ..Default::default()
-        }))
-        .expect("backup card layout");
-    (p, l)
-}
-
-fn backup_add<T>(parent: &Panel, layout: &BoxLayout, child: &T, flex: i32)
-where
-    for<'a> View: From<&'a T>,
-{
-    let mut v = View::from(child);
-    parent.add_child_view(Some(&mut v));
-    if flex > 0 {
-        layout.set_flex_for_view(Some(&mut v), flex);
-    }
 }
 
 pub(crate) fn open_backup_window() {
@@ -852,24 +970,33 @@ pub(crate) fn open_backup_window() {
     if !ensure_vault_data() {
         return;
     }
+    ui_kit::clear_dialog_hover();
+    ui_kit::clear_backgrounds();
 
-    let title = backup_label(
-        "账号备份 · 收藏夹网址的账号密码 → 邮箱 / 本地",
-        730,
-        26,
-        ui_theme::colors().text_active,
+    let c = *ui_theme::colors();
+    let bg = c.bg;
+    let card = c.card_bg;
+
+    let title = kit_label("账号备份", 600, 26, UI_FONT_TITLE, c.text_active, bg, true)
+        .expect("backup title");
+    let subtitle = kit_label(
+        "收藏夹里网址对应的账号密码，可发到邮箱，也可一键导出本地 CSV",
+        740,
+        20,
+        UI_FONT_SMALL,
+        c.text_muted,
+        bg,
         true,
     )
-    .expect("backup title");
-    let summary = backup_label("", 730, 22, ui_theme::colors().text_inactive, true).expect("backup summary");
+    .expect("backup subtitle");
+    let summary = kit_label("", 740, 20, UI_FONT_SMALL, c.text_muted, bg, true)
+        .expect("backup summary");
 
-    let list = panel_create(None).expect("backup list");
-    list.set_background_color(ui_theme::colors().surface_alt);
+    let list = surface_panel(bg).expect("backup list");
     list.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 0,
-        between_child_spacing: 1,
-        inside_border_horizontal_spacing: 6,
-        inside_border_vertical_spacing: 4,
+        between_child_spacing: 2,
+        inside_border_insets: Insets { top: 2, left: 2, bottom: 4, right: 4 },
         cross_axis_alignment: AxisAlignment::STRETCH,
         default_flex: 0,
         ..Default::default()
@@ -883,19 +1010,28 @@ pub(crate) fn open_backup_window() {
     }
 
     // ---- card ① email verification
-    let (card1, card1_layout) = backup_card();
-    let cap1 = backup_label(
-        "① 邮箱验证（验证后 30 天内有效）",
-        710,
-        22,
-        ui_theme::colors().text_active,
-        true,
-    )
-    .expect("cap1");
-    backup_add(&card1, &card1_layout, &cap1, 0);
+    let (card1, card1_layout) = backup_card(card);
+    {
+        let (cap_row, cap_layout) = hrow(card, 8).expect("cap1 row");
+        let cap1 = kit_label("① 邮箱验证", 90, 22, UI_FONT_SECTION, c.text_active, card, true)
+            .expect("cap1");
+        let cap1_hint = kit_label(
+            "验证后 30 天内有效",
+            200,
+            22,
+            UI_FONT_SMALL,
+            c.text_muted,
+            card,
+            true,
+        )
+        .expect("cap1 hint");
+        add_view(&cap_row, Some(&cap_layout), View::from(&cap1), 0);
+        add_view(&cap_row, Some(&cap_layout), View::from(&cap1_hint), 1);
+        add_view(&card1, Some(&card1_layout), View::from(&cap_row), 0);
+    }
 
     let email = textfield_create(Some(&mut RmbBackupEmailFieldDelegate::new())).expect("backup email");
-    email.set_placeholder_text(Some(&CefString::from("你的邮箱，例如 name@qq.com")));
+    ui_kit::text_field(&email, "你的邮箱，例如 name@qq.com");
     let send_code_button = label_button_create(
         Some(&mut RmbBackupSendCodeButton::new()),
         Some(&CefString::from("发送验证码")),
@@ -904,81 +1040,124 @@ pub(crate) fn open_backup_window() {
     send_code_button.set_tooltip_text(Some(&CefString::from(
         "向这个邮箱发送 6 位验证码（60 秒内只能发一次）",
     )));
-    let (row1, row1_layout) = backup_hbox(8);
-    let l1 = backup_label("邮箱", 56, 30, ui_theme::colors().text_active, true).expect("l1");
-    backup_add(&row1, &row1_layout, &l1, 0);
-    backup_add(&row1, &row1_layout, &email, 1);
-    backup_add(&row1, &row1_layout, &send_code_button, 0);
-    backup_add(&card1, &card1_layout, &row1, 0);
+    let send_view = plate_view(&send_code_button, ui_kit::primary_button(&send_code_button));
+    {
+        let (row1, row1_layout) = hrow(card, 8).expect("row1");
+        let l1 = kit_label("邮箱", 56, 32, UI_FONT, c.text_active, card, true).expect("l1");
+        add_view(&row1, Some(&row1_layout), View::from(&l1), 0);
+        add_view(&row1, Some(&row1_layout), View::from(&email), 1);
+        add_view(&row1, Some(&row1_layout), send_view, 0);
+        add_view(&card1, Some(&card1_layout), View::from(&row1), 0);
+    }
 
     let code = textfield_create(Some(&mut RmbBackupCodeFieldDelegate::new())).expect("backup code");
-    code.set_placeholder_text(Some(&CefString::from("6 位数字验证码")));
+    ui_kit::text_field(&code, "6 位数字验证码");
     let verify_button = label_button_create(
         Some(&mut RmbBackupVerifyButton::new()),
         Some(&CefString::from("验证邮箱")),
     )
     .expect("backup verify");
     verify_button.set_tooltip_text(Some(&CefString::from("验证这个邮箱")));
-    let hint = backup_label("10 分钟内有效；收不到请检查垃圾邮件", 280, 30, ui_theme::colors().text_inactive, true)
+    let verify_view = plate_view(&verify_button, ui_kit::secondary_button(&verify_button));
+    {
+        let (row2, row2_layout) = hrow(card, 8).expect("row2");
+        let l2 = kit_label("验证码", 56, 32, UI_FONT, c.text_active, card, true).expect("l2");
+        let hint = kit_label(
+            "10 分钟内有效；收不到请检查垃圾邮件",
+            260,
+            32,
+            UI_FONT_SMALL,
+            c.text_muted,
+            card,
+            true,
+        )
         .expect("hint");
-    let (row2, row2_layout) = backup_hbox(8);
-    let l2 = backup_label("验证码", 56, 30, ui_theme::colors().text_active, true).expect("l2");
-    backup_add(&row2, &row2_layout, &l2, 0);
-    backup_add(&row2, &row2_layout, &code, 0);
-    backup_add(&row2, &row2_layout, &verify_button, 0);
-    backup_add(&row2, &row2_layout, &hint, 1);
-    backup_add(&card1, &card1_layout, &row2, 0);
+        add_view(&row2, Some(&row2_layout), View::from(&l2), 0);
+        add_view(&row2, Some(&row2_layout), View::from(&code), 0);
+        add_view(&row2, Some(&row2_layout), verify_view, 0);
+        add_view(&row2, Some(&row2_layout), View::from(&hint), 1);
+        add_view(&card1, Some(&card1_layout), View::from(&row2), 0);
+    }
 
-    let email_status = backup_label("", 710, 22, ui_theme::colors().text_inactive, true).expect("email status");
-    backup_add(&card1, &card1_layout, &email_status, 0);
+    let email_status = kit_label("", 760, 22, UI_FONT_SMALL, c.text_muted, card, true)
+        .expect("email status");
+    add_view(&card1, Some(&card1_layout), View::from(&email_status), 0);
 
     // ---- card ② export
-    let (card2, card2_layout) = backup_card();
-    let cap2 = backup_label(
-        "② 导出备份（邮箱附件和本地导出是同一份 CSV）",
-        710,
-        22,
-        ui_theme::colors().text_active,
-        true,
-    )
-    .expect("cap2");
-    backup_add(&card2, &card2_layout, &cap2, 0);
+    let (card2, card2_layout) = backup_card(card);
+    {
+        let (cap_row, cap_layout) = hrow(card, 8).expect("cap2 row");
+        let cap2 = kit_label("② 导出备份", 90, 22, UI_FONT_SECTION, c.text_active, card, true)
+            .expect("cap2");
+        let cap2_hint = kit_label(
+            "邮箱附件和本地导出是同一份 CSV",
+            300,
+            22,
+            UI_FONT_SMALL,
+            c.text_muted,
+            card,
+            true,
+        )
+        .expect("cap2 hint");
+        add_view(&cap_row, Some(&cap_layout), View::from(&cap2), 0);
+        add_view(&cap_row, Some(&cap_layout), View::from(&cap2_hint), 1);
+        add_view(&card2, Some(&card2_layout), View::from(&cap_row), 0);
+    }
     let email_button = label_button_create(
         Some(&mut RmbBackupEmailButton::new()),
         Some(&CefString::from("发送到我的邮箱")),
     )
     .expect("backup email button");
-    email_button.set_tooltip_text(Some(&CefString::from(
-        "把 CSV 发到已验证的邮箱（需先完成 ①）",
-    )));
+    email_button.set_tooltip_text(Some(&CefString::from("把 CSV 发到已验证的邮箱（需先完成 ①）")));
+    let email_button_view = plate_view(&email_button, ui_kit::primary_button(&email_button));
     let local_button = label_button_create(
         Some(&mut RmbBackupLocalButton::new()),
         Some(&CefString::from("一键导出到本地")),
     )
     .expect("backup local button");
-    local_button.set_tooltip_text(Some(&CefString::from(
-        "存到下载文件夹，不覆盖旧文件",
-    )));
-    let (row3, row3_layout) = backup_hbox(10);
-    let l3 = backup_label("导出", 56, 34, ui_theme::colors().text_active, true).expect("l3");
-    backup_add(&row3, &row3_layout, &l3, 0);
-    backup_add(&row3, &row3_layout, &email_button, 0);
-    backup_add(&row3, &row3_layout, &local_button, 0);
-    backup_add(&card2, &card2_layout, &row3, 0);
-    let action_status = backup_label("", 710, 24, ui_theme::colors().text_inactive, true).expect("action status");
-    backup_add(&card2, &card2_layout, &action_status, 0);
+    local_button.set_tooltip_text(Some(&CefString::from("存到下载文件夹，不覆盖旧文件")));
+    let local_button_view = plate_view(&local_button, ui_kit::secondary_button(&local_button));
+    {
+        let (row3, row3_layout) = hrow(card, 10).expect("row3");
+        let hint = kit_label(
+            "备份文件含明文密码，请妥善保管",
+            280,
+            32,
+            UI_FONT_SMALL,
+            c.text_muted,
+            card,
+            true,
+        )
+        .expect("row3 hint");
+        add_view(&row3, Some(&row3_layout), email_button_view, 0);
+        add_view(&row3, Some(&row3_layout), local_button_view, 0);
+        add_view(&row3, Some(&row3_layout), View::from(&hint), 1);
+        add_view(&card2, Some(&card2_layout), View::from(&row3), 0);
+    }
+    let action_status = kit_label("", 760, 24, UI_FONT_SMALL, c.text_muted, card, true)
+        .expect("action status");
+    add_view(&card2, Some(&card2_layout), View::from(&action_status), 0);
 
-    // ---- card ③ placeholder pricing
-    let (card3, card3_layout) = backup_card();
-    let cap3 = backup_label(
-        "③ 会员方案（一次性付费，不自动续费；内测期间免费，全部功能可用）",
-        710,
-        22,
-        ui_theme::colors().text_active,
-        true,
-    )
-    .expect("cap3");
-    backup_add(&card3, &card3_layout, &cap3, 0);
+    // ---- card ③ membership
+    let (card3, card3_layout) = backup_card(card);
+    {
+        let (cap_row, cap_layout) = hrow(card, 8).expect("cap3 row");
+        let cap3 = kit_label("③ 会员方案", 90, 22, UI_FONT_SECTION, c.text_active, card, true)
+            .expect("cap3");
+        let cap3_hint = kit_label(
+            "一次性付费，不自动续费；内测期间免费，全部功能可用",
+            420,
+            22,
+            UI_FONT_SMALL,
+            c.text_muted,
+            card,
+            true,
+        )
+        .expect("cap3 hint");
+        add_view(&cap_row, Some(&cap_layout), View::from(&cap3), 0);
+        add_view(&cap_row, Some(&cap_layout), View::from(&cap3_hint), 1);
+        add_view(&card3, Some(&card3_layout), View::from(&cap_row), 0);
+    }
     let year_label = backup::plan(backup::PLAN_YEAR).expect("year plan").button_title();
     let life_label = backup::plan(backup::PLAN_LIFETIME).expect("life plan").button_title();
     let plan_year_button = label_button_create(
@@ -989,6 +1168,7 @@ pub(crate) fn open_backup_window() {
     plan_year_button.set_tooltip_text(Some(&CefString::from(
         "年付 ¥1（一次性 365 天，不自动续费；内测占位：只记选择，不扣款）",
     )));
+    let plan_year_view = plate_view(&plan_year_button, ui_kit::secondary_button(&plan_year_button));
     let plan_life_button = label_button_create(
         Some(&mut RmbBackupPlanLifeButton::new()),
         Some(&CefString::from(life_label.as_str())),
@@ -997,34 +1177,26 @@ pub(crate) fn open_backup_window() {
     plan_life_button.set_tooltip_text(Some(&CefString::from(
         "终身 ¥9.9（一次性买断，不自动续费；内测占位：只记选择，不扣款）",
     )));
-    let (row4, row4_layout) = backup_hbox(10);
-    let l4 = backup_label("方案", 56, 32, ui_theme::colors().text_active, true).expect("l4");
-    backup_add(&row4, &row4_layout, &l4, 0);
-    backup_add(&row4, &row4_layout, &plan_year_button, 0);
-    backup_add(&row4, &row4_layout, &plan_life_button, 0);
-    backup_add(&card3, &card3_layout, &row4, 0);
-    let plan_status = backup_label("", 710, 22, ui_theme::colors().text_inactive, true).expect("plan status");
-    backup_add(&card3, &card3_layout, &plan_status, 0);
+    let plan_life_view = plate_view(&plan_life_button, ui_kit::primary_button(&plan_life_button));
+    {
+        let (row4, row4_layout) = hrow(card, 10).expect("row4");
+        add_view(&row4, Some(&row4_layout), plan_year_view, 0);
+        add_view(&row4, Some(&row4_layout), plan_life_view, 0);
+        add_view(&card3, Some(&card3_layout), View::from(&row4), 0);
+    }
+    let plan_status = kit_label("", 760, 22, UI_FONT_SMALL, c.text_muted, card, true)
+        .expect("plan status");
+    add_view(&card3, Some(&card3_layout), View::from(&plan_status), 0);
 
     // ---- root
-    let root = panel_create(None).expect("backup root");
-    let root_layout = root
-        .set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 0,
-            cross_axis_alignment: AxisAlignment::STRETCH,
-            between_child_spacing: 8,
-            inside_border_horizontal_spacing: 12,
-            inside_border_vertical_spacing: 10,
-            default_flex: 0,
-            ..Default::default()
-        }))
-        .expect("backup root layout");
-    backup_add(&root, &root_layout, &title, 0);
-    backup_add(&root, &root_layout, &summary, 0);
-    backup_add(&root, &root_layout, &scroll, 1);
-    backup_add(&root, &root_layout, &card1, 0);
-    backup_add(&root, &root_layout, &card2, 0);
-    backup_add(&root, &root_layout, &card3, 0);
+    let (root, root_layout) = vpanel(bg, 8, 16, 12).expect("backup root");
+    add_view(&root, Some(&root_layout), View::from(&title), 0);
+    add_view(&root, Some(&root_layout), View::from(&subtitle), 0);
+    add_view(&root, Some(&root_layout), View::from(&summary), 0);
+    add_view(&root, Some(&root_layout), View::from(&scroll), 1);
+    add_view(&root, Some(&root_layout), View::from(&card1), 0);
+    add_view(&root, Some(&root_layout), View::from(&card2), 0);
+    add_view(&root, Some(&root_layout), View::from(&card3), 0);
 
     BACKUP_UI.with(|cell| {
         *cell.borrow_mut() = Some(BackupUi {
@@ -1033,19 +1205,19 @@ pub(crate) fn open_backup_window() {
             code: code.clone(),
             send_code_button: send_code_button.clone(),
             verify_button: verify_button.clone(),
-            email_status: email_status.clone(),
-            summary: summary.clone(),
-            list: list.clone(),
             email_button: email_button.clone(),
             local_button: local_button.clone(),
-            action_status: action_status.clone(),
             plan_year_button: plan_year_button.clone(),
             plan_life_button: plan_life_button.clone(),
+            summary: summary.clone(),
+            list: list.clone(),
+            email_status: email_status.clone(),
+            action_status: action_status.clone(),
             plan_status: plan_status.clone(),
         });
     });
 
-    let mut delegate = RmbBackupWindowDelegate::new(RefCell::new(Some(root)));
+    let mut delegate = RmbBackupWindowDelegate::new(RefCell::new(Some(root)), RefCell::new(0));
     let win = window_create_top_level(Some(&mut delegate));
     if let Some(w) = win {
         BACKUP_UI.with(|cell| {
@@ -1061,10 +1233,11 @@ pub(crate) fn open_backup_window() {
 wrap_window_delegate! {
     struct RmbBackupWindowDelegate {
         root: RefCell<Option<Panel>>,
+        hwnd: RefCell<isize>,
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 780, height: 720 }
+            Size { width: 840, height: 800 }
         }
     }
     impl PanelDelegate {}
@@ -1082,8 +1255,13 @@ wrap_window_delegate! {
             }
             crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("账号备份 · 邮箱 / 本地导出")));
+            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
-            window.center_window(Some(&Size { width: 780, height: 720 }));
+            ui_kit::settle_surfaces();
+            let hwnd = window.window_handle().0 as isize;
+            *self.hwnd.borrow_mut() = hwnd;
+            ui_kit::track_dialog_window(hwnd);
+            window.center_window(Some(&Size { width: 840, height: 800 }));
             BACKUP_UI.with(|cell| {
                 if let Some(ui) = cell.borrow().as_ref() {
                     ui.email.request_focus();
@@ -1095,6 +1273,10 @@ wrap_window_delegate! {
             dbg_ui!("[rmb-backup-ui] window created");
         }
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            let hwnd = *self.hwnd.borrow();
+            ui_kit::untrack_dialog_window(hwnd);
+            ui_kit::clear_dialog_hover();
+            ui_kit::clear_backgrounds();
             BACKUP_UI.with(|cell| {
                 cell.borrow_mut().take();
             });

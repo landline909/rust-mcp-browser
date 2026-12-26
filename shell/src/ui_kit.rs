@@ -63,9 +63,9 @@ pub(crate) fn track_dialog_window(hwnd: isize) {
 /// (`DWMWA_USE_IMMERSIVE_DARK_MODE` = 20 on current Windows, 19 on early 1809/1909 builds).
 /// The title bar is drawn by Windows, not by CEF, so `--force-dark-mode` does not reach it.
 /// No-op in light mode or when DWM refuses the attribute (the caption simply stays light).
-/// Also opts the HWND into uxtheme's dark classic-control theme (scrollbars) and the
-/// dark-mode app policy — both undocumented but stable since Windows 10 1903 and no-ops
-/// when the ordinals are missing.
+/// Also opts the HWND into uxtheme's `AllowDarkModeForWindow` (ordinal 133) so native
+/// Win32 children inherit the dark shell; the app-wide policy is set by
+/// `enable_dark_controls_early`. Both are no-ops when the ordinal is missing.
 #[cfg(windows)]
 pub(crate) fn apply_dark_title_bar(hwnd: isize) {
     if !ui_theme::is_dark() {
@@ -87,7 +87,7 @@ pub(crate) fn apply_dark_title_bar(hwnd: isize) {
     if hr != 0 {
         unsafe { DwmSetWindowAttribute(hwnd, 19, pv, cb) };
     }
-    unsafe { dark_classic_controls(hwnd) };
+    unsafe { allow_dark_mode_for_window(hwnd) };
 }
 
 /// Process-wide half of uxtheme's dark-mode app policy: call once in `main()` before any
@@ -117,26 +117,25 @@ pub(crate) fn enable_dark_controls_early() {
     }
 }
 
-/// Per-window half: `AllowDarkModeForWindow` (ordinal 133) and the `DarkMode_Explorer`
-/// control theme, so classic Win32 children (scrollbar) follow the dark shell.
+/// Per-window half: `AllowDarkModeForWindow` (ordinal 133) so native Win32 children follow
+/// the dark shell.
+///
+/// Deliberately does NOT call `SetWindowTheme(hwnd, "DarkMode_Explorer", null)` on our CEF
+/// top-level windows: in dark mode that theme switch makes CEF Views' `ScrollView` lay its
+/// content view out at the 6x6 minimum (list rows collapse / window looks empty) in the
+/// history and backup windows. Verified 2026-12-26 by bisecting the two uxtheme calls.
 #[cfg(windows)]
-unsafe fn dark_classic_controls(hwnd: isize) {
+unsafe fn allow_dark_mode_for_window(hwnd: isize) {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    #[link(name = "uxtheme")]
-    extern "system" {
-        fn SetWindowTheme(hwnd: isize, pszsubappname: *const u16, pszsubidlist: *const u16) -> i32;
-    }
     let name: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
     let h = LoadLibraryW(name.as_ptr());
-    if !h.is_null() {
-        if let Some(p) = GetProcAddress(h, 133 as *const u8) {
-            let allow_dark_mode_for_window: unsafe extern "system" fn(isize, i32) -> i32 =
-                std::mem::transmute(p);
-            allow_dark_mode_for_window(hwnd, 1);
-        }
+    if h.is_null() {
+        return;
     }
-    let theme: Vec<u16> = "DarkMode_Explorer\0".encode_utf16().collect();
-    SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+    if let Some(p) = GetProcAddress(h, 133 as *const u8) {
+        let allow: unsafe extern "system" fn(isize, i32) -> i32 = std::mem::transmute(p);
+        allow(hwnd, 1);
+    }
 }
 
 #[cfg(not(windows))]
