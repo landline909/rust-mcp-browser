@@ -2,8 +2,10 @@
 """rmb-browser: unified CLI for scripts and agents to drive RMB Browser (rmb-shell).
 
 Wraps rmb-shell's loopback control port (POST /control/open) and CDP port so an agent never
-pops a visible window by accident: `ensure` reuses a running rmb-shell or launches a
-long-lived hidden one (`--hidden`), and `open` opens a URL in that instance.
+pops a visible window by accident: `ensure` reuses the agent instance started by this CLI
+(recorded in the state file) or launches a long-lived hidden one (`--hidden`), and `open`
+opens a URL in that instance. It never auto-attaches to the user's own 9222 instance; pass
+RMB_CDP_PROBE_PORTS / --cdp-port only when you mean to reuse another rmb-shell.
 
 Python 3.8+, standard library only, no third-party dependencies.
 """
@@ -127,17 +129,20 @@ def control_state(port):
 
 
 def probe_rmb_port(cdp_port):
-    """Return the control port when `cdp_port` is an rmb-shell, else None."""
+    """Return the control port when `cdp_port` is an rmb-shell, else None.
+
+    The control port must be the paired `cdp_port + 1` (the CLI / MCP server always launch
+    rmb-shell on a consecutive port pair). Do not fall back to the default 9223 for other
+    CDP ports: a foreign Chrome on 9384 plus a user rmb-shell on 9223 would otherwise look
+    like one rmb-shell, and `open` would send the URL to the user's visible window.
+    """
+    if cdp_port <= 0 or cdp_port >= 65535:
+        return None
     if not cdp_version_ok(cdp_port):
         return None
-    candidates = []
-    if cdp_port < 65535:
-        candidates.append(cdp_port + 1)
-    if cdp_port != DEFAULT_CDP_PORT:
-        candidates.append(DEFAULT_CONTROL_PORT)
-    for ctl in candidates:
-        if control_state(ctl) is not None:
-            return ctl
+    ctl = cdp_port + 1
+    if control_state(ctl) is not None:
+        return ctl
     return None
 
 
@@ -153,7 +158,10 @@ def probe_ports():
             if 1 <= p <= 65535 and p not in ports:
                 ports.append(p)
     if not ports:
-        return [DEFAULT_CDP_PORT]
+        # No explicit probe list: never probe 9222 by default — that is the user's own
+        # browser and attaching to it would open tabs in their visible window. `discover`
+        # still checks the port recorded in this CLI's state file.
+        return []
     return ports
 
 
@@ -444,7 +452,8 @@ def do_ensure(exe_arg, cdp_port_arg, show):
                 "exe": found["exe"],
                 "user_data_dir": data_dir,
             }
-        start = probe_ports()[0]
+        probe_list = probe_ports()
+        start = probe_list[0] if probe_list else DEFAULT_CDP_PORT
         cdp = pick_free_pair(start)
         if cdp is None:
             raise CliError("no free localhost port pair (CDP / CDP+1) starting at %d" % start)
@@ -530,7 +539,11 @@ def cmd_status(args):
         print("exe: %s" % (info["exe"] if info["exe"] else "-"))
     else:
         print("running: no")
-        print("probed cdp ports: %s" % ", ".join(str(p) for p in probe_ports()))
+        ports = probe_ports()
+        if ports:
+            print("probed cdp ports: %s" % ", ".join(str(p) for p in ports))
+        else:
+            print("probed cdp ports: (none; set RMB_CDP_PROBE_PORTS to probe external instances)")
     return 0
 
 
@@ -658,11 +671,14 @@ def build_parser():
         prog="rmb-browser.py",
         description=(
             "Unified CLI for agents/scripts to drive RMB Browser (rmb-shell) without popping "
-            "a visible window. `ensure` reuses a running rmb-shell or starts a long-lived "
-            "hidden one; `open` opens a URL in that instance over the loopback control port."
+            "a visible window. `ensure` reuses the agent instance recorded in its state file "
+            "(or a port given via RMB_CDP_PROBE_PORTS / --cdp-port) or starts a long-lived "
+            "hidden one; `open` opens a URL in that instance over the loopback control port. "
+            "It never auto-attaches to the user's own 9222 instance."
         ),
         epilog=(
-            "environment: RMB_CDP_PROBE_PORTS (default 9222), RMB_SHELL_EXE / RMB_SHELL_PATH, "
+            "environment: RMB_CDP_PROBE_PORTS (optional extra CDP ports to reuse, e.g. 9345; "
+            "the default 9222 user instance is not probed), RMB_SHELL_EXE / RMB_SHELL_PATH, "
             "RMB_AGENT_DATA_DIR (default %LOCALAPPDATA%\\RMB Browser\\agent-data on Windows, "
             "~/.local/share/rmb-browser/agent-data elsewhere). "
             "The CLI never passes --show unless you do; a hidden instance never pops a window."
@@ -670,13 +686,13 @@ def build_parser():
     )
     sub = parser.add_subparsers(dest="command")
 
-    p_status = sub.add_parser("status", help="report whether a running rmb-shell was found")
+    p_status = sub.add_parser("status", help="report the agent-managed rmb-shell instance")
     p_status.add_argument("--json", action="store_true", help="print JSON")
     p_status.set_defaults(func=cmd_status)
 
     p_ensure = sub.add_parser(
         "ensure",
-        help="reuse a running rmb-shell or start one (hidden unless --show)",
+        help="reuse the agent instance or start a hidden one (visible only with --show)",
     )
     p_ensure.add_argument(
         "--show", action="store_true", help="start a visible window (only when launching)"
