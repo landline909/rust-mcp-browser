@@ -1,9 +1,9 @@
 {
-  "version": "0.7.20",
-  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.20.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.20.exe",
-  "sha256": "c3b8e3095806d922684f2d24296bf11d202e6a3922d1671034319f885a1ea81d",
-  "size": 150333793,
+  "version": "0.7.21",
+  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.21.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.21.exe",
+  "sha256": "5d551b13a6c2b6d3f3ef9416793b77b372378a0a19f96a82e0b6cdcdd2d3ff8d",
+  "size": 152678677,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 取消 hidden 模式：AI 调用（MCP / CLI / 自动化）不再隐藏窗口，改为可见窗口；rmb-shell 只有显式 --hidden 或 RMB_HIDDEN=1 才隐藏。\n- 像 ego 一样新建任务空间：browser_task action=start title=<任务名> 会新建并激活同名空间，之后 AI 打开的标签都在这个空间里，不混进用户当前空间；新增 /control/space 与 /control/open?space=，空间可在标签栏查看和切换。\n- 清掉 Chromium 两个提示：启动时自动抑制「要恢复页面吗？Chromium 未正确关闭」气泡和顶部「您使用的是不受支持的命令行标记：--no-sandbox」黄条，并重置崩溃标记。\n- 安装完成页新增 3 步引导：完全退出并重新打开 WorkBuddy、Claude Code、Cursor、Codex、Windsurf、Cline、Cherry Studio 等 → 打开「连接器」右上角「自定义连接器」→ 找到 rmb-browser 点「信任」。\n- 含 0.7.19 及以前全部更新（密码库窗口全中文化、右键菜单中文、不强制 http→https、在线客服二维码等）。"
+  "notes": "更新内容：\n- 修复严重缺口：安装包首次真正包含 AI 连接器（MCP 服务端）rust-mcp-browser.exe，与 rmb-shell.exe 同级；干净电脑只装本安装包即可用 AI 连接器，不再依赖开发机仓库产物。\n- 安装时自动写入 WorkBuddy 连接器配置：把 rmb-browser 合并进 %USERPROFILE%\\.workbuddy\\mcp.json（保留其它连接器；改前自动备份；坏 JSON 不覆盖）；也可手动运行安装目录 rmb-shell.exe --write-mcp-config。\n- 完成页给出真实步骤：完全退出并重开 WorkBuddy 等 AI 工具 → 连接器 → 自定义连接器 → rmb-browser 点信任；若没看到可手动运行 --write-mcp-config。\n- MCP 服务端优先使用与自己同目录的 rmb-shell.exe（安装目录布局），并新增 rust-mcp-browser.exe --version。\n- 含 0.7.20 全部更新（可见窗口 AI 调用、ego 式任务空间 /control/space、清理崩溃恢复气泡与 no-sandbox 提示）。"
 }
