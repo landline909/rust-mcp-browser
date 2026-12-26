@@ -587,6 +587,10 @@ impl ServerHandler for BrowserServer {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
+        println!("rust-mcp-browser {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     eprintln!(
         "rust-mcp-browser {} | profile: {}",
         env!("CARGO_PKG_VERSION"),

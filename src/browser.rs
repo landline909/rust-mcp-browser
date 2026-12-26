@@ -1266,34 +1266,49 @@ fn is_rmb_shell_name(p: &Path) -> bool {
 }
 
 /// Locate `rmb-shell.exe`: explicit `RMB_SHELL_PATH`, `RMB_BROWSER_PATH` when it names
-/// rmb-shell, Cargo/dev build outputs, or the installed RMB Browser. Among existing
-/// non-explicit candidates the newest file wins (a fresh dev build over an older install,
-/// and vice versa once the installed app is updated).
+/// rmb-shell, the installed sibling (same folder as this MCP exe), then Cargo/dev build
+/// outputs and the installed RMB Browser. The sibling wins whenever it exists so an
+/// installed pair is never hijacked by a newer/older build elsewhere (0.7.21); fallback
+/// candidates still pick the newest file.
 fn find_rmb_shell() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("RMB_SHELL_PATH") {
-        let raw = p.trim();
-        if !raw.is_empty() {
-            let pb = PathBuf::from(raw);
-            if pb.is_file() {
-                return Some(pb);
-            }
-            eprintln!(
-                "[rust-mcp-browser] warn: RMB_SHELL_PATH does not point to a file: {}",
-                pb.display()
-            );
+    let exe = std::env::current_exe().ok();
+    let shell_env = std::env::var("RMB_SHELL_PATH").ok();
+    let browser_env = std::env::var("RMB_BROWSER_PATH").ok();
+    resolve_rmb_shell(exe.as_deref(), shell_env.as_deref(), browser_env.as_deref())
+}
+
+fn resolve_rmb_shell(
+    mcp_exe: Option<&Path>,
+    shell_env: Option<&str>,
+    browser_env: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(p) = shell_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
         }
+        eprintln!(
+            "[rust-mcp-browser] warn: RMB_SHELL_PATH does not point to a file: {}",
+            pb.display()
+        );
     }
-    if let Ok(p) = std::env::var("RMB_BROWSER_PATH") {
-        let raw = p.trim();
-        if !raw.is_empty() {
-            let pb = PathBuf::from(raw);
-            if pb.is_file() && is_rmb_shell_name(&pb) {
-                return Some(pb);
-            }
-            // Explicit RMB_BROWSER_PATH that is not a usable rmb-shell (another browser, or a
-            // missing path): skip shell auto-discovery so the caller uses that browser or falls
-            // back to a headless system Chromium as instructed.
-            return None;
+    if let Some(p) = browser_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() && is_rmb_shell_name(&pb) {
+            return Some(pb);
+        }
+        // Explicit RMB_BROWSER_PATH that is not a usable rmb-shell (another browser, or a
+        // missing path): skip shell auto-discovery so the caller uses that browser or falls
+        // back to a headless system Chromium as instructed.
+        return None;
+    }
+    // Installed layout (0.7.21): rust-mcp-browser.exe and rmb-shell.exe are copied into
+    // the same folder by the setup exe. Use that sibling directly instead of racing it
+    // against dev-build candidates by file mtime.
+    if let Some(dir) = mcp_exe.and_then(|p| p.parent()) {
+        let sibling = dir.join("rmb-shell.exe");
+        if sibling.is_file() {
+            return Some(sibling);
         }
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -1312,7 +1327,7 @@ fn find_rmb_shell() -> Option<PathBuf> {
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = mcp_exe {
         let mut dir = exe.parent().map(|p| p.to_path_buf());
         for _ in 0..5 {
             let Some(d) = dir else { break };
@@ -2654,5 +2669,109 @@ impl BrowserSession {
                 let _ = b.close().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    struct TempTree {
+        path: PathBuf,
+    }
+
+    impl TempTree {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "rmb-findshell-{tag}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn touch(path: &Path, mtime: SystemTime) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let f = fs::File::create(path).unwrap();
+        f.set_modified(mtime).unwrap();
+    }
+
+    #[test]
+    fn sibling_shell_next_to_mcp_exe_wins_over_newer_candidates() {
+        let tree = TempTree::new("sibling");
+        let install = tree.path.join("install");
+        let mcp = install.join("rust-mcp-browser.exe");
+        let sibling = install.join("rmb-shell.exe");
+        touch(&mcp, UNIX_EPOCH + Duration::from_secs(1_000));
+        touch(&sibling, UNIX_EPOCH + Duration::from_secs(1_000));
+        // A would-be fallback candidate with a far newer mtime must not win.
+        let newer = tree
+            .path
+            .join("target")
+            .join("x86_64-pc-windows-msvc")
+            .join("release")
+            .join("rmb-shell.exe");
+        touch(&newer, UNIX_EPOCH + Duration::from_secs(10_000_000_000));
+        assert_eq!(
+            resolve_rmb_shell(Some(&mcp), None, None),
+            Some(sibling),
+            "installed sibling must win over newer dev-build candidates"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_existing_candidates_when_no_sibling() {
+        let tree = TempTree::new("fallback");
+        let install = tree.path.join("install");
+        let mcp = install.join("rust-mcp-browser.exe");
+        touch(&mcp, UNIX_EPOCH + Duration::from_secs(1_000));
+        // Ancestor candidate: <tree>/rmb-shell.exe
+        let fallback = tree.path.join("rmb-shell.exe");
+        touch(&fallback, UNIX_EPOCH + Duration::from_secs(10_000_000_000));
+        assert_eq!(
+            resolve_rmb_shell(Some(&mcp), None, None),
+            Some(fallback.clone())
+        );
+    }
+
+    #[test]
+    fn explicit_env_overrides_sibling_and_non_shell_browser_env_skips_discovery() {
+        let tree = TempTree::new("env");
+        let install = tree.path.join("install");
+        let mcp = install.join("rust-mcp-browser.exe");
+        let sibling = install.join("rmb-shell.exe");
+        touch(&mcp, UNIX_EPOCH + Duration::from_secs(1_000));
+        touch(&sibling, UNIX_EPOCH + Duration::from_secs(1_000));
+
+        let explicit = tree.path.join("custom").join("rmb-shell.exe");
+        touch(&explicit, UNIX_EPOCH + Duration::from_secs(2_000));
+        assert_eq!(
+            resolve_rmb_shell(Some(&mcp), explicit.to_str(), None),
+            Some(explicit.clone())
+        );
+
+        let named = tree.path.join("other").join("rmb-shell.exe");
+        touch(&named, UNIX_EPOCH + Duration::from_secs(2_000));
+        assert_eq!(
+            resolve_rmb_shell(Some(&mcp), None, named.to_str()),
+            Some(named)
+        );
+
+        let chrome = tree.path.join("chrome.exe");
+        touch(&chrome, UNIX_EPOCH + Duration::from_secs(2_000));
+        assert_eq!(resolve_rmb_shell(Some(&mcp), None, chrome.to_str()), None);
     }
 }

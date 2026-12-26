@@ -2,10 +2,17 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-## 当前状态（0.7.20：取消 hidden 模式——AI 调用改为可见窗口 + ego 式任务空间（TaskSpace），并为安装完成页补上「重启 WorkBuddy → 连接器 → 自定义连接器 → 点信任 rmb-browser」引导；含 0.7.19 密码库窗口全中文化、0.7.18 右键菜单全中文 + 不强制 http→https + 下载页微信客服二维码 + 撤 IP 入口、0.7.17 公网 HTTPS 更新源）
+## 当前状态（0.7.21：安装包终于包含 MCP 服务端 `rust-mcp-browser.exe` + 离线 `ocr/`，安装时一键写入 WorkBuddy `mcp.json`，壳与 MCP 同目录优先；含 0.7.20 取消 hidden 模式 + 任务空间 + 完成页引导、0.7.19 密码库中文化、0.7.18 右键菜单中文等）
 
 RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-browser`**，定位「无广告 · 无捆绑推荐 · 默认本地」。
 
+- **安装包补齐 MCP 服务端 + 一键连接器 + 干净环境可证（0.7.21，P0 修复）**：
+  - **安装包组成件**：`RMB-Browser-Setup-0.7.21.exe` 装齐 `rmb-shell.exe`（外壳）+ `rust-mcp-browser.exe`（MCP 服务端，与壳装在同一个目录）+ `ocr/`（离线取字 RapidOCR-json + 模型）+ CEF runtime（`libcef.dll`、`.pak`、`locales/` 等）+ 许可证文件。此前 0.2.0–0.7.20 的安装包从未包含 `rust-mcp-browser.exe`（`build-installer.sh` 只拷壳与 CEF），开发机上能用只是因为旧 `mcp.json` 指向仓库构建产物。
+  - **打包**：`installer/build-installer.sh` 从 `$REL_DIR` / `$MCP_REL_DIR`（默认同 `$REL_DIR`）拷贝 `rust-mcp-browser.exe` 到 `$PAYLOAD`，缺该 exe 立刻报错退出，并打印 `rmb-shell.exe` 与 `rust-mcp-browser.exe` 的 size / sha256 供验收对账。
+  - **安装时自动写连接器**：NSIS 主段末尾执行 `rmb-shell.exe --write-mcp-config`（静默 `/S` 与交互安装都执行，失败不影响安装）。逻辑：目标 `%USERPROFILE%\.workbuddy\mcp.json`（其它平台 `$HOME/.workbuddy/mcp.json`）；无 `.workbuddy` 目录则打印 `WorkBuddy not found; skip` 直接退出 0（不建目录、不阻塞安装，`--force` 才创建）；无 `mcp.json` 则新建；已有则只把 `mcpServers.rmb-browser.command` 设为当前壳同目录的 `rust-mcp-browser.exe` 绝对路径，保留其它 server、未知顶层字段以及该条目其它字段（env/args…）；改前备份 `mcp.json.bak-rmb-<YYYYMMDD-HHMMSS>`，临时文件 + rename 原子写，重跑幂等（内容已对不写、不产生多余备份），坏 JSON / 结构不符绝不覆盖并明确报错返回非 0。
+  - **壳新增 CLI**：`rmb-shell.exe --write-mcp-config [--force]`（手动重跑）、`--version`、`--help`，都在 CEF 启动前处理（不开窗口、不碰浏览器 profile）。完成页改为真实情况：安装包已含 `rmb-browser` 连接器并已尝试写配置，3 步为「完全退出并重新打开 AI 工具 → 连接器 → 自定义连接器 → 找到 `rmb-browser` 点信任」；看不到时在安装目录运行 `rmb-shell.exe --write-mcp-config` 后重启。升级前先完全退出 WorkBuddy 等 AI 工具（MCP 进程由 AI 工具拉起，安装器不会也不会去杀它）。
+  - **壳/MCP/OCR 同目录优先**：MCP 的 `find_rmb_shell()` 在显式 `RMB_SHELL_PATH` / `RMB_BROWSER_PATH` 之后，优先采用与当前 `rust-mcp-browser.exe` 同目录的 `rmb-shell.exe`（安装布局），同目录不存在才回退原有开发构建候选（按最新修改时间挑）；`browser_ocr` 也从 MCP 同目录的 `ocr/` 定位（`RMB_OCR_ENGINE` → MCP 同目录/上级 `ocr/` → `%LOCALAPPDATA%\Programs\RMB Browser\ocr`）。
+  - **版本锚**：`shell/Cargo.toml`、`shell/Cargo.lock`、`shell/rmb.rc`、`installer/rmb-browser.nsi`、`installer/build-installer.sh` 五处 + 根 `Cargo.toml` / `Cargo.lock` 同步 `0.7.21`；MCP 新增 `--version` 输出 `rust-mcp-browser 0.7.21`。
 - **取消 hidden 模式 + AI 任务空间 + 清掉 Chromium 提示（0.7.20）**：
   - **AI 调用不再隐藏**：`rmb-shell` 只有显式 `--hidden` 或 `RMB_HIDDEN=1` 才隐藏（`--show` / `RMB_SHOW_WINDOW=1` 优先）；MCP `ensure_started` 附着或拉起都是可见窗口（去掉 `--hidden` 和隐藏专用参数，`RMB_HEADLESS=1` 才无头回退）。
   - **ego 式任务空间**：MCP 新增 / 重写 `browser_task`——`action=start title=<任务名>` 先确保可见实例，再 `POST /control/space?op=new&title=…` 新建并激活同名空间，之后 AI 开的标签都带 `&space=<id>` 落在这个空间（点 `browser_task end` 结束任务条）；附着已有 `rmb-shell` 时不再把用户当前标签吸进 AI 标签列表。壳新增 `/control/space`（`op=new|rename|use`）与 `/control/open?space=<id>`，CLI `rmb-browser.py` 同步改为可见启动、`--title` 新建任务空间并在其中开标签。
@@ -68,8 +75,8 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 > **无广告 · 无捆绑推荐 · 默认本地**：没有广告位、没有捆绑推荐、没有账号绑定；书签、空间、历史记录、密码库默认只存在你自己的电脑上。**唯一会把数据发到本机之外的出口**是你在「账号备份」里主动点击「发送到我的邮箱」时——备份 CSV 会经自建邮件中继 `rmb-mail` 发到你已验证的邮箱；「一键导出到本地」、导入、浏览都不经过它。
 
-1. **安装**：打开下载页 `https://rmb.supay.tech/rmb/`，或直接双击 `RMB-Browser-Setup-0.7.19.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。旧版本在应用内点「是」升级（或点工具栏最右「检查更新」/ 标签栏 `▾` 菜单 → `⟳ 检查更新…`），书签 / 空间 / 历史 / 密码都保留。首次双击若弹出「Windows 已保护你的电脑」（SmartScreen 拦截未签名程序），点「更多信息」→「仍要运行」即可；从浏览器下载若提示不常见，在下载列表里选「保留」。
-2. **接入 WorkBuddy**：完全退出并重新启动 WorkBuddy → 打开「连接器」→「自定义连接器」→ 在 `rmb-browser` 旁点「信任」即可。对应 `~/.workbuddy/mcp.json` 里的 `"rmb-browser": {"command": "…\\rust-mcp-browser.exe"}`（见下方「接入 MCP 客户端」）。
+1. **安装**：打开下载页 `https://rmb.supay.tech/rmb/`，或直接双击 `RMB-Browser-Setup-0.7.21.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。安装包已包含外壳 `rmb-shell.exe`、MCP 服务端 `rust-mcp-browser.exe`（与外壳同目录）和离线 `ocr/`，安装时自动运行 `rmb-shell.exe --write-mcp-config` 尝试把 `rmb-browser` 写入 `%USERPROFILE%\.workbuddy\mcp.json`（检测到 WorkBuddy 时）。旧版本在应用内点「是」升级（或点工具栏最右「检查更新」/ 标签栏 `▾` 菜单 → `⟳ 检查更新…`），书签 / 空间 / 历史 / 密码都保留；**升级前请先完全退出 WorkBuddy 等 AI 工具**（MCP 进程由 AI 工具拉起）。首次双击若弹出「Windows 已保护你的电脑」（SmartScreen 拦截未签名程序），点「更多信息」→「仍要运行」即可；从浏览器下载若提示不常见，在下载列表里选「保留」。
+2. **接入 WorkBuddy**：完全退出并重新启动 WorkBuddy → 打开「连接器」→「自定义连接器」→ 在 `rmb-browser` 旁点「信任」即可。安装器通常已写好 `%USERPROFILE%\.workbuddy\mcp.json` 里的 `"rmb-browser": {"command": "…\\rust-mcp-browser.exe"}`；若列表里没有 `rmb-browser`，在安装目录（`%LOCALAPPDATA%\Programs\RMB Browser`）运行 `rmb-shell.exe --write-mcp-config` 后重启 AI 工具（见下方「接入 MCP 客户端」）。
 3. **自动导入收藏和账号密码（内置，0.3.0 起）**：装好第一次打开 RMB 浏览器时，会自动在本机读取 Edge / Chrome / 360 极速 / 360 安全 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹和已保存密码：收藏夹按来源浏览器名归到独立文件夹（如 `360极速浏览器`）出现在书签栏（Edge 的仍按原目录结构同步为 `360收藏夹` / `观客来` 等），密码进加密密码库。也可以手动触发：① 点书签栏 `✎ 管理收藏夹` → 窗口顶部 `⇣ 导入其它浏览器`；② 点工具栏 `🔑` 打开密码库 → 顶部 `导入`；③ 在 WorkBuddy 里直接让 AI 调 `browser_import`。全程只在本机完成、不上传。Edge / Chrome 的 `v20`（App-Bound）加密密码第三方无法离线解密，导入报告会提示数量——在浏览器「设置 → 密码 → 导出密码」存成 CSV 放进下载目录（`%USERPROFILE%\Downloads`）后再点一次导入即可自动读入。
 4. **账号备份（0.4.0 起，邮箱验证 + 一键导出本地）**：点工具栏 `🔑` 打开密码库 → 表头 `Backup`（或点书签栏 `✎ 管理收藏夹` → 表头 `备份账号`）打开「账号备份 · 邮箱 / 本地导出」窗口。窗口顶部列出可备份条目（`文件夹 · 标题 · 账号 · ••••••`，不显示明文密码）。① **验证邮箱**：填邮箱 → `发送验证码` → 填 6 位验证码 → `验证邮箱`（验证后 30 天内有效；未验证不能发邮件）；② **导出**：`发送到我的邮箱` 把备份 CSV 作为附件发到已验证邮箱；`一键导出到本地` 把同一份 CSV 写进下载文件夹（同名不覆盖，自动加 `-2`、`-3`…），可直接用 Excel / WPS 打开；③ **会员方案**：`¥1 / 年`、`¥9.9 / 终身（推荐）` 均为一次性付费、不自动续费；内测期间免费，点一下只记下选择，不扣款，全部功能照常可用。
 5. **日常使用**：地址栏输入网址或搜索词回车；`Ctrl+L` 地址栏、`Ctrl+T` 新标签、`Ctrl+D` / `☆` 收藏、`🔑` 打开密码库、`Ctrl+Shift+A` 打开历史与搜索面板；点工具栏最右「检查更新」，或标签栏 `+` 右侧的 `▾` 菜单 → `⟳ 检查更新…`，可手动检查新版本。
@@ -156,7 +163,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 | 变量 | 说明 |
 |---|---|
 | `RMB_BROWSER_PATH` | 回退浏览器可执行文件；不设（或不是 `rmb-shell`）时自动找系统 Edge / Chrome / Chromium（以无头运行）；显式指向 `rmb-shell.exe` 时等同 `RMB_SHELL_PATH` |
-| `RMB_SHELL_PATH` | 指定 `rmb-shell.exe` 的路径（优先于自动探测：开发构建产物、`%LOCALAPPDATA%\Programs\RMB Browser\rmb-shell.exe`、`Program Files\RMB Browser\`；多个候选取最新修改的一个） |
+| `RMB_SHELL_PATH` | 指定 `rmb-shell.exe` 的路径（优先于自动探测：与 `rust-mcp-browser.exe` 同目录的安装布局优先，其次开发构建产物、`%LOCALAPPDATA%\Programs\RMB Browser\rmb-shell.exe`、`Program Files\RMB Browser\`；同目录没有时才从回退候选取最新修改的一个） |
 | `RMB_CDP_PROBE_PORTS` | 静默自动附着 / 启动 `rmb-shell` 时探测的 CDP 端口（逗号分隔，默认 `9222`；每个 CDP 端口的控制口取 `端口+1`） |
 | `RMB_SHOW_WINDOW` | `1` 强制可见（等价于 `--show`，覆盖 `--hidden` / `RMB_HIDDEN`）；0.7.20 起默认已可见，可不设 |
 | `RMB_HIDDEN` | `1` 等价于给独立启动的 `rmb-shell` 传 `--hidden`（仅调试；AI/MCP 不再使用，`--show` / `RMB_SHOW_WINDOW=1` 优先） |
@@ -263,7 +270,7 @@ cargo build --release
 
 服务走 stdio（`rmcp`，MCP 协议 2025-11-25），stdout 只输出 JSON-RPC，日志全部走 stderr。回退的 Edge/Chrome 可设 `RMB_HEADLESS=1` 走无头（`rmb-shell` 始终可见）。
 
-**WorkBuddy 的入口**是「连接器 → 自定义连接器」：在 `%USERPROFILE%\.workbuddy\mcp.json` 的 `mcpServers` 里加一项 `"rmb-browser": { "command": "<…>\\rust-mcp-browser.exe" }`，重启 WorkBuddy 后在「连接器 → 自定义连接器」里给 `rmb-browser` 点「信任」，接下来就可以直接让 AI 操作 RMB 浏览器（导入书签 / 密码、填表、截图等）。
+**WorkBuddy 的入口**是「连接器 → 自定义连接器」：0.7.21 安装器会自动在 `%USERPROFILE%\.workbuddy\mcp.json` 的 `mcpServers` 里写入 `"rmb-browser": { "command": "C:\\…\\Programs\\RMB Browser\\rust-mcp-browser.exe" }`（保留其它条目；没有 `.workbuddy` 时跳过并打印 `WorkBuddy not found; skip`）。手动/修复可在安装目录运行 `rmb-shell.exe --write-mcp-config`（加 `--force` 可在没有 `.workbuddy` 时创建目录）；坏 JSON 不会覆盖，会报错退出非 0。重启 WorkBuddy 后在「连接器 → 自定义连接器」里给 `rmb-browser` 点「信任」，接下来就可以直接让 AI 操作 RMB 浏览器（导入书签 / 密码、填表、截图等）。
 
 ## 冒烟测试
 

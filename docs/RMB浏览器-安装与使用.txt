@@ -1,4 +1,4 @@
-﻿RMB 浏览器 · 安装与使用（0.7.20）
+﻿RMB 浏览器 · 安装与使用（0.7.21）
 ================================
 
 这份说明给不写代码的人看：怎么装、Windows 拦住时点什么、装好怎么用。
@@ -7,9 +7,9 @@
 
 一、安装包从哪来
 ----------------
-- 共享盘：Z://AI工具推荐//rmb浏览器//RMB-Browser-Setup-0.7.20.exe
+- 共享盘：Z://AI工具推荐//rmb浏览器//RMB-Browser-Setup-0.7.21.exe
 - 下载页：https://rmb.supay.tech/rmb/
-- 直链：  https://rmb.supay.tech/RMB-Browser-Setup-0.7.20.exe
+- 直链：  https://rmb.supay.tech/RMB-Browser-Setup-0.7.21.exe
 - 在线客服：下载页 https://rmb.supay.tech/rmb/ 的「在线客服」或 https://rmb.supay.tech/rmb/kf.html 扫码加微信客服（汇享数科客服），回复人工。
 
 文件名里的版本号越大越新，装最新那个即可。已装过旧版可直接装新版覆盖，书签、空间、历史、密码都保留。
@@ -17,7 +17,7 @@
 
 二、怎么装（Windows）
 --------------------
-1. 双击 RMB-Browser-Setup-0.7.20.exe。
+1. 双击 RMB-Browser-Setup-0.7.21.exe。
 2. 如果 Windows 弹出蓝框「Windows 已保护你的电脑」
    （提示 Microsoft Defender SmartScreen 已阻止无法识别的应用启动）：
    - 这是 Windows 对还没有代码签名证书的新程序的例行提醒，不是报毒。
@@ -34,6 +34,11 @@
    ② 打开「连接器」→ 右上角「自定义连接器」；
    ③ 找到 rmb-browser，点「信任」。
    不重启 AI 工具的话，它还会按旧配置启动，用不上新装的浏览器。
+   本安装包含 AI 连接器（安装目录里有 rmb-shell.exe、rust-mcp-browser.exe 和 ocr/），
+   安装时已自动尝试把 rmb-browser 写进 WorkBuddy 的配置；若连接器里没看到 rmb-browser，
+   在安装目录（%LOCALAPPDATA%\Programs\RMB Browser）运行
+   rmb-shell.exe --write-mcp-config，然后重启 AI 工具。
+   升级安装前请先完全退出 WorkBuddy 等 AI 工具，再运行新安装包。
 7. 装完双击桌面图标或开始菜单里的 RMB Browser 打开。第一次打开如果慢一两秒，正常。
 
 

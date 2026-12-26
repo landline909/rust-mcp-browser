@@ -19,7 +19,8 @@ RequestExecutionLevel user
 !define APP_NAME      "RMB Browser"
 !define APP_ID        "RMBBrowser"
 !define APP_EXE       "rmb-shell.exe"
-!define APP_VER       "0.7.20"
+!define MCP_EXE       "rust-mcp-browser.exe"
+!define APP_VER       "0.7.21"
 !define APP_PUBLISHER "RMB"
 !define APP_URL       "https://www.bing.com/"
 !define APP_ARGS      "--url=${APP_URL} --disable-gpu"
@@ -44,7 +45,7 @@ BrandingText "${APP_NAME} ${APP_VER}"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
-VIProductVersion "0.7.20.0"
+VIProductVersion "0.7.21.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VER}"
@@ -58,7 +59,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "${APP_PUBLISHER}"
 !define MUI_WELCOMEPAGE_TITLE "安装 ${APP_NAME} ${APP_VER}"
 !define MUI_WELCOMEPAGE_TEXT "这是一个自带 Chromium 内核的桌面浏览器：$\r$\n$\r$\n· 左上角按钮一键切换 正常 / 无痕浏览$\r$\n· 历史记录 + 搜索面板（Ctrl+Shift+A）$\r$\n· 多空间（Space）+ 360 风格收藏夹$\r$\n$\r$\n装到当前用户目录，不需要管理员权限。$\r$\n点击「下一步」继续。"
 !define MUI_FINISHPAGE_TITLE "${APP_NAME} 已安装完成"
-!define MUI_FINISHPAGE_TEXT "${APP_NAME} 已装好，桌面和开始菜单都有快捷方式。$\r$\n要让 AI 用上它，请按顺序做 3 步：$\r$\n1. 完全退出并重新打开 WorkBuddy、Claude Code、Cursor、Codex、Windsurf、Cline、Cherry Studio 等$\r$\n2. 打开「连接器」→ 右上角「自定义连接器」$\r$\n3. 找到 rmb-browser，点「信任」$\r$\n不重启的话，它仍按旧配置运行，用不上新版本。"
+!define MUI_FINISHPAGE_TEXT "${APP_NAME} 已装好，桌面和开始菜单都有快捷方式。$\r$\n本安装包已包含 AI 连接器 rmb-browser（含 ${MCP_EXE} 与离线 OCR），并已尝试写入 WorkBuddy 配置（检测到 WorkBuddy 时）。$\r$\n要让 AI 用上它，请按顺序做 3 步：$\r$\n1. 完全退出并重新打开 WorkBuddy、Claude Code、Cursor、Codex、Windsurf、Cline、Cherry Studio 等（升级前也请先完全退出这些 AI 工具）$\r$\n2. 打开「连接器」→ 右上角「自定义连接器」$\r$\n3. 找到 rmb-browser，点「信任」$\r$\n若没看到 rmb-browser：在安装目录运行 rmb-shell.exe --write-mcp-config 后重启 AI 工具。"
 !define MUI_FINISHPAGE_LINK "访问 Bing"
 !define MUI_FINISHPAGE_LINK_LOCATION "${APP_URL}"
 
@@ -89,6 +90,9 @@ Section "RMB Browser（必需）" SEC_MAIN
   ; update), the installer process is a child of rmb-shell.exe, so /T kills the installer
   ; itself mid-install (no finish page, no relaunch). CEF helpers are all rmb-shell.exe too,
   ; so /IM alone stops the whole browser.
+  ; The MCP server (rust-mcp-browser.exe) is a stdio child spawned by AI tools, not by the
+  ; browser: do NOT taskkill it here. Docs/finish page tell users to fully exit AI tools
+  ; before upgrading so their old MCP process is gone before files are replaced.
   nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE}`
   Pop $0
   Sleep 700
@@ -140,6 +144,13 @@ Section "RMB Browser（必需）" SEC_MAIN
   WriteRegStr HKCU "Software\Classes\RMBHtml" "FriendlyTypeName" "${APP_NAME} HTML Document"
   WriteRegStr HKCU "Software\Classes\RMBHtml\DefaultIcon" "" "$INSTDIR\${APP_EXE},0"
   WriteRegStr HKCU "Software\Classes\RMBHtml\shell\open\command" "" "$\"$INSTDIR\${APP_EXE}$\" --single-argument $\"%1$\""
+
+  ; One-click connector registration (0.7.21): merge rmb-browser into
+  ; %USERPROFILE%\.workbuddy\mcp.json (skipped cleanly when WorkBuddy is not installed).
+  ; Best effort: a bad mcp.json or missing folder never fails the installation; the
+  ; finish page tells the user how to re-run rmb-shell.exe --write-mcp-config manually.
+  nsExec::ExecToLog `"$INSTDIR\${APP_EXE}" --write-mcp-config`
+  Pop $0
 SectionEnd
 
 Section "桌面快捷方式" SEC_DESKTOP
@@ -153,6 +164,7 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
   ; Remove program files but keep nothing in the user profile.
+  ; RMDir /r also removes rust-mcp-browser.exe, ocr/ and the CEF runtime.
   RMDir /r "$INSTDIR"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"

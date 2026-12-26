@@ -5,6 +5,8 @@
 //!
 //! Usage:
 //!   rmb-shell [--url=https://example.com]
+//!   rmb-shell --write-mcp-config [--force]   (one-click WorkBuddy connector setup)
+//!   rmb-shell --version | --help
 //!
 //! Environment:
 //!   RMB_REMOTE_DEBUG_PORT  CDP port (default 9222)
@@ -24,6 +26,7 @@ mod favicon;
 mod headless;
 mod history;
 mod import;
+mod mcp_config;
 mod ntp;
 mod overview_page;
 mod pill;
@@ -12720,6 +12723,13 @@ fn sanitize_crash_exit_state(data_dir: &std::path::Path) {
 }
 
 fn main() {
+    // Utility CLI actions (`--write-mcp-config`, `--version`, `--help`) exit before any
+    // CEF/browser startup: the installer calls `--write-mcp-config` right after copying
+    // files and must not open a window or touch the browser profile.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = mcp_config::handle_cli(&argv, APP_VERSION) {
+        std::process::exit(code);
+    }
     // Keep `http://` addresses on http: must run before CEF starts (see the function docs).
     #[cfg(target_os = "windows")]
     ensure_no_https_upgrade_flags_on_command_line();

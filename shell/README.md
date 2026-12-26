@@ -2,7 +2,7 @@
 
 A minimal native browser window built on **Chromium Embedded Framework (CEF 158)** with a Rust host, written as the self-hosted shell for `rust-mcp-browser`.
 
-Quick start (RMB 纯原浏览器 · 无广告、无捆绑推荐、默认本地): install `RMB-Browser-Setup-<version>.exe` → fully restart WorkBuddy → 「连接器 → 自定义连接器」→ press 「信任」 (Trust) next to `rmb-browser` → done. On first launch (and via the `⇣ 导入其它浏览器` / `Import` buttons, or the MCP `browser_import` tool) RMB Browser pulls bookmarks and saved passwords from the other browsers installed on this PC (Edge, Chrome, 360 极速/安全, 夸克, QQ, Brave, Vivaldi, Chromium, Opera) into its own bookmarks bar and encrypted vault. Everything (bookmarks, Spaces, history, encrypted password vault) stays on this machine and is never uploaded; the only network calls the shell itself makes are the startup update check and the optional account-backup email relay you trigger explicitly (see below).
+Quick start (RMB 纯原浏览器 · 无广告、无捆绑推荐、默认本地): install `RMB-Browser-Setup-0.7.21.exe` — it now ships both `rmb-shell.exe` and the MCP server `rust-mcp-browser.exe` (same folder) plus `ocr/`, and runs `rmb-shell.exe --write-mcp-config` to add `rmb-browser` to `%USERPROFILE%\.workbuddy\mcp.json` when WorkBuddy is present → fully restart WorkBuddy → 「连接器 → 自定义连接器」→ press 「信任」 (Trust) next to `rmb-browser` → done. If `rmb-browser` is missing, run `rmb-shell.exe --write-mcp-config` in the install folder and restart the AI tool. On first launch (and via the `⇣ 导入其它浏览器` / `Import` buttons, or the MCP `browser_import` tool) RMB Browser pulls bookmarks and saved passwords from the other browsers installed on this PC (Edge, Chrome, 360 极速/安全, 夸克, QQ, Brave, Vivaldi, Chromium, Opera) into its own bookmarks bar and encrypted vault. Everything (bookmarks, Spaces, history, encrypted password vault) stays on this machine and is never uploaded; the only network calls the shell itself makes are the startup update check and the optional account-backup email relay you trigger explicitly (see below).
 
 What it does today:
 
@@ -90,6 +90,17 @@ rmb-shell.exe --headless=new --disable-gpu --hide-scrollbars --default-backgroun
   "file:///D:/project/render.html"
 ```
 
+## Connector CLI (`--write-mcp-config`, 0.7.21)
+
+`rmb-shell.exe --write-mcp-config [--force]` merges the `rmb-browser` entry into `%USERPROFILE%\.workbuddy\mcp.json` (`$HOME/.workbuddy/mcp.json` elsewhere) and points `mcpServers.rmb-browser.command` at `rust-mcp-browser.exe` next to the shell. The installer runs it automatically at the end of the main section (`nsExec::ExecToLog`, failure ignored). Rules:
+
+- `.workbuddy` missing → prints `WorkBuddy not found; skip`, exits 0 without creating the folder (only `--force` creates it).
+- `mcp.json` missing → creates pretty UTF-8 (no BOM) JSON; existing → keeps all other servers, unknown top-level keys and other fields of the `rmb-browser` entry (`env`/`args`…), only fixes `command`.
+- Writes backup `mcp.json.bak-rmb-<YYYYMMDD-HHMMSS>` first, then temp file + rename; re-running with the same path is a no-op (no backup, no write); invalid JSON or wrong shape is refused (exit non-zero, file untouched).
+- `--version` prints `rmb-shell <ver>`; `--help` lists this and the browser flags. All three run before CEF starts (no window, no profile touch).
+
+The MCP server's `find_rmb_shell()` prefers the `rmb-shell.exe` sitting next to `rust-mcp-browser.exe` (after explicit `RMB_SHELL_PATH` / `RMB_BROWSER_PATH`), and `browser_ocr` finds `ocr/` relative to the MCP executable, so the installed layout is self-contained.
+
 ## Build (Windows)
 
 CEF's Rust bindings need the C++ `libcef_dll_wrapper` (CMake + MSVC ABI). Requirements:
@@ -133,9 +144,11 @@ Then run `rmb-shell.exe`.
 `installer/rmb-browser.nsi` + `wizard-banner.bmp` / `wizard-header.bmp` build a self-contained setup exe:
 
 ```sh
-# 1) stage the runtime (release build output): rmb-shell.exe + CEF dlls/paks/locales + README.txt
+# 1) stage the runtime (release build output): rmb-shell.exe + rust-mcp-browser.exe + CEF dlls/paks/locales + ocr/
 # 2) build the installer (NSIS 3.x, Unicode input)
 makensis.exe -INPUTCHARSET UTF8 /DPAYLOAD_DIR=<payload dir> /DOUT_FILE=<out setup.exe> installer/rmb-browser.nsi
 ```
 
-It installs per-user to `%LOCALAPPDATA%\Programs\RMB Browser` (writable, so the browser profile `<install dir>\rmb-shell-data` works without elevation), creates Desktop + Start Menu shortcuts (`--url=https://www.bing.com/ --disable-gpu`), writes a per-user uninstall entry (`Settings > Apps` → RMB Browser) and ships `Uninstall.exe`. Before copying files the installer runs `taskkill /F /IM rmb-shell.exe /T` (via `nsExec`) so an in-place upgrade over a running copy succeeds; the profile directory `rmb-shell-data` is not touched by the installer, so bookmarks / spaces / history survive upgrades. `installer/make_wizard_images.py` rebuilds `wizard-banner.bmp` (164×314) and `wizard-header.bmp` (150×57) from `shell/icon/rmb-256.png`. Current version: `0.7.12` (`RMB-Browser-Setup-0.7.12.exe`, see `installer/build-installer.sh`). Since 0.4.1 the installer payload also ships `CREDITS.html` (Chromium/CEF credits), `LICENSE` and `THIRD_PARTY_NOTICES.txt` (CEF/Chromium BSD notices + the 153 Rust crates and their licences). The installer is published to the OEC share under `AI工具推荐/` and also served by the OEC portal (`http://10.126.126.2/RMB-Browser-Setup-0.6.1.exe`) for the in-app auto-update; the download guide lives at `https://rmb.supay.tech/rmb/`.
+The full `installer/build-installer.sh` fails fast when `rust-mcp-browser.exe` is missing (`MCP_REL_DIR`, defaults to `REL_DIR`), prints both exe sizes/sha256, and ships `rust-mcp-browser.exe` beside `rmb-shell.exe`, plus `ocr/` (offline OCR) and the CEF runtime. The installer runs `taskkill /F /IM rmb-shell.exe` (no `/T`; running only the shell name avoids killing the installer itself during in-app upgrades) and **never** kills `rust-mcp-browser.exe`: that process is a stdio child of the AI tool (WorkBuddy/Claude Code/etc.), so users should fully exit AI tools before upgrading. At the end of the main section it runs `"$INSTDIR\rmb-shell.exe" --write-mcp-config` so a clean machine gets a real `rmb-browser` connector entry.
+
+It installs per-user to `%LOCALAPPDATA%\Programs\RMB Browser` (writable, so the browser profile `<install dir>\rmb-shell-data` works without elevation), creates Desktop + Start Menu shortcuts (`--url=https://www.bing.com/ --disable-gpu`), writes a per-user uninstall entry (`Settings > Apps` → RMB Browser) and ships `Uninstall.exe`. Before copying files the installer kills a running `rmb-shell.exe` so an in-place upgrade over a running copy succeeds; the profile directory `rmb-shell-data` is not touched by the installer, so bookmarks / spaces / history survive upgrades; `RMDir /r "$INSTDIR"` on uninstall removes `rust-mcp-browser.exe`, `ocr/` and the CEF runtime too. `installer/make_wizard_images.py` rebuilds `wizard-banner.bmp` (164×314) and `wizard-header.bmp` (150×57) from `shell/icon/rmb-256.png`. Current version: `0.7.21` (`RMB-Browser-Setup-0.7.21.exe`, see `installer/build-installer.sh`). Since 0.4.1 the installer payload also ships `CREDITS.html` (Chromium/CEF credits), `LICENSE` and `THIRD_PARTY_NOTICES.txt` (CEF/Chromium BSD notices + the 153 Rust crates and their licences). The installer is published to the OEC share under `AI工具推荐/` and also served by the OEC portal (`http://10.126.126.2/RMB-Browser-Setup-0.6.1.exe`) for the in-app auto-update; the download guide lives at `https://rmb.supay.tech/rmb/`.

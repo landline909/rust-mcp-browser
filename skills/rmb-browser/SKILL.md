@@ -27,6 +27,8 @@ description: 用 RMB 浏览器（rmb-shell）打开网页、截图、视觉走�
    rmb-shell.exe --remote-debugging-port=9345 --user-data-dir=D:\tmp\rmb-agent --window-size=1440,900 about:blank
    ```
 
+4. **连接器 / 安装目录（0.7.21 起）**：安装包把 `rmb-shell.exe`、`rust-mcp-browser.exe` 和 `ocr/` 装在同一个目录（`%LOCALAPPDATA%\Programs\RMB Browser`），安装时自动跑 `rmb-shell.exe --write-mcp-config` 往 `%USERPROFILE%\.workbuddy\mcp.json` 合并 `rmb-browser` 条目（检测不到 WorkBuddy 时跳过）。WorkBuddy 里没看到 `rmb-browser` 时，在安装目录手工运行 `rmb-shell.exe --write-mcp-config` 后重启 AI 工具；升级安装包前先完全退出 WorkBuddy 等 AI 工具。`rmb-browser.py` 查找 `rmb-shell.exe` 也优先安装目录，再回退本脚本同目录 / 仓库构建产物。
+
 规则：
 - 不要再传 `--hidden` / 设 `RMB_HIDDEN=1`（用户明确要求隐藏调试除外）。`--show` / `RMB_SHOW_WINDOW=1` 仍可强制可见，默认本来就可见。
 - 每个任务用 `browser_task start title=<任务名>`（或 CLI `--title`）新建自己的空间；`POST /control/space?op=new&title=...` 返回 `{ok, id, name}`，`POST /control/open?url=...&space=<id>` 把标签开进指定空间。`op=rename` / `op=use` 可改名 / 切换空间。

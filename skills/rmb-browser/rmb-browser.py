@@ -9,6 +9,13 @@ opens a URL as a tab in that Space. There is no hidden mode. It never auto-attac
 user's own 9222 instance; pass RMB_CDP_PROBE_PORTS / --cdp-port only when you mean to reuse
 another rmb-shell.
 
+Install layout (0.7.21+): the setup exe places rmb-shell.exe, rust-mcp-browser.exe and ocr/
+in the same folder (%LOCALAPPDATA%\\Programs\\RMB Browser) and runs
+`rmb-shell.exe --write-mcp-config` to register the `rmb-browser` connector in
+`%USERPROFILE%\\.workbuddy\\mcp.json` (skipped when WorkBuddy is absent). Re-run that command
+by hand if the connector is missing or files were moved; `find_exe` below prefers the
+install folder over repo build outputs.
+
 Python 3.8+, standard library only, no third-party dependencies.
 """
 
@@ -702,7 +709,10 @@ def build_parser():
             "environment: RMB_CDP_PROBE_PORTS (optional extra CDP ports to reuse, e.g. 9345; "
             "the default 9222 user instance is not probed), RMB_SHELL_EXE / RMB_SHELL_PATH, "
             "RMB_AGENT_DATA_DIR (default %LOCALAPPDATA%\\RMB Browser\\agent-data on Windows, "
-            "~/.local/share/rmb-browser/agent-data elsewhere), RMB_TASK_TITLE (task Space name)."
+            "~/.local/share/rmb-browser/agent-data elsewhere), RMB_TASK_TITLE (task Space name). "
+            "Connector setup: install dir (or this CLI's install dir lookup) holds "
+            "rmb-shell.exe + rust-mcp-browser.exe; run `rmb-shell.exe --write-mcp-config` to "
+            "merge the rmb-browser entry into %USERPROFILE%\\.workbuddy\\mcp.json."
         ),
     )
     sub = parser.add_subparsers(dest="command")
