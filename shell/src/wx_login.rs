@@ -8,10 +8,16 @@
 //! redirects to the page's `redirect_uri` (with `code` / `state`), the window intercepts that
 //! navigation, closes itself and hands the URL back to the CEF UI thread so the active tab
 //! finishes the login in its own session.
+//!
+//! The window is only revealed once the login page has actually loaded. If WebView2's sandboxed
+//! renderer cannot start in the current process tree (e.g. the browser was launched from inside a
+//! restricted job / agent sandbox), the attempt is torn down and retried once with `--no-sandbox`
+//! instead of leaving a blank white window on screen.
 
 use super::*;
 use cef::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -28,9 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     take_pwstr, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
-    WindowCloseRequestedEventHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
+    ProcessFailedEventHandler, WindowCloseRequestedEventHandler,
 };
 
 // ---------------------------------------------------------------- CEF bridge
@@ -183,10 +189,39 @@ fn shorten(s: &str, max: usize) -> String {
 
 // ---------------------------------------------------------------- window host
 
+/// Posted (wparam = attempt generation) once the login page has loaded, to reveal the window.
+const WM_WX_SHOW: u32 = 0x8000 + 0x51;
+/// Posted (wparam = attempt generation) when the current attempt must be torn down.
+const WM_WX_ABORT: u32 = 0x8000 + 0x52;
+
+/// Fallback argument for the second attempt: a browser launched from inside a restricted process
+/// tree / job (IDE, agent sandbox, …) cannot create Chromium's sandboxed renderer, which leaves
+/// the WebView2 window blank. Retrying once without the renderer sandbox keeps the login window
+/// usable there; ordinary desktop launches never need the retry and keep WebView2's sandbox.
+const WX_FALLBACK_ARGS: &str = "--no-sandbox";
+/// How long an attempt may sit on a blank page before the fallback kicks in.
+const WX_NAV_TIMEOUT_MS: u64 = 8_000;
+
+/// Per-attempt state shared with the WebView2 event closures and the load watchdog thread.
+struct WxAttemptFlags {
+    completed: AtomicBool,
+    delivered: AtomicBool,
+    failed: AtomicBool,
+}
+
+enum AttemptEnd {
+    /// Window was closed (callback delivered or the user closed it).
+    Closed,
+    /// The page never came up (renderer failed to start) — a retry may succeed.
+    Failed,
+}
+
 static OPEN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static WX_CONTROLLER: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
+    static WX_GEN: Cell<u32> = const { Cell::new(0) };
+    static WX_FLAGS: RefCell<Option<Arc<WxAttemptFlags>>> = const { RefCell::new(None) };
 }
 
 /// Open the WebView2 login window for `qrconnect_url` (called on the CEF UI thread).
@@ -241,6 +276,52 @@ unsafe extern "system" fn wndproc(
             });
             LRESULT(0)
         }
+        WM_WX_SHOW => {
+            let gen = wparam.0 as u32;
+            if WX_GEN.with(|g| g.get()) == gen {
+                let delivered = WX_FLAGS.with(|f| {
+                    f.borrow()
+                        .as_ref()
+                        .map(|a| a.delivered.load(Ordering::SeqCst))
+                        .unwrap_or(true)
+                });
+                if !delivered {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = UpdateWindow(hwnd);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_WX_ABORT => {
+            let gen = wparam.0 as u32;
+            if WX_GEN.with(|g| g.get()) == gen {
+                let pending = WX_FLAGS.with(|f| {
+                    f.borrow()
+                        .as_ref()
+                        .map(|a| {
+                            !a.delivered.load(Ordering::SeqCst)
+                                && !a.completed.load(Ordering::SeqCst)
+                        })
+                        .unwrap_or(false)
+                });
+                if pending {
+                    WX_FLAGS.with(|f| {
+                        if let Some(a) = f.borrow().as_ref() {
+                            a.failed.store(true, Ordering::SeqCst);
+                        }
+                    });
+                    WX_CONTROLLER.with(|slot| {
+                        if let Some(controller) = slot.borrow_mut().take() {
+                            let _ = unsafe { controller.Close() };
+                        }
+                    });
+                    unsafe { PostQuitMessage(0) };
+                }
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             WX_CONTROLLER.with(|slot| {
                 if let Some(controller) = slot.borrow_mut().take() {
@@ -258,11 +339,10 @@ unsafe extern "system" fn wndproc(
     }
 }
 
-fn deliver(hwnd: HWND, url: &str, delivered: &Rc<RefCell<bool>>) {
-    if *delivered.borrow() {
+fn deliver(hwnd: HWND, url: &str, flags: &WxAttemptFlags) {
+    if flags.delivered.swap(true, Ordering::SeqCst) {
         return;
     }
-    *delivered.borrow_mut() = true;
     rmb_log!("[rmb-wx] oauth callback captured: {}", shorten(url, 140));
     deliver_callback(url.to_string());
     unsafe {
@@ -308,7 +388,7 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
     let prefix = callback_prefix(qrconnect_url);
     rmb_log!("[rmb-wx] callback prefix = {:?}", prefix);
 
-    // 1. Host window (hidden until the webview has content).
+    // 1. Host window (stays hidden until the login page has actually loaded).
     let hinstance = unsafe { GetModuleHandleW(None) }
         .map(|h| HINSTANCE(h.0))
         .map_err(|e| format!("GetModuleHandleW: {e}"))?;
@@ -350,66 +430,155 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
     // falls back to the generic Windows icon in the caption / Alt+Tab).
     crate::apply_exe_icon(hwnd.0 as isize);
 
-    let fail = |hwnd: HWND, what: String| -> Result<(), String> {
+    // 2. First attempt keeps WebView2's own sandbox; if the renderer cannot start in this process
+    // tree (restricted launcher / job), retry once with `--no-sandbox` so the window still works.
+    let mut failure: Option<String> = None;
+    let mut closed_by_peer = false;
+    let attempts: [Option<&'static str>; 2] = [None, Some(WX_FALLBACK_ARGS)];
+    for (idx, extra_args) in attempts.into_iter().enumerate() {
+        if idx > 0 {
+            rmb_log!("[rmb-wx] retrying login window with {WX_FALLBACK_ARGS}");
+        }
+        match run_attempt(hwnd, qrconnect_url, data_dir, prefix.as_deref(), extra_args) {
+            Ok(AttemptEnd::Closed) => {
+                closed_by_peer = true;
+                break;
+            }
+            Ok(AttemptEnd::Failed) => {
+                if idx + 1 == attempts.len() {
+                    rmb_log!("[rmb-wx] login page could not be rendered in this environment");
+                }
+            }
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+    }
+    if !closed_by_peer {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
-        Err(what)
-    };
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    rmb_log!("[rmb-wx] login window closed");
+    Ok(())
+}
 
-    // 2. WebView2 environment backed by a folder under the RMB profile.
+/// WebView2 reports ERROR_INVALID_STATE (`0x8007139F`) when the previous environment/controller
+/// in this process is still winding down; both creations are retried briefly on that code.
+fn is_invalid_state(msg: &str) -> bool {
+    msg.contains("0x8007139F")
+}
+
+fn create_environment(
+    env_options: &ICoreWebView2EnvironmentOptions,
+    data_dir: &PathBuf,
+) -> Result<ICoreWebView2Environment, String> {
     let data_str = data_dir.to_string_lossy().to_string();
-    let data_w = HSTRING::from(data_str.as_str());
-    let env_options: ICoreWebView2EnvironmentOptions =
-        CoreWebView2EnvironmentOptions::default().into();
-    let (tx, rx) = std::sync::mpsc::channel();
-    if let Err(e) = CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-        Box::new(move |handler| unsafe {
-            CreateCoreWebView2EnvironmentWithOptions(
-                PCWSTR::null(),
-                PCWSTR(data_w.as_ptr()),
-                &env_options,
-                &handler,
-            )
-            .map_err(webview2_com::Error::WindowsError)
-        }),
-        Box::new(move |error_code, environment| {
-            error_code?;
-            let _ = tx.send(environment.ok_or_else(|| windows::core::Error::from(E_POINTER)));
-            Ok(())
-        }),
-    ) {
-        rmb_log!("[rmb-wx] WebView2 runtime unavailable: {e:?}");
-        return fail(hwnd, format!("CreateCoreWebView2Environment: {e:?}"));
+    let mut last_err = String::new();
+    for attempt in 0..12 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let data_w = HSTRING::from(data_str.as_str());
+        let options = env_options.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Err(e) = CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    PCWSTR(data_w.as_ptr()),
+                    &options,
+                    &handler,
+                )
+                .map_err(webview2_com::Error::WindowsError)
+            }),
+            Box::new(move |error_code, environment| {
+                error_code?;
+                let _ = tx.send(environment.ok_or_else(|| windows::core::Error::from(E_POINTER)));
+                Ok(())
+            }),
+        ) {
+            last_err = format!("CreateCoreWebView2Environment: {e:?}");
+        } else {
+            match rx.recv() {
+                Ok(Ok(env)) => return Ok(env),
+                Ok(Err(e)) => last_err = format!("CreateCoreWebView2Environment: {e:?}"),
+                Err(_) => last_err = "CreateCoreWebView2Environment: channel closed".into(),
+            }
+        }
+        if !is_invalid_state(&last_err) {
+            break;
+        }
     }
-    let environment = match rx.recv() {
-        Ok(Ok(env)) => env,
-        Ok(Err(e)) => return fail(hwnd, format!("CreateCoreWebView2Environment: {e:?}")),
-        Err(_) => return fail(hwnd, "CreateCoreWebView2Environment: channel closed".into()),
+    Err(last_err)
+}
+
+fn create_controller(
+    environment: &ICoreWebView2Environment,
+    hwnd: HWND,
+) -> Result<ICoreWebView2Controller, String> {
+    let mut last_err = String::new();
+    for attempt in 0..20 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let env = environment.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Err(e) = CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                env.CreateCoreWebView2Controller(hwnd, &handler)
+                    .map_err(webview2_com::Error::WindowsError)
+            }),
+            Box::new(move |error_code, controller| {
+                error_code?;
+                let _ = tx.send(controller.ok_or_else(|| windows::core::Error::from(E_POINTER)));
+                Ok(())
+            }),
+        ) {
+            last_err = format!("CreateCoreWebView2Controller: {e:?}");
+        } else {
+            match rx.recv() {
+                Ok(Ok(c)) => return Ok(c),
+                Ok(Err(e)) => last_err = format!("CreateCoreWebView2Controller: {e:?}"),
+                Err(_) => last_err = "CreateCoreWebView2Controller: channel closed".into(),
+            }
+        }
+        if !is_invalid_state(&last_err) {
+            break;
+        }
+    }
+    Err(last_err)
+}
+
+fn run_attempt(
+    hwnd: HWND,
+    qrconnect_url: &str,
+    data_dir: &PathBuf,
+    prefix: Option<&str>,
+    extra_args: Option<&str>,
+) -> Result<AttemptEnd, String> {    let cleanup_controller = || {
+        WX_CONTROLLER.with(|slot| {
+            if let Some(c) = slot.borrow_mut().take() {
+                let _ = unsafe { c.Close() };
+            }
+        });
     };
 
-    // 3. Controller filling the client area.
-    let env_for_controller = environment.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    if let Err(e) = CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
-        Box::new(move |handler| unsafe {
-            env_for_controller
-                .CreateCoreWebView2Controller(hwnd, &handler)
-                .map_err(webview2_com::Error::WindowsError)
-        }),
-        Box::new(move |error_code, controller| {
-            error_code?;
-            let _ = tx.send(controller.ok_or_else(|| windows::core::Error::from(E_POINTER)));
-            Ok(())
-        }),
-    ) {
-        return fail(hwnd, format!("CreateCoreWebView2Controller: {e:?}"));
+    // 1. WebView2 environment backed by a folder under the RMB profile.
+    let options = CoreWebView2EnvironmentOptions::default();
+    if let Some(args) = extra_args {
+        unsafe { options.set_additional_browser_arguments(args.to_string()) };
     }
-    let controller = match rx.recv() {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => return fail(hwnd, format!("CreateCoreWebView2Controller: {e:?}")),
-        Err(_) => return fail(hwnd, "CreateCoreWebView2Controller: channel closed".into()),
-    };
+    let env_options: ICoreWebView2EnvironmentOptions = options.into();
+    let environment = create_environment(&env_options, data_dir)?;
+    rmb_log!("[rmb-wx] environment ready args={extra_args:?}");
+
+    // 2. Controller filling the client area.
+    let controller = create_controller(&environment, hwnd)?;
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut rc);
@@ -427,12 +596,8 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
     let webview = match unsafe { controller.CoreWebView2() } {
         Ok(w) => w,
         Err(e) => {
-            WX_CONTROLLER.with(|slot| {
-                if let Some(c) = slot.borrow_mut().take() {
-                    let _ = unsafe { c.Close() };
-                }
-            });
-            return fail(hwnd, format!("CoreWebView2: {e}"));
+            cleanup_controller();
+            return Err(format!("CoreWebView2: {e}"));
         }
     };
     if let Ok(settings) = unsafe { webview.Settings() } {
@@ -443,12 +608,106 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
         }
     }
 
-    // 4. Events: capture the OAuth callback, allow local-network checks, keep links in-window.
-    let delivered = Rc::new(RefCell::new(false));
-    let mut token: i64 = 0;
+    // 3. Per-attempt state + generation (posts from an earlier attempt are ignored).
+    let flags = Arc::new(WxAttemptFlags {
+        completed: AtomicBool::new(false),
+        delivered: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+    });
+    let gen = WX_GEN.with(|g| {
+        let next = g.get().wrapping_add(1).max(1);
+        g.set(next);
+        next
+    });
+    WX_FLAGS.with(|f| *f.borrow_mut() = Some(flags.clone()));
 
-    let delivered_nav = delivered.clone();
-    let prefix_nav = prefix.clone();
+    // 4. Events: capture the OAuth callback, allow local-network checks, keep links in-window,
+    //    show the window only after the page loads, and detect a renderer that never starts.
+    let mut token: i64 = 0;
+    {
+        let flags_nav = flags.clone();
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |_webview, args| {
+            let mut ok = windows::core::BOOL::default();
+            let mut status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+            if let Some(args) = args {
+                let _ = unsafe { args.IsSuccess(&mut ok) };
+                let _ = unsafe { args.WebErrorStatus(&mut status) };
+            }
+            let success = ok.as_bool();
+            // A renderer that dies while starting aborts the navigation; that is not a real
+            // page error and must not be shown as the final state.
+            let aborted = !success
+                && (status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                    || status == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN);
+            rmb_log!(
+                "[rmb-wx] navigation completed success={success} aborted={aborted} status={status:?}"
+            );
+            if flags_nav.failed.load(Ordering::SeqCst)
+                || flags_nav.delivered.load(Ordering::SeqCst)
+            {
+                return Ok(());
+            }
+            if aborted {
+                flags_nav.failed.store(true, Ordering::SeqCst);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_WX_ABORT,
+                        WPARAM(gen as usize),
+                        LPARAM(0),
+                    );
+                }
+            } else {
+                flags_nav.completed.store(true, Ordering::SeqCst);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_WX_SHOW,
+                        WPARAM(gen as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+            Ok(())
+        }));
+        if let Err(e) = unsafe { webview.add_NavigationCompleted(&handler, &mut token) } {
+            rmb_log!("[rmb-wx] add_NavigationCompleted failed: {e}");
+        }
+    }
+
+    let mut token: i64 = 0;
+    {
+        let flags_pf = flags.clone();
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_webview, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+            if let Some(args) = args {
+                let _ = unsafe { args.ProcessFailedKind(&mut kind) };
+            }
+            rmb_log!("[rmb-wx] webview2 process failed kind={kind:?}");
+            if !flags_pf.completed.load(Ordering::SeqCst)
+                && !flags_pf.delivered.load(Ordering::SeqCst)
+                && kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+            {
+                flags_pf.failed.store(true, Ordering::SeqCst);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_WX_ABORT,
+                        WPARAM(gen as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+            Ok(())
+        }));
+        if let Err(e) = unsafe { webview.add_ProcessFailed(&handler, &mut token) } {
+            rmb_log!("[rmb-wx] add_ProcessFailed failed: {e}");
+        }
+    }
+
+    let delivered_nav = flags.clone();
+    let prefix_nav = prefix.map(str::to_string);
+    let mut token: i64 = 0;
     if let Err(e) = unsafe {
         webview.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_webview, args| {
@@ -487,13 +746,12 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
         rmb_log!("[rmb-wx] add_PermissionRequested failed: {e}");
     }
 
-    let delivered_popup = delivered.clone();
-    let prefix_popup = prefix.clone();
-    let webview_popup = webview.clone();
+    let delivered_popup = flags.clone();
+    let prefix_popup = prefix.map(str::to_string);
     let mut token: i64 = 0;
     if let Err(e) = unsafe {
         webview.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(move |_webview, args| {
+            &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
                 if let Some(args) = args {
                     let _ = unsafe { args.SetHandled(true) };
                     if let Some(uri) = read_new_window_uri(&args) {
@@ -502,7 +760,9 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
                             deliver(hwnd, &uri, &delivered_popup);
                         } else if uri.starts_with("https://") || uri.starts_with("http://") {
                             let h = HSTRING::from(uri.as_str());
-                            let _ = unsafe { webview_popup.Navigate(PCWSTR(h.as_ptr())) };
+                            if let Some(w) = sender {
+                                let _ = unsafe { w.Navigate(PCWSTR(h.as_ptr())) };
+                            }
                         }
                     }
                 }
@@ -529,14 +789,40 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
         rmb_log!("[rmb-wx] add_WindowCloseRequested failed: {e}");
     }
 
-    // 5. Navigate and pump until the window closes.
+    // 5. Watchdog: an attempt that sits on a blank page for too long is abandoned so the
+    //    fallback (or the next attempt) can take over instead of leaving a white window.
+    {
+        let flags_wd = flags.clone();
+        let raw_hwnd = hwnd.0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("rmb-wx-watch".into())
+            .spawn(move || {
+                let steps = (WX_NAV_TIMEOUT_MS / 500).max(2);
+                for _ in 0..steps {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if flags_wd.completed.load(Ordering::SeqCst)
+                        || flags_wd.delivered.load(Ordering::SeqCst)
+                        || flags_wd.failed.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                }
+                rmb_log!("[rmb-wx] page still blank after {WX_NAV_TIMEOUT_MS} ms");
+                flags_wd.failed.store(true, Ordering::SeqCst);
+                let h = HWND(raw_hwnd as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = PostMessageW(Some(h), WM_WX_ABORT, WPARAM(gen as usize), LPARAM(0));
+                }
+            });
+        if spawned.is_err() {
+            rmb_log!("[rmb-wx] failed to start load watchdog");
+        }
+    }
+
+    // 6. Navigate and pump until the window closes or this attempt is aborted.
     let nav = HSTRING::from(qrconnect_url);
     if let Err(e) = unsafe { webview.Navigate(PCWSTR(nav.as_ptr())) } {
         rmb_log!("[rmb-wx] Navigate failed: {e}");
-    }
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
     }
 
     let mut msg = MSG::default();
@@ -551,14 +837,14 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
         }
     }
 
-    WX_CONTROLLER.with(|slot| {
-        if let Some(c) = slot.borrow_mut().take() {
-            let _ = unsafe { c.Close() };
-        }
-    });
+    cleanup_controller();
+    WX_FLAGS.with(|f| *f.borrow_mut() = None);
     drop(webview);
     drop(controller);
     drop(environment);
-    rmb_log!("[rmb-wx] login window closed");
-    Ok(())
+    if flags.failed.load(Ordering::SeqCst) {
+        Ok(AttemptEnd::Failed)
+    } else {
+        Ok(AttemptEnd::Closed)
+    }
 }

@@ -19,7 +19,7 @@ RequestExecutionLevel user
 !define APP_NAME      "RMB Browser"
 !define APP_ID        "RMBBrowser"
 !define APP_EXE       "rmb-shell.exe"
-!define APP_VER       "0.7.13"
+!define APP_VER       "0.7.14"
 !define APP_PUBLISHER "RMB"
 !define APP_URL       "https://www.bing.com/"
 !define APP_ARGS      "--url=${APP_URL} --disable-gpu"
@@ -44,7 +44,7 @@ BrandingText "${APP_NAME} ${APP_VER}"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
-VIProductVersion "0.7.13.0"
+VIProductVersion "0.7.14.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VER}"
