@@ -3781,6 +3781,7 @@ wrap_window_delegate! {
                 }
             }
             window.set_title(Some(&CefString::from("收藏夹管理")));
+            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             window.center_window(Some(&Size { width: 840, height: 660 }));
             ui_kit::settle_surfaces();
@@ -6006,6 +6007,7 @@ wrap_window_delegate! {
                     window.add_child_view(Some(&mut view));
                 }
             }
+            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             window.center_window(Some(&Size { width: 460, height: 250 }));
             SPACE_DIALOG.with(|cell| {
@@ -9560,6 +9562,7 @@ wrap_window_delegate! {
                 }
             }
             window.set_title(Some(&CefString::from("RMB Vault")));
+            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             VAULT_UI.with(|cell| {
                 if let Some(ui) = cell.borrow().as_ref() {
@@ -11585,12 +11588,21 @@ wrap_app! {
                             cmd.append_switch(Some(&s));
                         }
                     }
+                }
+                // A hidden window must keep painting frames for CDP screenshots: stop
+                // Chromium from throttling / occluding renderers of an invisible window.
+                if hidden_launch() {
                     let feat = CefString::from("disable-features");
                     let val = CefString::from("CalculateNativeWinOcclusion");
                     if cmd.has_switch(Some(&feat)) == 0 {
                         cmd.append_switch_with_value(Some(&feat), Some(&val));
                     }
                 }
+                // Note (Batch 3): CEF 158's Views scrollbar keeps its light palette under
+                // `--force-dark-mode`; DISABLING FluentScrollbar / enabling OverlayScrollbar
+                // or WebUIDarkMode were all measured without effect (2026-12-26), so no
+                // extra feature switches are passed here. The secondary-window caption bar
+                // is darkened separately via DWM (`ui_kit::apply_dark_title_bar`).
             }
         }
     }
@@ -12350,6 +12362,9 @@ fn main() {
             ui_theme::system_prefers_dark(),
         ));
     }
+    // Dark theme: opt native Win32 controls (classic scrollbars, menus) into dark mode
+    // before any window exists (no-op in light mode / where uxtheme lacks the ordinals).
+    ui_kit::enable_dark_controls_early();
     // Applies to every process (also the CEF helpers that re-enter this main).
     #[cfg(windows)]
     crash_guard::install(&data_dir);

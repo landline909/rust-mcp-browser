@@ -617,6 +617,9 @@ wrap_window_delegate! {
                 }
             }
             window.set_title(Some(&CefString::from("RMB Browser 设置")));
+            // DWM only takes the dark caption attribute before the window is first shown
+            // (measured on Windows 10 19044), so apply it ahead of `show`.
+            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             ui_kit::settle_surfaces();
             let hwnd = window.window_handle().0 as isize;
@@ -756,17 +759,9 @@ pub fn open_settings_window() {
     {
         let (g, _) = vertical_panel(8, 0, 0).expect("settings group");
         add(&g, View::from(&section_label("界面与密码").unwrap()));
-        add(
-            &g,
-            View::from(
-                &chip_row(
-                    "外观",
-                    buttons_row(&[theme_light_view, theme_dark_view, theme_auto_view]).unwrap(),
-                    150,
-                )
-                .unwrap(),
-            ),
-        );
+        let theme_row =
+            buttons_row(&[theme_light_view, theme_dark_view, theme_auto_view]).expect("theme row");
+        add(&g, View::from(&chip_row("外观", View::from(&theme_row), 150).unwrap()));
         add(&g, View::from(&chip_row("书签栏", bar_view, 150).unwrap()));
         add(&g, View::from(&chip_row("登录后询问保存密码", savepw_view, 150).unwrap()));
         let inline = panel_create(None).expect("never inline");
@@ -1027,6 +1022,7 @@ wrap_window_delegate! {
                 }
             }
             window.set_title(Some(&CefString::from("RMB Browser 下载内容")));
+            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             ui_kit::settle_surfaces();
             let hwnd = window.window_handle().0 as isize;
@@ -1356,6 +1352,7 @@ wrap_window_delegate! {
                 }
             }
             window.set_title(Some(&CefString::from("RMB Browser 历史记录")));
+            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             ui_kit::settle_surfaces();
             let hwnd = window.window_handle().0 as isize;
