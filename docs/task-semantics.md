@@ -1,0 +1,156 @@
+# 任务语义：状态行 · 快照作用域引用 · `finish({ keep })`
+
+> 状态：**已在工作区实现**（0.7.21 之上，源码 `src/browser.rs` / `src/main.rs` / `shell/src/main.rs`，文档更新与测试同批）。
+> 依据：ego lite 0.6.5.39 实测（`D:/AI/workbuddy/电脑/ego运行态实测-20261227/README.md`，2026-12-27）与官方指南 v2.3.1（`../ego浏览器吃透-20261226/_raw/ego-browser-skill-guide.txt`）。
+> 护栏：`tests/task_semantics.py`（起独立临时 profile 的 `rmb-shell`，端口 9345/9346，不碰用户实例），2026-12-27 实跑 **`TASK SEMANTICS OK`**。
+
+## 0. 差距（0.7.20 旧行为）
+
+| 项 | 0.7.20 旧行为 | ego 实测行为 | 本次落地 |
+|---|---|---|---|
+| 任务状态 | 工具结果里没有任务状态；任务条/空间状态只能看 UI 或 `/control/state` | 每脚本末行 `[space N "标题" ready\|finished\|user_control\|closed]` | 每个对象结果带 `state` 一行 |
+| ref | `SNAPSHOT_JS` 按 `items.length+1` 编号：每次快照从 `e1` 重新数，`__rmbEls` 被整体替换；旧 ref 若撞上新号会**命中新元素**；`eval`/导航后不做任何失效 | `@N` 单调发号、跨快照保号；脱离节点 / `page.cdp` / 导航后报 `Stale ref` / `Unknown ref`，不静默命中 | 每次快照发**新的单调号**，上一批全部作废；`browser_eval` 后主动作废；`stale_ref` / `unknown_ref` 明确拒绝 |
+| 结束任务 | `browser_task action=end` 只 `POST /control/task?op=end` 收任务条，**任务空间和标签留在浏览器** | `finish({keep})`：`keep` 为空 → 关本任务标签并关空间；`keep` 非空 → 保留标签与空间、归属交用户 | 对齐，并加越界校验与用户接管/终止守卫 |
+
+## 1. 契约 A：状态行 `state`
+
+**位置**：`browser_task`（start / end）、`browser_open`、`browser_snapshot`、`browser_act`、`browser_tabs` 的返回对象新增字符串字段 `state`（其余字段不变）。
+
+**格式**：
+
+```
+[space <id|none> "<任务名>" <state>[; tabs <N> active <M>]]
+```
+
+- `space <id>`：当前 AI 任务空间 id；任务已结束或尚未建立空间时为 `space none`。
+- `"任务名"`：任务标题（`browser_task start title`），`"` / 换行替换为空格，最多 40 字符。
+- `<state>` 取值（**优先级从高到低**，取第一个成立的）：
+  1. `finished` —— 本会话已 `browser_task action=end`（`AI_TASK_FINISHED`）；
+  2. `stopped` —— 控制口 `/control/state` 报 `stopped`（用户点了「终止任务」）；
+  3. `user_control` —— 控制口报 `takenOver`（用户点了「接管」）；
+  4. `ready` —— 其他。
+- `; tabs N active M`：仅当 MCP 会话手里有标签句柄时追加；`N` 为本任务标签数，`M` 为当前活动标签下标（0 起）。任务空间刚建、或 `end` 之后不带此段。
+
+**示例**（`tests/task_semantics.py` 实测输出）：
+
+```
+[space 2 "sem-task-a" ready]
+[space 2 "sem-task-a" ready; tabs 1 active 0]
+[space none "sem-keep" finished]
+```
+
+**说明**：
+- 这是**观测字段**，不是状态机入口；恢复仍走控制口 `/control/resume`（用户点「交还 AI」/「恢复 AI」）或技能约定。
+- 状态行本身不做任何拒绝；拒绝仍由既有守卫完成（接管 → `-32600 user_takeover`，终止 → `-32600 task_stopped`）。
+- 每次调用现查控制口（失败按未接管/未终止处理），所以用户点「接手」后的下一次结果就显示 `user_control`。
+
+## 2. 契约 B：快照作用域引用
+
+**一句话**：一批 ref 只属于产出它的那次 `browser_snapshot`；再用必须重新快照。
+
+规则：
+
+1. **单调发号**：页面上下文维护 `__rmbRefSeq`，新快照从上次序号继续 `++seq`，产出 `e<seq>`。新快照不重号、不复用旧号。
+2. **作废旧批**：每开新快照，把上一批 `__rmbEls` 的键并入 `__rmbOldRefs`，再建新 `Map`。上一批 ref 从此只用于给出「旧快照」报错。
+3. **`browser_eval` 主动作废**：执行页面表达式后立刻在页面里跑 `INVALIDATE_REFS_JS`（当前键并入 `__rmbOldRefs`、清空 `__rmbEls`），因为任意页面 JS 都可能重排 DOM。
+4. **解析判定树**（`click` / `fill` / `upload` 目标；`^e\d+$` 形态才按 ref 走，其余一律当 CSS 选择器）：
+
+| 情况 | 结果 |
+|---|---|
+| 在当前 `__rmbEls` 且 `el.isConnected` | 正常使用 |
+| 在当前 `__rmbEls` 但 `!el.isConnected`（快照后被页面移除/替换） | `{ok:false, error:"stale_ref: eN 元素已脱离文档（页面已变化），请重新 browser_snapshot"}` |
+| 不在当前表、在 `__rmbOldRefs`（旧快照 / eval 作废） | `{ok:false, error:"stale_ref: eN 来自旧快照，请重新 browser_snapshot"}` |
+| 两边都没有（从未发过号，或页面已导航到新文档丢了表） | `{ok:false, error:"unknown_ref: eN（请重新 browser_snapshot）"}` |
+| 非 ref 形态且 `querySelector` 找不到 | `{ok:false, error:"element not found: <target>"}`（旧行为不变） |
+
+5. **导航**：新文档没有 `__rmbEls`/`__rmbOldRefs`，旧 ref 落到 `unknown_ref`（测试 B 段断言）。
+6. **新任务**（`browser_task start` 成功新建空间后）清空会话标签表（`reset_for_new_task`），新任务从 `tabs 1` 重新计，旧任务标签句柄不沿用。
+
+错误以**步骤结果** `{ok:false, error}` 返回（不抛协议错误），与「element not found」同一层；`browser_act` 中该步失败后后续步骤是否执行沿用既有语义。
+
+**与 ego 的有意差异**（RMB 更严）：
+
+| 场景 | ego 实测 | RMB |
+|---|---|---|
+| 再拍一次快照 | 旧 ref 仍可用（句柄式，元素保号） | 上一批立即作废（`stale_ref`） |
+| 页面 JS | `page.evaluate` 不清 ref；只有 `page.cdp` 清 | `browser_eval` 后立即作废 |
+| 脱离节点 | 等 3 s 后报 `element is not connected` | 立即 `stale_ref` |
+
+理由：MCP 工具面向的调用方按「快照 → 动作」循环工作，旧 ref 指向的位置随时可能被新元素占住；宁可以明确 `stale_ref` 要求重拍，也不让旧 ref 静默点到别的东西。
+
+## 3. 契约 C：`finish({ keep })` —— `browser_task action=end`
+
+**参数**：`action:"end"`；`keep?: number[]` —— **0 起**的标签下标，与 `browser_tabs` 列出的 `index` 一致，省略等于 `[]`。`title` 在 `end` 时忽略（回显当前任务名）。
+
+**前置校验**：
+- `keep` 先排序去重；任一下标 `>= 任务标签数` → 返回错误 `keep index <i> out of range (task has <N> tab(s): 0..<N-1>)`，**任何标签/空间都不动，任务仍为进行中**（可改 keep 重试或直接 `end`）。
+- 用户已接管 / 已终止 → 既有守卫先拒绝（`user_takeover` / `task_stopped`），**绝不在用户手里关标签**。
+
+**分支**：
+
+| 条件 | 动作 | 空间 | 归属（之后） |
+|---|---|---|---|
+| `keep` 为空（缺省 / `[]`） | `POST /control/space?op=close&id=<任务空间>`：壳关闭空间内所有标签并移除该空间（**永不删最后一个空间**；另一空间若为空先补开 NTP 再切过去，窗口不会关） | **关闭并从 `spaces.json` 移除** | —（空间已无） |
+| 老壳没有 `op=close`（返回非 `closed:true`） | 回退：`op=use` 切到任务空间 + 逐个 CDP 关任务标签（空间条目留在壳里） | 关闭 `false` | — |
+| `keep` 非空 | `op=use` 切到任务空间，逐个关闭**不在 keep 里**的任务标签；keep 的标签与其空间保留 | **保留**（`closed:false`），留在 `spaces.json`，页面仍在 | 交给用户（ego 侧对应观测为 `ownership -> user`；RMB 壳的 `spaces.json` 无 ownership 字段，保留的空间即普通空间，脚本不再跟踪） |
+
+**收尾（所有成功分支共同）**：`POST /control/task?op=end` 收任务条（失败忽略）→ 清空会话标签表与活动下标 → `AI_SPACE_ID=0` → `AI_TASK_FINISHED=true`（状态行 `finished`、`space none`）。
+
+**返回**：
+
+```json
+{
+  "ok": true, "action": "end", "task": "sem-keep",
+  "space": {"id": 3, "closed": false},
+  "kept": [0], "closed_tabs": [1],
+  "state": "[space none \"sem-keep\" finished]"
+}
+```
+
+`space.id` 在从未建立空间时为 `null`；`closed` 表示任务空间是否已从壳移除。
+
+**壳侧端点**（新）：`POST /control/space?op=close&id=N` → 成功 `200 {"ok":true,"id":N,"closed":true}`；`id` 不存在或仅剩最后一个空间 → `409 {"ok":false,"id":N,"closed":false}`。`close_space_now(id)` 只在 UI 线程跑：先保证有**另一个**空间且它有标签（没有就先 `switch_space_now` + 开 `ntp::NEWTAB_URL`），切到待关空间逐个 `close_tab_now`，再从 `ui.spaces` 移除、修正 `active_space`、`save_spaces` / `rebuild_tab_bar` / `update_tab_styles` / `session_save_now`，最后切到存活空间并 `dbg_ui!` 记 `[rmb-space] removed finished AI task space id=<id>`。**不碰用户自己的任何空间和标签**（任务只跟踪自己开的标签）。
+
+**已知边界（如实记录）**：
+- 未先 `end` 直接 `start` 新任务：旧任务空间与标签留在浏览器不动，MCP 不再跟踪旧标签（句柄随 `reset_for_new_task` 清空）；建议按「一个任务 `start` → `end`」闭环使用。
+- 从未 `start` 直接 `end`（`space=0`）：按 `keep` 分支逐个关本会话开过的标签，不涉及空间，`space.closed=false`；无专门断言。
+- `keep` 只接受下标（与 `browser_tabs` 一致），不支持按 URL / label 选；ego 的 `keep` 是托管标签名（`p1`…），语义等价（留哪些交给用户）。
+
+## 4. 护栏断言（`tests/task_semantics.py`，全部已通过）
+
+| 段 | 断言 |
+|---|---|
+| A | `start` 返回 `space.id>0`、`name`、`state == [space <id> "sem-task-a" ready]`；`open` 后 `state` 带 `; tabs 1 active 0`；`snapshot` 返回 ref 为 `e` 开头（实测 `e1,e2,e3`）；`act`（fill+click）后步骤全 `ok`、DOM 生效、`state` 仍 `ready` |
+| B | `eval` 后旧 ref → `stale_ref`；新快照 ref 集合与上一批**不相交**；跨快照旧 ref → `stale_ref`；再快照后导航 → 旧 ref `unknown_ref`；自删按钮（`onclick=this.remove()`）点一次成功、复用其 ref → `stale_ref` |
+| A2 | `POST /control/takeover` 后调用 → `user_takeover`；`resume` 后 `state` 回到 `ready`；`POST /control/stop` 后 `browser_task end` → `task_stopped`；`resume` 恢复 |
+| C1 | `start sem-keep`（新 id ≠ 旧）→ 开两标签（`tabs 2 active 1`）→ `end keep=[0]` → `kept=[0] closed_tabs=[1] space={id,closed:false} state finished`；`spaces.json` 仍含 `sem-keep`；CDP `/json/list` 仍有该页；`POST /control/space?op=close&id=<id>` → `closed:true` 且 `spaces.json` 移除 |
+| C2 | 默认 `end`：`space={id,closed:true}`、`closed_tabs=[0]`、`state finished`；`spaces.json` 无该空间；CDP `/json/list` 中无该 fixture URL 残留 |
+| C3 | `end keep=[9]` → 错误含 `keep index 9 out of range`；随后 `snapshot` 的 `state` 仍 `[space <id> "sem-badkeep" ready; tabs 1 active 0]`、空间仍在；再默认 `end` 成功关闭 |
+| C4 | 新任务 `start sem-newtask`：`state == [space <new> "sem-newtask" ready]`（无残留 tabs 段）；`open` 后 `tabs 1 active 0`；空间 id 与之前所有 id 不同；`end` 关闭 |
+
+复跑：
+
+```sh
+cd D:/AI/workbuddy/rust-mcp-browser
+python tests/task_semantics.py \
+  target/x86_64-pc-windows-msvc/release/rust-mcp-browser.exe \
+  D:/AI/workbuddy/tools/cef-probe/target/x86_64-pc-windows-msvc/release/rmb-shell.exe
+# 末行：TASK SEMANTICS OK
+```
+
+## 5. 变更文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/browser.rs` | `AI_TASK_FINISHED`；`SNAPSHOT_JS` 单调 `eN` + 旧批入 `__rmbOldRefs`；`CLICK_JS` / `FILL_JS` / `UPLOAD_CHECK_JS` / `UPLOAD_HANDLE_JS` 的 ref 判定树 → `stale_ref` / `unknown_ref`；`INVALIDATE_REFS_JS` + `eval()` 后作废；`state_line()` / `reset_for_new_task()` / `finish_task(keep)` |
+| `src/main.rs` | `TaskParams.keep`；`with_state` 给 `task/open/snapshot/act/tabs` 结果附 `state`；`browser_task end` 切到 `finish_task` 并加守卫；`start` 成功后 `reset_for_new_task`；工具描述同步 |
+| `shell/src/main.rs` | `RmbAiSpaceTask` 增 `op=close`；`close_space_now(id)`；`/control/space` 路由注释 |
+| `tests/task_semantics.py` | 新增端到端护栏（A / B / A2 / C1–C4） |
+| `docs/task-semantics.md` | 本任务书 |
+| `README.md` / `docs/agent-invocation.md` / `skills/rmb-browser/SKILL.md` | 工具表、控制口表、技能规则同步三项语义 |
+
+## 6. 未做 / 后续
+
+- 生产安装目录（`%LOCALAPPDATA%\Programs\RMB Browser`）的 0.7.20/0.7.21 二进制**未替换**；本次只在仓库构建产物上验证（`target/x86_64-pc-windows-msvc/release/rust-mcp-browser.exe`、`tools/cef-probe/target/x86_64-pc-windows-msvc/release/rmb-shell.exe`）。
+- 版本号、`update.json`、安装包未动；改动未 push。
+- 未覆盖：多任务并行（同时跟踪两个任务空间）；无 `start` 直接 `end` 的专门用例；`state` 在 `browser_screenshot` / `browser_ocr` 等其余工具上的附加以外的统一化（本次只加在任务/标签/页面读写这 5 个高频工具）。

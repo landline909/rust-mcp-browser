@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -90,11 +90,15 @@ static AI_SPACE_ID: AtomicU64 = AtomicU64::new(0);
 /// default "Agent 任务".
 static AI_TASK_TITLE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// True after `browser_task action=end` finished the current task (until the next `start`).
+static AI_TASK_FINISHED: AtomicBool = AtomicBool::new(false);
+
 /// Remember the task title announced by `browser_task start` (also names the task Space).
 pub fn set_task_title(title: &str) {
     if let Ok(mut g) = AI_TASK_TITLE.lock() {
         *g = title.trim().to_string();
     }
+    AI_TASK_FINISHED.store(false, AtomicOrdering::Relaxed);
 }
 
 pub fn current_task_title() -> String {
@@ -218,6 +222,7 @@ pub fn new_ai_space(title: Option<&str>) -> Option<(u64, String)> {
         .unwrap_or(&t)
         .to_string();
     AI_SPACE_ID.store(id, AtomicOrdering::Relaxed);
+    AI_TASK_FINISHED.store(false, AtomicOrdering::Relaxed);
     eprintln!("[rust-mcp-browser] AI task space ready: id={id} name={name}");
     Some((id, name))
 }
@@ -670,8 +675,18 @@ pub struct BrowserSession {
 
 const SNAPSHOT_JS: &str = r#"(() => {
   const MAX = __MAX__;
+  // Refs are snapshot-scoped: every snapshot hands out fresh monotonic numbers and remembers
+  // the previous ones, so acting on an old ref yields a clear stale_ref instead of silently
+  // hitting whatever element now sits at that position.
+  const prev = globalThis.__rmbEls instanceof Map ? Array.from(globalThis.__rmbEls.keys()) : [];
+  if (prev.length) {
+    const old = globalThis.__rmbOldRefs instanceof Set ? globalThis.__rmbOldRefs : new Set();
+    for (const k of prev) old.add(k);
+    globalThis.__rmbOldRefs = old;
+  }
   const els = new Map();
   globalThis.__rmbEls = els;
+  let seq = typeof globalThis.__rmbRefSeq === 'number' ? globalThis.__rmbRefSeq : 0;
   const clean = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
   const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="combobox"],[role="tab"],[contenteditable="true"],[onclick]';
   const nodes = Array.from(document.querySelectorAll(selector));
@@ -694,7 +709,7 @@ const SNAPSHOT_JS: &str = r#"(() => {
       label = el.getAttribute('aria-label') || el.innerText || el.textContent || '';
     }
     label = clean(label).slice(0, 80);
-    const ref = 'e' + (items.length + 1);
+    const ref = 'e' + (++seq);
     els.set(ref, el);
     const item = { ref: ref, tag: tag };
     if (type) item.type = type;
@@ -704,14 +719,27 @@ const SNAPSHOT_JS: &str = r#"(() => {
     if ((tag === 'input' || tag === 'textarea') && el.value) item.value = clean(el.value).slice(0, 80);
     items.push(item);
   }
+  globalThis.__rmbRefSeq = seq;
   const text = clean(document.body ? document.body.innerText : '').slice(0, 2000);
   return { title: document.title, url: location.href, count: items.length, elements: items, text: text };
 })()"#;
 
 const CLICK_JS: &str = r#"(() => {
   const t = __TARGET__;
-  const el = /^e\d+$/.test(t) && globalThis.__rmbEls ? globalThis.__rmbEls.get(t) : document.querySelector(t);
-  if (!el) return { ok: false, error: 'element not found: ' + t };
+  let el = null;
+  if (/^e\d+$/.test(t)) {
+    if (globalThis.__rmbEls instanceof Map && globalThis.__rmbEls.has(t)) {
+      el = globalThis.__rmbEls.get(t);
+      if (!el || !el.isConnected) return { ok: false, error: 'stale_ref: ' + t + ' 元素已脱离文档（页面已变化），请重新 browser_snapshot' };
+    } else if (globalThis.__rmbOldRefs instanceof Set && globalThis.__rmbOldRefs.has(t)) {
+      return { ok: false, error: 'stale_ref: ' + t + ' 来自旧快照，请重新 browser_snapshot' };
+    } else {
+      return { ok: false, error: 'unknown_ref: ' + t + '（请重新 browser_snapshot）' };
+    }
+  } else {
+    el = document.querySelector(t);
+    if (!el) return { ok: false, error: 'element not found: ' + t };
+  }
   el.scrollIntoView({ block: 'center', inline: 'center' });
   const r = el.getBoundingClientRect();
   if (r.width <= 0 || r.height <= 0) return { ok: false, error: 'element is not visible: ' + t };
@@ -721,8 +749,20 @@ const CLICK_JS: &str = r#"(() => {
 const FILL_JS: &str = r#"(() => {
   const t = __TARGET__;
   const text = __TEXT__;
-  const el = /^e\d+$/.test(t) && globalThis.__rmbEls ? globalThis.__rmbEls.get(t) : document.querySelector(t);
-  if (!el) return { ok: false, error: 'element not found: ' + t };
+  let el = null;
+  if (/^e\d+$/.test(t)) {
+    if (globalThis.__rmbEls instanceof Map && globalThis.__rmbEls.has(t)) {
+      el = globalThis.__rmbEls.get(t);
+      if (!el || !el.isConnected) return { ok: false, error: 'stale_ref: ' + t + ' 元素已脱离文档（页面已变化），请重新 browser_snapshot' };
+    } else if (globalThis.__rmbOldRefs instanceof Set && globalThis.__rmbOldRefs.has(t)) {
+      return { ok: false, error: 'stale_ref: ' + t + ' 来自旧快照，请重新 browser_snapshot' };
+    } else {
+      return { ok: false, error: 'unknown_ref: ' + t + '（请重新 browser_snapshot）' };
+    }
+  } else {
+    el = document.querySelector(t);
+    if (!el) return { ok: false, error: 'element not found: ' + t };
+  }
   el.scrollIntoView({ block: 'center', inline: 'center' });
   el.focus();
   const rect = el.getBoundingClientRect();
@@ -747,8 +787,20 @@ const FILL_JS: &str = r#"(() => {
 
 const UPLOAD_CHECK_JS: &str = r#"(() => {
   const t = __TARGET__;
-  const el = /^e\d+$/.test(t) && globalThis.__rmbEls ? globalThis.__rmbEls.get(t) : document.querySelector(t);
-  if (!el) return { ok: false, error: 'element not found: ' + t };
+  let el = null;
+  if (/^e\d+$/.test(t)) {
+    if (globalThis.__rmbEls instanceof Map && globalThis.__rmbEls.has(t)) {
+      el = globalThis.__rmbEls.get(t);
+      if (!el || !el.isConnected) return { ok: false, error: 'stale_ref: ' + t + ' 元素已脱离文档（页面已变化），请重新 browser_snapshot' };
+    } else if (globalThis.__rmbOldRefs instanceof Set && globalThis.__rmbOldRefs.has(t)) {
+      return { ok: false, error: 'stale_ref: ' + t + ' 来自旧快照，请重新 browser_snapshot' };
+    } else {
+      return { ok: false, error: 'unknown_ref: ' + t + '（请重新 browser_snapshot）' };
+    }
+  } else {
+    el = document.querySelector(t);
+    if (!el) return { ok: false, error: 'element not found: ' + t };
+  }
   const tag = el.tagName.toLowerCase();
   if (tag !== 'input' || el.type !== 'file') return { ok: false, error: 'target is not a file input (found ' + tag + (el.type ? ' type=' + el.type : '') + ')' };
   if (el.disabled) return { ok: false, error: 'file input is disabled: ' + t };
@@ -757,8 +809,30 @@ const UPLOAD_CHECK_JS: &str = r#"(() => {
 
 const UPLOAD_HANDLE_JS: &str = r#"(() => {
   const t = __TARGET__;
-  const el = /^e\d+$/.test(t) && globalThis.__rmbEls ? globalThis.__rmbEls.get(t) : document.querySelector(t);
+  let el = null;
+  if (/^e\d+$/.test(t)) {
+    if (globalThis.__rmbEls instanceof Map && globalThis.__rmbEls.has(t)) {
+      el = globalThis.__rmbEls.get(t);
+      if (!el || !el.isConnected) return null;
+    } else {
+      return null;
+    }
+  } else {
+    el = document.querySelector(t);
+  }
   return el || null;
+})()"#;
+
+/// Drop the current snapshot's ref table after arbitrary JS ran in the page, so stale refs
+/// can never resolve to an element whose position may have changed.
+const INVALIDATE_REFS_JS: &str = r#"(() => {
+  if (globalThis.__rmbEls instanceof Map) {
+    const old = globalThis.__rmbOldRefs instanceof Set ? globalThis.__rmbOldRefs : new Set();
+    for (const k of globalThis.__rmbEls.keys()) old.add(k);
+    globalThis.__rmbOldRefs = old;
+    globalThis.__rmbEls = new Map();
+  }
+  return true;
 })()"#;
 
 fn unix_millis() -> u128 {
@@ -1794,6 +1868,138 @@ impl BrowserSession {
             .ok_or_else(|| anyhow!("no active tab yet — call browser_open first"))
     }
 
+    /// One-line task status appended to tool results (mirrors ego's last output line):
+    /// `[space 7 "任务名" ready; tabs 2 active 0]`. States: ready | user_control | stopped | finished.
+    pub async fn state_line(&self) -> String {
+        let finished = AI_TASK_FINISHED.load(AtomicOrdering::Relaxed);
+        let space = AI_SPACE_ID.load(AtomicOrdering::Relaxed);
+        let ack = control_state_ack();
+        let word = if finished {
+            "finished"
+        } else if ack.map(|a| a.stopped).unwrap_or(false) {
+            "stopped"
+        } else if ack.map(|a| a.taken_over).unwrap_or(false) {
+            "user_control"
+        } else {
+            "ready"
+        };
+        let title: String = current_task_title()
+            .chars()
+            .map(|c| if c == '"' || c == '\n' || c == '\r' { ' ' } else { c })
+            .take(40)
+            .collect();
+        let (count, active) = {
+            let g = self.state.lock().await;
+            match g.as_ref() {
+                Some(st) => (st.tabs.len(), if st.tabs.is_empty() { None } else { Some(st.active) }),
+                None => (0, None),
+            }
+        };
+        let mut line = if space != 0 && !finished {
+            format!("[space {space} \"{title}\" {word}")
+        } else {
+            format!("[space none \"{title}\" {word}")
+        };
+        if let Some(active) = active {
+            line.push_str(&format!("; tabs {count} active {active}"));
+        }
+        line.push(']');
+        line
+    }
+
+    /// A fresh task Space starts with no AI tabs: forget the previous task's tab handles (the
+    /// tabs themselves stay open in their own Space; the AI just no longer owns them).
+    pub async fn reset_for_new_task(&self) {
+        let mut g = self.state.lock().await;
+        if let Some(st) = g.as_mut() {
+            st.tabs.clear();
+            st.active = 0;
+        }
+    }
+
+    /// Finish the current AI task (ego-style `finish({keep})`): close the task's own tabs and
+    /// remove the task Space unless `keep` lists tab indexes (0-based, as in browser_tabs) to
+    /// leave open for the user. Only tabs this task opened are considered — tabs in the user's
+    /// other Spaces are never touched.
+    pub async fn finish_task(&self, keep: Option<&[usize]>) -> Result<Value> {
+        let space = AI_SPACE_ID.load(AtomicOrdering::Relaxed);
+        let title = current_task_title();
+        let tabs: Vec<Tab> = {
+            let g = self.state.lock().await;
+            g.as_ref().map(|st| st.tabs.clone()).unwrap_or_default()
+        };
+        let mut keep_idx: Vec<usize> = keep.unwrap_or(&[]).to_vec();
+        keep_idx.sort_unstable();
+        keep_idx.dedup();
+        if let Some(bad) = keep_idx.iter().find(|&&i| i >= tabs.len()) {
+            return Err(anyhow!(
+                "keep index {bad} out of range (task has {} tab(s): 0..{})",
+                tabs.len(),
+                tabs.len().saturating_sub(1)
+            ));
+        }
+        let closed_idx: Vec<usize> = (0..tabs.len()).filter(|i| !keep_idx.contains(i)).collect();
+        let mut space_closed = false;
+        if space != 0 && keep_idx.is_empty() {
+            // Whole task Space goes away: the shell closes its tabs and drops it from the strip.
+            if let Some(port) = control_port() {
+                let path = format!("/control/space?op=close&id={space}");
+                if let Some(v) = control_http_timeout_on(port, "POST", &path, Duration::from_secs(6)) {
+                    space_closed = v.get("closed").and_then(|x| x.as_bool()).unwrap_or(false)
+                        || v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                }
+            }
+            if !space_closed {
+                // Older shell without op=close: best-effort close of this task's tabs.
+                if let Some(port) = control_port() {
+                    let _ = control_http_timeout_on(
+                        port,
+                        "POST",
+                        &format!("/control/space?op=use&id={space}"),
+                        Duration::from_millis(800),
+                    );
+                }
+                for t in &tabs {
+                    let _ = t.close().await;
+                }
+            }
+        } else if !closed_idx.is_empty() {
+            // Partial keep (or launch mode): make the task Space active so closed tabs are
+            // removed from the right Space, then close the non-kept ones one by one.
+            if space != 0 {
+                let _ = control_http("POST", &format!("/control/space?op=use&id={space}"));
+            }
+            for &i in &closed_idx {
+                if let Some(t) = tabs.get(i) {
+                    let _ = t.close().await;
+                }
+            }
+        }
+        if let Some(port) = control_port() {
+            let _ = control_http_timeout_on(port, "POST", "/control/task?op=end", Duration::from_millis(800));
+        }
+        {
+            let mut g = self.state.lock().await;
+            if let Some(st) = g.as_mut() {
+                st.tabs.clear();
+                st.active = 0;
+            }
+        }
+        AI_SPACE_ID.store(0, AtomicOrdering::Relaxed);
+        AI_TASK_FINISHED.store(true, AtomicOrdering::Relaxed);
+        Ok(json!({
+            "ok": true,
+            "action": "end",
+            "task": title,
+            "space": {
+                "id": if space == 0 { Value::Null } else { json!(space) },
+                "closed": space_closed,
+            },
+            "kept": keep_idx,
+            "closed_tabs": closed_idx,
+        }))
+    }
+
     pub async fn open(&self, url: &str, new_tab: bool, wait_ms: Option<u64>) -> Result<Value> {
         let url = normalize_url(url)?;
         self.ensure_started().await?;
@@ -1832,7 +2038,10 @@ impl BrowserSession {
         if let Some(d) = tab.open_dialog() {
             return Err(dialog_open_error(&d));
         }
-        tab.eval(expression).await
+        let v = tab.eval(expression).await?;
+        // Arbitrary page JS may rewrite the DOM: refs from earlier snapshots are stale now.
+        let _ = tab.eval(INVALIDATE_REFS_JS).await;
+        Ok(v)
     }
 
     pub async fn screenshot(&self, path: Option<&str>, full_page: bool) -> Result<Value> {

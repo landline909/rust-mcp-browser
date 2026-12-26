@@ -13,9 +13,12 @@
 ## 调用顺序（从优到次）
 
 1. **MCP 工具 `rmb-browser`**（`browser_task` / `browser_open` / `browser_snapshot` / `browser_screenshot` 等）：
-   - `browser_task action=start title=<任务名>`：确保一个可见的 `rmb-shell`（复用已运行的，或 `--show` 拉起新实例），随后 `POST /control/space?op=new&title=<任务名>` 新建同名空间并激活，返回 `{ok, action:"start", task, space:{id, name}}`；`action=end` 结束任务条。
+   - `browser_task action=start title=<任务名>`：确保一个可见的 `rmb-shell`（复用已运行的，或 `--show` 拉起新实例），随后 `POST /control/space?op=new&title=<任务名>` 新建同名空间并激活，返回 `{ok, action:"start", task, space:{id, name}, state}`；`action=end` 结束任务条并清理任务空间（见下条）。
    - 之后 `browser_open` 走的控制口请求自动带 `space=<id>`，新标签开在该任务空间；若跳过 `browser_task start`，首个 AI 标签也会自动建一个默认「Agent 任务」空间。
    - 附着 rmb-shell 时**不再把用户已有标签吸进来**（AI 只看到自己在任务空间里开的标签）。
+   - `browser_task action=end [keep:[下标…]]`（ego `finish({keep})` 语义）：`keep` 为 0 起标签下标（同 `browser_tabs`）；省略或 `[]` → 调壳 `POST /control/space?op=close&id=N` 关闭任务标签并移除任务空间（永不删最后一个空间）；`keep` 非空 → 只关其余任务标签，保留标签与空间交给用户（`space.closed=false`）；越界报 `keep index N out of range` 且不关任何东西；用户接管/终止时 `end` 被 `-32600` 拒绝。返回 `{ok, action:"end", task, space:{id,closed}, kept, closed_tabs, state}`。
+   - **状态行 `state`**：`browser_task` / `browser_open` / `browser_snapshot` / `browser_act` / `browser_tabs` 的返回对象带 `state`，形如 `[space 2 "任务名" ready; tabs 1 active 0]`；状态词 `ready` / `user_control` / `stopped` / `finished`，任务结束或未建空间时 `space none` 且不带 `tabs` 段。
+   - **快照作用域 ref**：`browser_snapshot` 每次发新的单调号 `eN`，上一批立即作废；`browser_eval` 后同样作废；`browser_act` / `browser_upload` 用旧 ref 会返回 `stale_ref`（元素已脱离文档 / 来自旧快照）或 `unknown_ref`（从未发过号 / 页面已导航），照提示重新 `browser_snapshot`。细则见 [`task-semantics.md`](task-semantics.md)。
    - 找不到壳时回退可见的 Edge/Chrome（`RMB_HEADLESS=1` 才无头）。
 2. **统一 CLI**：`python tools/rmb-browser.py open <url> [--title <任务名>]`（安装后可直接用技能目录里的 `rmb-browser.py`）。只复用本 CLI 自己管理的可见常驻实例（状态文件 `agent-cli-state.json`），没有就可见拉起一个并在其中新建任务空间（独立 `RMB_AGENT_DATA_DIR`，端口从 9222 起找空闲对，用户的 9222/9223 主实例被占用时自动落到 9224/9225）；**默认不会附着用户自己开着的 9222 实例**，要复用其它实例（如视觉走查的 9345）须显式设 `RMB_CDP_PROBE_PORTS=9345` 或 `--cdp-port 9345`。
 3. **直启 `rmb-shell.exe`**：普通命令行就是可见窗口（无需 `--show`）：
@@ -42,6 +45,7 @@
 | `POST /control/space?op=new&title=<名字>` | 新建空间并激活（名字最多 24 字，空则「Agent 任务」），返回 `{"ok":true,"id":N,"name":"…"}` |
 | `POST /control/space?op=rename&id=N&name=<新名>` | 改名 |
 | `POST /control/space?op=use&id=N` | 切换到已有空间 |
+| `POST /control/space?op=close&id=N` | 关掉该空间里剩余的标签并把空间从 `spaces.json` 移除（`finish({keep:[]})` 用；**永不删最后一个空间**；成功 `{"ok":true,"id":N,"closed":true}`，空间不存在或只剩一个 → `409 {"ok":false,"id":N,"closed":false}`） |
 | `POST /control/open?url=<url>[&space=<id>]` | 在指定空间开新标签（`space` 省略或 0 = 当前空间），并激活该空间 |
 
 ## 参数

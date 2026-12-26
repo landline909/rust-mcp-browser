@@ -6,6 +6,12 @@
 
 RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-browser`**，定位「无广告 · 无捆绑推荐 · 默认本地」。
 
+- **任务语义对齐 ego（工作区新增，未改版本号 / 未重打安装包）**：
+  - **状态行 `state`**：`browser_task` / `browser_open` / `browser_snapshot` / `browser_act` / `browser_tabs` 的返回对象多一个 `state` 字段，形如 `[space 2 "任务名" ready; tabs 1 active 0]`；状态词 `ready` / `user_control`（用户点了接管）/ `stopped`（用户点了终止）/ `finished`（本次任务已 `end`），任务结束或未建空间时 `space none`、且不带 `tabs` 段。只是观测字段，拒绝仍走原守卫。
+  - **快照作用域 ref**：每批 `eN` 只属于产出它的那次 `browser_snapshot`（`N` 单调递增不重号）；再拍快照、或 `browser_eval` 之后，上一批一律作废。`browser_act` / `browser_upload` 用到旧 ref 时按情况拒绝：元素被页面移除 → `stale_ref: eN 元素已脱离文档…`；上一批 / eval 之后 → `stale_ref: eN 来自旧快照…`；从未发过号或页面已导航 → `unknown_ref: eN…`。不再出现旧 ref 撞上新号、静默点到别处元素的情况（比 ego 的「跨快照保号、仅 cdp/脱离后失效」更严，理由见契约文档）。
+  - **`finish({ keep })`**：`browser_task action=end` 新增 `keep?: number[]`（0 起标签下标，同 `browser_tabs`）。省略或 `[]` → 壳执行 `POST /control/space?op=close&id=N`：关闭任务空间里的标签并把该空间从 `spaces.json` 移除（**永不删最后一个空间**，别的空间没标签时先补开新标签页保窗）；`keep` 非空 → 只关不在 `keep` 里的任务标签，保留的标签和空间留在浏览器交给用户（`space.closed=false`）；下标越界直接报 `keep index N out of range`，标签与空间都不动、任务仍进行中；用户接管 / 终止时 `end` 仍被守卫拒绝（不会在用户手里关标签）。只动本任务自己开的标签，不碰用户空间。
+  - 契约全文（含判定树、返回结构、护栏断言、与 ego 差异、已知边界）：[`docs/task-semantics.md`](docs/task-semantics.md)；端到端护栏 `tests/task_semantics.py`（独立临时 profile + 9345/9346 端口，2026-12-27 实跑 `TASK SEMANTICS OK`）；ego 运行态实测依据：`D:/AI/workbuddy/电脑/ego运行态实测-20261227/`。
+
 - **安装包补齐 MCP 服务端 + 一键连接器 + 干净环境可证（0.7.21，P0 修复）**：
   - **安装包组成件**：`RMB-Browser-Setup-0.7.21.exe` 装齐 `rmb-shell.exe`（外壳）+ `rust-mcp-browser.exe`（MCP 服务端，与壳装在同一个目录）+ `ocr/`（离线取字 RapidOCR-json + 模型）+ CEF runtime（`libcef.dll`、`.pak`、`locales/` 等）+ 许可证文件。此前 0.2.0–0.7.20 的安装包从未包含 `rust-mcp-browser.exe`（`build-installer.sh` 只拷壳与 CEF），开发机上能用只是因为旧 `mcp.json` 指向仓库构建产物。
   - **打包**：`installer/build-installer.sh` 从 `$REL_DIR` / `$MCP_REL_DIR`（默认同 `$REL_DIR`）拷贝 `rust-mcp-browser.exe` 到 `$PAYLOAD`，缺该 exe 立刻报错退出，并打印 `rmb-shell.exe` 与 `rust-mcp-browser.exe` 的 size / sha256 供验收对账。
@@ -87,12 +93,12 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 | 工具 | 作用 |
 |---|---|
-| `browser_open` | 打开 URL（复用当前标签或 `new_tab: true`），返回 `tab/url/title` |
-| `browser_snapshot` | 抓取页面可交互元素（带 `ref`，如 `e3`）和最多 2000 字可见文本 |
-| `browser_act` | 按顺序执行步骤：`click`、`fill`、`scroll`、`wait`；`target` 用快照 `ref` 或 CSS 选择器 |
-| `browser_eval` | 在页面上下文执行 JS 表达式并返回 JSON 值 |
+| `browser_open` | 打开 URL（复用当前标签或 `new_tab: true`），返回 `tab/url/title/state` |
+| `browser_snapshot` | 抓取页面可交互元素（带本次快照专属 `ref`，如 `e3`）和最多 2000 字可见文本；返回 `state`。ref 只对本次快照有效，再快照或 `browser_eval` 后作废（`stale_ref` / `unknown_ref`） |
+| `browser_act` | 按顺序执行步骤：`click`、`fill`、`scroll`、`wait`；`target` 用本次快照的 `ref` 或 CSS 选择器；返回逐步结果与 `state` |
+| `browser_eval` | 在页面上下文执行 JS 表达式并返回 JSON 值；执行后此前快照的 ref 全部作废 |
 | `browser_screenshot` | 截 PNG 存本地文件（可全页） |
-| `browser_task` | **AI 任务条**（0.7.0 起）：`action: "start"` + `title` 开始一个命名任务（窗口底部任务条显示任务名与 `Agent 正在控制`），`action: "end"` 结束。任务被用户「终止」后返回 `-32600 task_stopped`，被「接管」后返回 `-32600 user_takeover`；用户点「恢复 AI」/「交还 AI」后恢复可用 |
+| `browser_task` | **AI 任务条 + 任务空间**：`action: "start"` + `title` 开始一个命名任务（窗口底部任务条显示任务名与 `Agent 正在控制`，并新建同名空间），`action: "end"` 结束任务并可选 `keep: [下标…]` 留标签给用户（省略 = 关任务标签并移除任务空间）；返回 `state`。任务被用户「终止」后返回 `-32600 task_stopped`，被「接管」后返回 `-32600 user_takeover`；用户点「恢复 AI」/「交还 AI」后恢复可用 |
 | `browser_ocr` | **离线取字**（0.7.0 起）：内置 RapidOCR 识别图片文字，不联网。`image`（本地图片路径）/ `image_base64`（可带 `data:` 前缀）/ 都不给则对当前标签截图识字（`full_page: true` 整页）；返回 `{ok, source, engine, count, text, lines?}`，`include_boxes: true` 时带每行 `text/score/box` |
 | `browser_tabs` | 标签页管理：`list` / `new` / `switch` / `close`；`list` 会自动纳入页面自己弹出的 `window.open` / `target=_blank` 新标签 |
 | `browser_key` | 发送键盘按键或直接输入文本：`key`（如 `Enter` / `Control+A` / `Shift+B` / `ArrowLeft` / `Backspace`，或单字符）、`text`（逐字符键入，支持换行/制表）、`repeat`、`delay_ms` |
@@ -103,8 +109,8 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 | `browser_import` | 让 `rmb-shell` 把本机其它浏览器的收藏夹与已保存密码导入 RMB 浏览器（等同于界面里的导入按钮 / 启动自动导入）。`what` 可选 `all`（默认）/ `bookmarks` / `passwords`；返回 `{ok, report:{bookmarks_added, bookmarks_skipped, passwords_added, passwords_existing, passwords_app_bound, passwords_failed, notes}}` |
 | `browser_network` | 网络控制与观测：`block`/`unblock`（URL 模式，`*`/`?` 通配，纯文本按子串匹配；`unblock` 省略 `urls` 清空全部）、`headers`/`clear_headers`（附加请求头）、`offline`/`online`（离线，所有请求失败）、`mock`/`unmock`（按 URL 模式本地回包：`pattern`/`status`/`body`/`content_type`/`response_headers`，自动补 CORS 头，并对 `OPTIONS` 预检回 204）、`log`/`clear_log`（最近请求/响应/失败/mock/blocked 事件，可按 `filter` 过滤、`limit` 截取）、`reset`、`info` |
 
-典型循环：`browser_open` → `browser_task`（`start`，给任务起名）→ `browser_snapshot` → `browser_act`（用快照里的 ref）→ `browser_snapshot` → `browser_task`（`end`）。
-快照 ref 在下一次 `browser_snapshot` 之前保持有效；点击使用真实鼠标事件（CDP `Input`），填表用原生 value setter 并派发 `input`/`change`。
+典型循环：`browser_task`（`start`，给任务起名）→ `browser_open` → `browser_snapshot` → `browser_act`（只用**本次**快照里的 ref）→ `browser_snapshot` → … → `browser_task`（`end`；要留页面给用户就带 `keep:[下标]`）。
+快照 ref 是**快照作用域**的：只到下一次 `browser_snapshot` 或 `browser_eval` 为止，过期会被明确拒绝（`stale_ref` / `unknown_ref`），照提示重拍即可；每个结果都带 `state` 状态行可判断任务处于 `ready` / `user_control` / `stopped` / `finished`。点击使用真实鼠标事件（CDP `Input`），填表用原生 value setter 并派发 `input`/`change`。细则见 [`docs/task-semantics.md`](docs/task-semantics.md)。
 
 ### 离线取字 OCR（0.7.0 起）
 
@@ -235,7 +241,7 @@ rmb-shell.exe --headless=new --screenshot=out.png --window-size=96,96 \
 2. 探测本机已运行的 `rmb-shell`（`RMB_CDP_PROBE_PORTS`，默认 `9222`，用 `端口+1` 的 `/control/state` 返回 `{busy,takenOver,stopped}` 指纹确认）→ 直接附着；附着时**不接管用户已有标签**，AI 标签走控制口 `POST /control/open` 进自己的任务空间；
 3. 没有已运行的实例 → 找到 `rmb-shell.exe` 后在空闲连续端口对（CDP / 控制口）上以 `--show` 拉起**可见**窗口（不再传 `--hidden` 及隐藏专用参数）；
 4. 找不到 `rmb-shell`（或启动失败）→ 回退可见 Edge/Chrome（设 `RMB_HEADLESS=1` 才无头）；
-5. `browser_task action=start title=<任务名>`：确保实例 → `POST /control/space?op=new&title=…` 新建同名空间并激活（状态栏可见任务条）→ 返回 `space:{id,name}`；随后 `browser_open` 自动带 `&space=<id>` 在任务空间开标签。`action=end` 结束任务条。壳还支持空间总览（`rmb-overview://`）、`Ctrl+Shift+N` 新建空间等手动管理。
+5. `browser_task action=start title=<任务名>`：确保实例 → `POST /control/space?op=new&title=…` 新建同名空间并激活（状态栏可见任务条）→ 返回 `space:{id,name}`；随后 `browser_open` 自动带 `&space=<id>` 在任务空间开标签。`action=end [keep:[下标…]]` 结束任务条：不带 `keep` 时调壳的 `POST /control/space?op=close&id=N` 关任务标签并移除任务空间，带 `keep` 时保留指定标签与空间交给用户；返回 `space:{id,closed}`、`kept`、`closed_tabs` 与 `state`。壳还支持空间总览（`rmb-overview://`）、`Ctrl+Shift+N` 新建空间等手动管理。
 6. 只有显式 `--hidden` / `RMB_HIDDEN=1`（且未给 `--show`/`RMB_SHOW_WINDOW=1`）才会隐藏窗口——保留作调试开关，AI 不用。
 
 agent 统一入口 `python tools/rmb-browser.py {status|ensure|open|stop} [--json]`（Python 3.8+ 标准库，无第三方依赖）：`ensure` 复用自己管理的可见常驻实例（状态文件 `agent-cli-state.json`；默认不探测、不附着用户的 9222 主实例，控制口只认 `CDP+1`，`RMB_CDP_PROBE_PORTS` / `--cdp-port` 才显式指定复用端口）或可见拉起新实例并新建任务空间（`--title` / `RMB_TASK_TITLE`，默认「Agent 任务」），`open <url>` 走控制口在任务空间里开新标签。完整调用规范、参数/环境变量表与示例见 [`docs/agent-invocation.md`](docs/agent-invocation.md)；用户级技能模板见 `skills/rmb-browser/SKILL.md`。

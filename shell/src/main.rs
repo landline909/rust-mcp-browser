@@ -1396,7 +1396,9 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
         }
         // AI task Space management (ego-style TaskSpace): `op=new` creates a fresh Space
         // named `title` (default "Agent 任务") for the AI task and switches to it; `op=rename`
-        // renames the Space `id`; `op=use` switches to `id`. Answers with {ok, id, name}.
+        // renames the Space `id`; `op=use` switches to `id`; `op=close` removes the Space `id`
+        // after closing its tabs (finish; never the last Space). Answers with {ok, id, name}
+        // or {ok, id, closed}.
         ("POST", "/control/space") => {
             let op = query_param(query, "op").unwrap_or_else(|| "new".to_string());
             let name = query_param(query, "title")
@@ -1594,6 +1596,12 @@ wrap_task! {
                         switch_space_now(self.id);
                     }
                     serde_json::json!({ "ok": exists, "id": self.id })
+                }
+                // Finish helper (ego-style finish({keep: []})): close whatever is left in this
+                // AI task Space and drop it from the strip; never removes the last Space.
+                "close" => {
+                    let closed = close_space_now(self.id);
+                    serde_json::json!({ "ok": closed, "id": self.id, "closed": closed })
                 }
                 _ => match create_ai_space_now(&self.name) {
                     Some((id, title)) => {
@@ -7741,6 +7749,98 @@ fn create_ai_space_now(name: &str) -> Option<(u64, String)> {
         show_tab_in_content(ui, None);
         Some((id, title))
     })
+}
+
+/// Finish helper: remove an AI task Space after its task ended (ego-style `finish({keep: []})`).
+/// Any tabs still in it are closed; another Space is guaranteed to remain (with a tab), so the
+/// window never closes. Refuses when `id` is missing or is the only Space left. UI thread only.
+fn close_space_now(id: u64) -> bool {
+    // 1) Pick a surviving Space and make sure it has a tab so closing ours can't close the window.
+    let other = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        if ui.spaces.len() <= 1 {
+            return None;
+        }
+        let idx = ui.space_index_of(id)?;
+        let (other_id, other_tabs) = ui
+            .spaces
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .map(|(_, s)| (s.id, s.tabs.len()))
+            .next()?;
+        Some((other_id, other_tabs))
+    });
+    let Some((other_id, other_tabs)) = other else {
+        return false;
+    };
+    if other_tabs == 0 {
+        switch_space_now(other_id);
+        open_new_tab(ntp::NEWTAB_URL);
+    }
+    // 2) Close the tabs still in the Space being removed (tab removal works on the active Space).
+    let tabs: Vec<u64> = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return Vec::new();
+        };
+        ui.space_index_of(id)
+            .map(|i| ui.spaces[i].tabs.iter().map(|t| t.id).collect())
+            .unwrap_or_default()
+    });
+    if !tabs.is_empty() {
+        let already_active = UI.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|ui| ui.active_space_ref().map(|s| s.id) == Some(id))
+                .unwrap_or(false)
+        });
+        if !already_active {
+            switch_space_now(id);
+        }
+        for tid in &tabs {
+            close_tab_now(*tid);
+        }
+    }
+    // 3) Drop the now-empty Space entry (never the last one).
+    let removed = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return false;
+        };
+        let Some(idx) = ui.space_index_of(id) else {
+            return false;
+        };
+        if ui.spaces.len() <= 1 || !ui.spaces[idx].tabs.is_empty() {
+            return false;
+        }
+        ui.spaces.remove(idx);
+        if idx < ui.active_space {
+            ui.active_space -= 1;
+        }
+        if ui.active_space >= ui.spaces.len() {
+            ui.active_space = ui.spaces.len() - 1;
+        }
+        save_spaces(ui);
+        rebuild_tab_bar(ui);
+        update_tab_styles(ui);
+        session_save_now(ui);
+        dbg_ui!("[rmb-space] removed finished AI task space id={id}");
+        true
+    });
+    if removed {
+        // Make the window show the surviving Space's tab (switch_space_now is a no-op when shown).
+        let next_id = UI.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .and_then(|ui| ui.spaces.get(ui.active_space).map(|s| s.id))
+        });
+        if let Some(next_id) = next_id {
+            switch_space_now(next_id);
+        }
+    }
+    removed
 }
 
 /// Rename Space `id` (used when an AI task announces its title). UI thread only.

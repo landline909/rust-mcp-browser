@@ -96,12 +96,17 @@ impl ActStep {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct TaskParams {
     /// "start" announces a new task: opens a new AI Space named after the task in the visible
-    /// browser and shows the title on the bottom task bar; "end" finishes the task and hides
-    /// the task bar.
+    /// browser and shows the title on the bottom task bar; "end" finishes the task: closes the
+    /// task's own tabs and removes the task Space, unless `keep` lists tab indexes to leave
+    /// open for the user.
     action: String,
     /// Task title, shown on the task bar and used as the new Space's name (start only;
     /// default "Agent 任务").
     title: Option<String>,
+    /// end only: 0-based tab indexes (as returned by browser_tabs) to keep open for the user.
+    /// Default [] = close every task tab and the task Space. The kept tabs and the Space stay
+    /// in the browser; tabs in the user's own Spaces are never touched.
+    keep: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -263,6 +268,21 @@ fn pretty(v: Value) -> Result<String, ErrorData> {
         .map_err(|e| ErrorData::internal_error(format!("serialize result: {e}"), None))
 }
 
+impl BrowserServer {
+    /// Attach the one-line task state (`state`) to object results (ego-style status line).
+    async fn with_state(&self, mut v: Value) -> Value {
+        if v.is_object() {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "state".to_string(),
+                    Value::String(self.session.state_line().await),
+                );
+            }
+        }
+        v
+    }
+}
+
 #[tool_router]
 impl BrowserServer {
     fn new() -> Self {
@@ -284,7 +304,7 @@ impl BrowserServer {
     }
 
     #[tool(
-        description = "Start or finish a named AI task in the browser (ego-style TaskSpace). action=start brings up the visible RMB Browser if needed, shows the bottom task bar with the title, \"Agent 正在控制\" and the 接管 / 终止任务 buttons, and opens a NEW Space named after the task (default title \"Agent 任务\") — all following browser_* tabs open in that Space so the user can watch and take over without their own tabs being touched. Returns { ok, action, task, space: { id, name } }. Call it again with a new title for a new goal to get another fresh Space. action=end finishes the task and hides the bar (the Space stays for review). If the user clicked 接管 or 终止任务, start is refused with user_takeover / task_stopped."
+        description = "Start or finish a named AI task in the browser (ego-style TaskSpace). action=start brings up the visible RMB Browser if needed, shows the bottom task bar with the title, \"Agent 正在控制\" and the 接管 / 终止任务 buttons, and opens a NEW Space named after the task (default title \"Agent 任务\") — all following browser_* tabs open in that Space so the user can watch and take over without their own tabs being touched. Returns { ok, action, task, space: { id, name } }. Call it again with a new title for a new goal to get another fresh Space. action=end finishes the task like ego finish({ keep }): closes the task's own tabs and removes the task Space unless keep lists tab indexes (0-based, as in browser_tabs) to leave open for the user; returns { ok, action, task, space: { id, closed }, kept, closed_tabs }. If the user clicked 接管 or 终止任务, calls are refused with user_takeover / task_stopped."
     )]
     async fn browser_task(&self, Parameters(p): Parameters<TaskParams>) -> Result<String, ErrorData> {
         let op = p.action.trim().to_ascii_lowercase();
@@ -293,13 +313,20 @@ impl BrowserServer {
         }
         let title = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
         if op == "end" {
-            let _ = browser::control_task("end", None);
-            let cur = browser::current_task_title();
-            return pretty(serde_json::json!({
-                "ok": true,
-                "action": op,
-                "task": title.unwrap_or(cur.as_str()),
-            }));
+            // A user takeover / stop must not be worked around: do not close tabs under the user.
+            guard_takeover("browser_task")?;
+            let keep: Vec<usize> = p
+                .keep
+                .unwrap_or_default()
+                .into_iter()
+                .map(|i| i as usize)
+                .collect();
+            let v = self
+                .session
+                .finish_task(if keep.is_empty() { None } else { Some(&keep) })
+                .await
+                .map_err(mcp_err)?;
+            return pretty(self.with_state(v).await);
         }
         // start: visible browser first (attach or launch), then announce + create the Space.
         self.session.ensure_started().await.map_err(mcp_err)?;
@@ -317,16 +344,21 @@ impl BrowserServer {
             }
         }
         let space = browser::new_ai_space(Some(task_title));
-        pretty(serde_json::json!({
+        if space.is_some() {
+            // A new task Space starts with no AI tabs: don't carry the previous task's handles.
+            self.session.reset_for_new_task().await;
+        }
+        let v = serde_json::json!({
             "ok": true,
             "action": op,
             "task": task_title,
             "space": space.map(|(id, name)| serde_json::json!({ "id": id, "name": name })),
-        }))
+        });
+        pretty(self.with_state(v).await)
     }
 
     #[tool(
-        description = "Open a URL in the local Chromium-based browser. Reuses the active tab unless new_tab=true. Returns tab index, final url and title."
+        description = "Open a URL in the local Chromium-based browser. Reuses the active tab unless new_tab=true. Returns tab index, final url, title and state."
     )]
     async fn browser_open(
         &self,
@@ -338,11 +370,11 @@ impl BrowserServer {
             .open(&p.url, p.new_tab.unwrap_or(false), p.wait_ms)
             .await
             .map_err(mcp_err)?;
-        pretty(v)
+        pretty(self.with_state(v).await)
     }
 
     #[tool(
-        description = "Capture interactive elements of the active page. Returns JSON with title, url, count, elements (ref, tag, type, text, id, href, value) and text (first 2000 chars of visible page text). Refs like e3 stay valid until the next browser_snapshot in the same tab."
+        description = "Capture interactive elements of the active page. Returns JSON with title, url, count, elements (ref, tag, type, text, id, href, value), text (first 2000 chars of visible page text) and state (one-line task status). Refs like e3 are snapshot-scoped: valid only until the next browser_snapshot or browser_eval in the same tab (and only while the element stays in the document); stale refs are rejected with stale_ref — take a new browser_snapshot and use its refs."
     )]
     async fn browser_snapshot(
         &self,
@@ -354,11 +386,11 @@ impl BrowserServer {
             .snapshot(p.max_elements.unwrap_or(80) as usize)
             .await
             .map_err(mcp_err)?;
-        pretty(v)
+        pretty(self.with_state(v).await)
     }
 
     #[tool(
-        description = "Run actions in order on the active tab. Each step: op=click(target), op=fill(target,text), op=upload(target,files), op=scroll(dx,dy), op=wait(ms). target is a snapshot ref like e3 or a CSS selector. Returns per-step results, current url and title."
+        description = "Run actions in order on the active tab. Each step: op=click(target), op=fill(target,text), op=upload(target,files), op=scroll(dx,dy), op=wait(ms). target is a snapshot ref like e3 or a CSS selector. Returns per-step results, current url, title and state. A stale or unknown ref fails with stale_ref / unknown_ref — take a fresh browser_snapshot and use its refs."
     )]
     async fn browser_act(
         &self,
@@ -373,11 +405,11 @@ impl BrowserServer {
             );
         }
         let v = self.session.act(&actions).await.map_err(mcp_err)?;
-        pretty(v)
+        pretty(self.with_state(v).await)
     }
 
     #[tool(
-        description = "Evaluate a JavaScript expression in the active tab and return its JSON value (undefined becomes null). Wrap statements in an IIFE expression."
+        description = "Evaluate a JavaScript expression in the active tab and return its JSON value (undefined becomes null). Wrap statements in an IIFE expression. After browser_eval, snapshot refs become stale; take a new browser_snapshot before acting by ref."
     )]
     async fn browser_eval(
         &self,
@@ -438,7 +470,7 @@ impl BrowserServer {
             .tabs(&p.op, p.index, p.url.as_deref())
             .await
             .map_err(mcp_err)?;
-        pretty(v)
+        pretty(self.with_state(v).await)
     }
 
     #[tool(
