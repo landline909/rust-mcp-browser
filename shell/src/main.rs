@@ -31,6 +31,7 @@ mod perms;
 mod platform;
 mod session;
 mod settings;
+mod ui_kit;
 mod ui_windows;
 mod update;
 mod vault;
@@ -156,9 +157,32 @@ const COLOR_INCOGNITO_PRESSED: u32 = 0xFF_6A32_C9;
 const COLOR_ICON: u32 = 0xFF_5F63_68;
 const COLOR_ICON_HOVER: u32 = 0xFF_1F1F_1F;
 const COLOR_WIN_CLOSE_HOVER: u32 = 0xFF_E811_23;
+// Secondary-window tokens (Batch 2 spec §3; same values as the NTP page CSS).
+const COLOR_BG: u32 = 0xFFFF_FFFF;
+const COLOR_SURFACE_1: u32 = 0xFF_F7F7_F7;
+const COLOR_ROW_HOVER: u32 = 0xFF_F5F6_F8;
+const COLOR_TEXT_MUTED: u32 = 0xFF_8086_8B;
+const COLOR_ACCENT: u32 = 0xFF_1A73_E8;
+const COLOR_ACCENT_HOVER: u32 = 0xFF_1765_CC;
+const COLOR_DANGER: u32 = 0xFF_C42B_1C;
+const COLOR_DANGER_HOVER: u32 = 0xFF_FCE8_E6;
+// Reserved for the Batch 2B windows (history / downloads / settings); defined here so every
+// window reads the same palette.
+#[allow(dead_code)]
+const COLOR_BTN_SECONDARY_HOVER: u32 = 0xFF_F8F9_FA;
+#[allow(dead_code)]
+const COLOR_BORDER_SUBTLE: u32 = 0xFF_ECEE_F1;
+#[allow(dead_code)]
+const COLOR_FIELD_BORDER: u32 = 0xFF_DADC_E0;
+#[allow(dead_code)]
+const COLOR_FOCUS_RING: u32 = 0xFF_D2E3_FC;
+#[allow(dead_code)]
+const COLOR_TEXT_FAINT: u32 = 0xFF_9AA0_A6;
 /// Font lists for the CEF Views controls.
 const UI_FONT: &str = "Microsoft YaHei UI, 13px";
 const UI_FONT_SMALL: &str = "Microsoft YaHei UI, 12px";
+#[allow(dead_code)]
+const UI_FONT_TITLE: &str = "Microsoft YaHei UI, Bold 15px";
 
 // Window accelerator command ids (main window only).
 const CMD_NEW_TAB: i32 = 1001;
@@ -973,6 +997,7 @@ fn apply_hover_list(list: &mut [HoverTarget], x: i32, y: i32, pressed: bool, for
 fn apply_hover(x: i32, y: i32, pressed: bool, force: bool) {
     HOVER_FIXED.with(|cell| apply_hover_list(&mut cell.borrow_mut(), x, y, pressed, force));
     HOVER_BOOKMARKS.with(|cell| apply_hover_list(&mut cell.borrow_mut(), x, y, pressed, force));
+    ui_kit::apply_dialog_hover(x, y, pressed, force);
 }
 
 /// Repaint every chip with the last known cursor position (used when the mode changes while
@@ -1004,6 +1029,8 @@ wrap_task! {
         y: i32,
         pressed: i32,
         force: i32,
+        /// 1 = the main window itself is foreground; 0 = only a secondary window is.
+        main_fg: i32,
     }
     impl Task {
         fn execute(&self) {
@@ -1015,11 +1042,12 @@ wrap_task! {
             let pressed = self.pressed != 0;
             let was_pressed = LAST_CURSOR.with(|c| c.get().2);
             LAST_CURSOR.with(|c| c.set((x, y, pressed)));
-            if pressed && !was_pressed && self.inside != 0 && drag_strip_contains(x, y) {
+            let main_fg = self.main_fg != 0;
+            if main_fg && pressed && !was_pressed && self.inside != 0 && drag_strip_contains(x, y) {
                 #[cfg(windows)]
                 handle_drag_strip_press(x, y);
             }
-            if self.pressed == 0 {
+            if self.pressed == 0 || !main_fg {
                 PENDING_RESTORE_DRAG.with(|c| c.set(None));
                 #[cfg(windows)]
                 WINDOW_DRAG.with(|c| c.set(None));
@@ -1036,32 +1064,35 @@ wrap_task! {
             apply_hover(x, y, pressed, self.force != 0);
             if self.force != 0 {
                 // Window just gained foreground: re-apply tab colours now that views are painted.
+                ui_kit::repaint_backgrounds();
                 UI.with(|cell| {
                     if let Some(ui) = cell.borrow().as_ref() {
                         update_tab_styles(ui);
                     }
                 });
             }
-            update_space_preview(x, y, self.inside != 0);
+            update_space_preview(x, y, self.inside != 0 && main_fg);
         }
     }
 }
 
-/// Poll the cursor while the main window is foreground; post only when something changes.
-/// `force` is set when the window (re)gains foreground so every chip's normal colour is
-/// repainted even if CEF reset backgrounds on a theme change.
+/// Poll the cursor while the main window (or an open secondary window) is foreground; post
+/// only when something changes. `force` is set when the window (re)gains foreground so every
+/// chip's normal colour is repainted even if CEF reset backgrounds on a theme change.
 fn start_hover_poller() {
     std::thread::spawn(move || {
-        let mut last: Option<(i32, i32, i32, bool, bool)> = None;
+        let mut last: Option<(i32, i32, i32, bool, bool, bool)> = None;
         let mut was_fg = false;
         loop {
             std::thread::sleep(Duration::from_millis(40));
-            let mut cur: (i32, i32, i32, bool, bool) = (0, -100_000, -100_000, false, false);
+            let mut cur: (i32, i32, i32, bool, bool, bool) =
+                (0, -100_000, -100_000, false, false, false);
             let hwnd = MAIN_WINDOW_HWND.load(Ordering::Relaxed);
             if hwnd != 0 {
                 unsafe {
                     let fg = GetForegroundWindow() as isize;
-                    let fg_match = fg == hwnd;
+                    let main_fg = fg == hwnd;
+                    let fg_match = main_fg || ui_kit::is_dialog_window(fg);
                     let force = fg_match && !was_fg;
                     was_fg = fg_match;
                     if fg_match {
@@ -1071,7 +1102,7 @@ fn start_hover_poller() {
                             let x = (pt.x as f32 / scale).round() as i32;
                             let y = (pt.y as f32 / scale).round() as i32;
                             let pressed = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
-                            cur = (1, x, y, pressed, force);
+                            cur = (1, x, y, pressed, force, main_fg);
                         }
                     }
                 }
@@ -1084,6 +1115,7 @@ fn start_hover_poller() {
                     cur.2,
                     if cur.3 { 1 } else { 0 },
                     if cur.4 { 1 } else { 0 },
+                    if cur.5 { 1 } else { 0 },
                 );
                 post_task(ThreadId::UI, Some(&mut task));
             }
@@ -3022,7 +3054,8 @@ fn bm_rebuild_rows() {
         };
         let profile_dir = UI.with(|c| c.borrow().as_ref().map(|u| u.profile_dir.clone()));
         clear_children(&ui.list);
-        for (i, (label, is_folder, url)) in labels.iter().enumerate() {
+        ui_kit::clear_dialog_rows_hover();
+        for (i, (label, _is_folder, url)) in labels.iter().enumerate() {
             let Some(row) = rows.get(i) else { continue };
             let mut delegate = RmbBmRowButton::new(row.clone());
             let Some(btn) =
@@ -3031,43 +3064,13 @@ fn bm_rebuild_rows() {
                 continue;
             };
             btn.set_horizontal_alignment(HorizontalAlignment::LEFT);
-            let color = if *is_folder { COLOR_TEXT_ACTIVE } else { 0xFF_3C4043 };
-            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-                btn.set_text_color(state, color);
-            }
-            let mut v = View::from(&btn);
-            if let Some(url) = url {
-                let Some(row_panel) = panel_create(None) else {
-                    continue;
-                };
-                let Some(layout) = row_panel.set_to_box_layout(Some(&BoxLayoutSettings {
-                    horizontal: 1,
-                    between_child_spacing: 4,
-                    inside_border_horizontal_spacing: 2,
-                    inside_border_vertical_spacing: 0,
-                    cross_axis_alignment: AxisAlignment::CENTER,
-                    default_flex: 0,
-                    ..Default::default()
-                })) else {
-                    continue;
-                };
-                let bytes = profile_dir
-                    .as_ref()
-                    .and_then(|d| favicon::bytes_for_url(d, url));
-                let mut slot_delegate = RmbFaviconSlot::new(18, 22);
-                if let Some(icon_btn) =
-                    label_button_create(Some(&mut slot_delegate), Some(&CefString::from("")))
-                {
-                    icon_btn.set_tooltip_text(None);
-                    favicon::set_icon_image(&icon_btn, bytes.as_deref());
-                    let mut iv = View::from(&icon_btn);
-                    row_panel.add_child_view(Some(&mut iv));
-                }
-                row_panel.add_child_view(Some(&mut v));
-                layout.set_flex_for_view(Some(&mut v), 1);
+            if let Some(row_panel) =
+                ui_kit::list_row(&btn, profile_dir.as_deref(), url.as_deref())
+            {
                 let mut rv = View::from(&row_panel);
                 ui.list.add_child_view(Some(&mut rv));
             } else {
+                let mut v = View::from(&btn);
                 ui.list.add_child_view(Some(&mut v));
             }
         }
@@ -3262,6 +3265,17 @@ fn bm_apply_preset(preset: BmPreset) {
     }
 }
 
+/// Add one header action to a dialog header: wrapped in the ui_kit hover plate when possible.
+fn add_toolbar_chip(header: &Panel, button: &LabelButton) {
+    if let Some(chip) = ui_kit::toolbar_button(button) {
+        let mut v = View::from(&chip);
+        header.add_child_view(Some(&mut v));
+    } else {
+        let mut v = View::from(button);
+        header.add_child_view(Some(&mut v));
+    }
+}
+
 fn open_bookmark_manager(preset: BmPreset) {
     let existing = BM_UI.with(|cell| {
         cell.borrow().as_ref().map(|ui| ui.window.clone()).flatten()
@@ -3275,9 +3289,13 @@ fn open_bookmark_manager(preset: BmPreset) {
         }
     }
 
+    // Fresh dialog: drop any hover plates / remembered surfaces from a previous manager window.
+    ui_kit::clear_dialog_hover();
+    ui_kit::clear_backgrounds();
+
     let mut filter_delegate = RmbBmFilterDelegate::new();
     let filter = textfield_create(Some(&mut filter_delegate)).expect("bm filter");
-    filter.set_placeholder_text(Some(&CefString::from("搜索书签：标题 / 网址 / 文件夹")));
+    ui_kit::search_field(&filter, "搜索书签：标题 / 网址 / 文件夹");
 
     let mut new_bookmark_delegate = RmbBmNewBookmarkButton::new();
     let new_bookmark_button = label_button_create(
@@ -3285,7 +3303,7 @@ fn open_bookmark_manager(preset: BmPreset) {
         Some(&CefString::from("新建书签")),
     )
     .expect("bm new bookmark");
-    set_icon_states(&new_bookmark_button, 0xE710, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
+    set_icon_states(&new_bookmark_button, 0xE710, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
     new_bookmark_button.set_tooltip_text(Some(&CefString::from("新建一条书签（可指定文件夹）")));
 
     let mut new_folder_delegate = RmbBmNewFolderButton::new();
@@ -3294,7 +3312,7 @@ fn open_bookmark_manager(preset: BmPreset) {
         Some(&CefString::from("新建文件夹")),
     )
     .expect("bm new folder");
-    set_icon_states(&new_folder_button, 0xE710, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
+    set_icon_states(&new_folder_button, 0xE710, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
     new_folder_button.set_tooltip_text(Some(&CefString::from("新建一个文件夹")));
 
     let mut import_delegate = RmbBmImportButton::new();
@@ -3311,12 +3329,11 @@ fn open_bookmark_manager(preset: BmPreset) {
     set_icon_states(&backup_button, 0xE715, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
 
     let list = panel_create(None).expect("bm list");
-    list.set_background_color(0xFF_F7F8FA);
+    list.set_background_color(COLOR_BG);
     list.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 0,
-        between_child_spacing: 1,
-        inside_border_horizontal_spacing: 4,
-        inside_border_vertical_spacing: 4,
+        between_child_spacing: 2,
+        inside_border_insets: Insets { top: 4, left: 6, bottom: 4, right: 6 },
         cross_axis_alignment: AxisAlignment::STRETCH,
         default_flex: 0,
         ..Default::default()
@@ -3332,15 +3349,16 @@ fn open_bookmark_manager(preset: BmPreset) {
 
     let mut title_delegate = RmbBmFieldDelegate::new();
     let title_field = textfield_create(Some(&mut title_delegate)).expect("bm title");
-    title_field.set_placeholder_text(Some(&CefString::from("标题（书签标题 / 文件夹名称）")));
+    ui_kit::text_field(&title_field, "标题（书签标题 / 文件夹名称）");
     let mut url_delegate = RmbBmFieldDelegate::new();
     let url_field = textfield_create(Some(&mut url_delegate)).expect("bm url");
-    url_field.set_placeholder_text(Some(&CefString::from("网址（仅书签需要），如 https://example.com")));
+    ui_kit::text_field(&url_field, "网址（仅书签需要），如 https://example.com");
     let mut folder_delegate = RmbBmFieldDelegate::new();
     let folder_field = textfield_create(Some(&mut folder_delegate)).expect("bm folder");
-    folder_field.set_placeholder_text(Some(&CefString::from(
+    ui_kit::text_field(
+        &folder_field,
         "文件夹：留空 = 收藏栏根目录；多级用 / 分隔，如 工作/项目",
-    )));
+    );
 
     let mut save_delegate = RmbBmSaveButton::new();
     let save_button = label_button_create(Some(&mut save_delegate), Some(&CefString::from("保存")))
@@ -3352,22 +3370,16 @@ fn open_bookmark_manager(preset: BmPreset) {
             .expect("bm delete");
     delete_button.set_tooltip_text(Some(&CefString::from("删除选中的书签或文件夹（连同其中书签）")));
 
-    let mut status_delegate = RmbBmStatusLabel::new();
-    let status = label_button_create(Some(&mut status_delegate), Some(&CefString::from("")))
-        .expect("bm status");
-    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        status.set_text_color(state, COLOR_TEXT_INACTIVE);
-    }
-    status.set_horizontal_alignment(HorizontalAlignment::LEFT);
+    let status = ui_kit::status_line("").expect("bm status");
 
-    // header: search + new buttons
+    // header: search + toolbar buttons (32px plates, 8px apart)
     let header = panel_create(None).expect("bm header");
+    header.set_background_color(COLOR_BG);
     let header_layout = header
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
-            between_child_spacing: 6,
-            inside_border_horizontal_spacing: 0,
-            inside_border_vertical_spacing: 0,
+            between_child_spacing: 8,
+            inside_border_insets: Insets { top: 0, left: 0, bottom: 0, right: 0 },
             cross_axis_alignment: AxisAlignment::CENTER,
             default_flex: 0,
             ..Default::default()
@@ -3376,44 +3388,74 @@ fn open_bookmark_manager(preset: BmPreset) {
     let mut filter_view = View::from(&filter);
     header.add_child_view(Some(&mut filter_view));
     header_layout.set_flex_for_view(Some(&mut filter_view), 1);
-    let mut bk_view = View::from(&backup_button);
-    header.add_child_view(Some(&mut bk_view));
-    let mut ib_view = View::from(&import_button);
-    header.add_child_view(Some(&mut ib_view));
-    let mut nb_view = View::from(&new_bookmark_button);
-    header.add_child_view(Some(&mut nb_view));
-    let mut nf_view = View::from(&new_folder_button);
-    header.add_child_view(Some(&mut nf_view));
+    add_toolbar_chip(&header, &backup_button);
+    add_toolbar_chip(&header, &import_button);
+    add_toolbar_chip(&header, &new_bookmark_button);
+    add_toolbar_chip(&header, &new_folder_button);
 
-    let title_row = make_form_row("标题", &title_field);
-    let url_row = make_form_row("网址", &url_field);
-    let folder_row = make_form_row("文件夹", &folder_field);
+    let title_row = ui_kit::form_row("标题", &title_field, COLOR_SURFACE_1).expect("bm title row");
+    let url_row = ui_kit::form_row("网址", &url_field, COLOR_SURFACE_1).expect("bm url row");
+    let folder_row =
+        ui_kit::form_row("文件夹", &folder_field, COLOR_SURFACE_1).expect("bm folder row");
+
+    // Form card: #F7F7F7 surface, 12px padding, fields 8px apart, primary save + danger delete.
+    let card = panel_create(None).expect("bm form card");
+    card.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        between_child_spacing: 8,
+        inside_border_insets: Insets { top: 12, left: 12, bottom: 12, right: 12 },
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 0,
+        ..Default::default()
+    }))
+    .expect("bm form card layout");
+    let card_view = View::from(&card);
+    ui_kit::keep_surface(&card_view, COLOR_SURFACE_1);
+    for row in [&title_row, &url_row, &folder_row] {
+        let mut v = View::from(row);
+        card.add_child_view(Some(&mut v));
+    }
 
     let actions = panel_create(None).expect("bm actions");
     actions
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
-            between_child_spacing: 6,
-            inside_border_horizontal_spacing: 0,
-            inside_border_vertical_spacing: 0,
+            between_child_spacing: 8,
+            inside_border_insets: Insets { top: 0, left: 0, bottom: 0, right: 0 },
             cross_axis_alignment: AxisAlignment::CENTER,
             default_flex: 0,
             ..Default::default()
         }))
         .expect("bm actions layout");
-    for button in [&save_button, &delete_button] {
-        let mut v = View::from(button);
+    let actions_view = View::from(&actions);
+    ui_kit::keep_surface(&actions_view, COLOR_SURFACE_1);
+    let save_plate = ui_kit::primary_button(&save_button);
+    if let Some(plate) = &save_plate {
+        let mut v = View::from(plate);
+        actions.add_child_view(Some(&mut v));
+    } else {
+        let mut v = View::from(&save_button);
         actions.add_child_view(Some(&mut v));
     }
+    let delete_plate = ui_kit::danger_text_button(&delete_button, COLOR_SURFACE_1);
+    if let Some(plate) = &delete_plate {
+        let mut v = View::from(plate);
+        actions.add_child_view(Some(&mut v));
+    } else {
+        let mut v = View::from(&delete_button);
+        actions.add_child_view(Some(&mut v));
+    }
+    let mut actions_child = View::from(&actions);
+    card.add_child_view(Some(&mut actions_child));
 
     let root = panel_create(None).expect("bm root");
+    root.set_background_color(COLOR_BG);
     let root_layout = root
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
             cross_axis_alignment: AxisAlignment::STRETCH,
-            between_child_spacing: 6,
-            inside_border_horizontal_spacing: 12,
-            inside_border_vertical_spacing: 10,
+            between_child_spacing: 12,
+            inside_border_insets: Insets { top: 12, left: 16, bottom: 12, right: 16 },
             default_flex: 0,
             ..Default::default()
         }))
@@ -3423,12 +3465,8 @@ fn open_bookmark_manager(preset: BmPreset) {
     let mut scroll_view_v = View::from(&scroll);
     root.add_child_view(Some(&mut scroll_view_v));
     root_layout.set_flex_for_view(Some(&mut scroll_view_v), 1);
-    for row in [&title_row, &url_row, &folder_row] {
-        let mut v = View::from(row);
-        root.add_child_view(Some(&mut v));
-    }
-    let mut actions_view = View::from(&actions);
-    root.add_child_view(Some(&mut actions_view));
+    let mut card_child = View::from(&card);
+    root.add_child_view(Some(&mut card_child));
     let mut status_view = View::from(&status);
     root.add_child_view(Some(&mut status_view));
 
@@ -3446,7 +3484,7 @@ fn open_bookmark_manager(preset: BmPreset) {
         });
     });
 
-    let mut delegate = RmbBmWindowDelegate::new(RefCell::new(Some(root)));
+    let mut delegate = RmbBmWindowDelegate::new(RefCell::new(Some(root)), RefCell::new(0));
     let win = window_create_top_level(Some(&mut delegate));
     if let Some(w) = win {
         BM_UI.with(|cell| {
@@ -3631,6 +3669,9 @@ wrap_button_delegate! {
 wrap_window_delegate! {
     struct RmbBmWindowDelegate {
         root: RefCell<Option<Panel>>,
+        /// Native handle while the window is open: the hover poller keeps polling when the
+        /// manager (not the main window) is foreground.
+        hwnd: RefCell<isize>,
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
@@ -3653,6 +3694,9 @@ wrap_window_delegate! {
             window.set_title(Some(&CefString::from("收藏夹管理")));
             window.show();
             window.center_window(Some(&Size { width: 840, height: 660 }));
+            let hwnd = window.window_handle().0 as isize;
+            *self.hwnd.borrow_mut() = hwnd;
+            ui_kit::track_dialog_window(hwnd);
             BM_UI.with(|cell| {
                 if let Some(ui) = cell.borrow().as_ref() {
                     ui.filter.request_focus();
@@ -3661,6 +3705,10 @@ wrap_window_delegate! {
             bm_rebuild_rows();
         }
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            let hwnd = *self.hwnd.borrow();
+            ui_kit::untrack_dialog_window(hwnd);
+            ui_kit::clear_dialog_hover();
+            ui_kit::clear_backgrounds();
             BM_UI.with(|cell| {
                 cell.borrow_mut().take();
             });
@@ -4402,6 +4450,7 @@ wrap_task! {
     struct RmbRestyleTask {}
     impl Task {
         fn execute(&self) {
+            ui_kit::repaint_backgrounds();
             UI.with(|cell| {
                 if let Some(ui) = cell.borrow().as_ref() {
                     update_tab_styles(ui);

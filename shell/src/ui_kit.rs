@@ -1,0 +1,330 @@
+//! Shared widget kit for the secondary windows (Batch 2 of the polish work).
+//!
+//! Every helper here only touches colour / size / spacing / hover state. Click handling stays
+//! in the window that owns the button (its own `wrap_button_delegate!`), so a window can swap
+//! its containers for these helpers without moving a single line of business logic.
+//!
+//! CEF 158 limits that shape these helpers (measured in Batch 1, do not fight them):
+//!   * no corner radius: plates are rectangles, `r8`/`r12` are recorded as gaps;
+//!   * no border API on buttons: `secondary_button` uses a flat white plate, the `#DADCE0`
+//!     outline is left for the follow-up (only the `TextField` draws its own 1px border);
+//!   * CEF resets every `SetBackgroundColor` on a theme change, so non-white surfaces are
+//!     remembered in `KEPT_BG` and repainted from `RmbRestyleTask` / the hover poller;
+//!   * hover plates reuse the main window's hover list machinery via two dialog-local lists.
+
+use super::*;
+use cef::*;
+use std::cell::RefCell;
+use std::path::Path;
+use std::sync::Mutex;
+
+// ---------------------------------------------------------------- dialog hover scopes
+
+thread_local! {
+    /// Hover plates of the open secondary window: toolbar plates, buttons, card surfaces.
+    static DIALOG_HOVER: RefCell<Vec<HoverTarget>> = const { RefCell::new(Vec::new()) };
+    /// Hover plates of the dialog's list rows; rebuilt on every list refresh.
+    static DIALOG_ROW_HOVER: RefCell<Vec<HoverTarget>> = const { RefCell::new(Vec::new()) };
+    /// Backgrounds that must survive CEF's theme-change reset (card surface, form labels).
+    static KEPT_BG: RefCell<Vec<(View, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Top-level window handles of open secondary windows. The hover poller runs on a worker
+/// thread, so this is a process-wide list rather than thread-local.
+static DIALOG_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+pub(crate) fn track_dialog_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    if let Ok(mut list) = DIALOG_HWNDS.lock() {
+        if !list.contains(&hwnd) {
+            list.push(hwnd);
+        }
+    }
+}
+
+pub(crate) fn untrack_dialog_window(hwnd: isize) {
+    if let Ok(mut list) = DIALOG_HWNDS.lock() {
+        list.retain(|h| *h != hwnd);
+    }
+}
+
+/// True when `hwnd` is one of our secondary windows (the poller then keeps polling so dialog
+/// rows and buttons get hover feedback while the dialog, not the main window, is foreground).
+pub(crate) fn is_dialog_window(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    DIALOG_HWNDS
+        .lock()
+        .map(|list| list.contains(&hwnd))
+        .unwrap_or(false)
+}
+
+fn push_dialog_hover(rows: bool, view: &View, panel: &Panel, normal: u32, hover: u32, pressed: u32) {
+    let target = HoverTarget {
+        view: view.clone(),
+        panel: panel.clone(),
+        normal,
+        hover,
+        pressed,
+        state: 0,
+        dynamic: 0,
+        tab: 0,
+        reveal: None,
+    };
+    if rows {
+        DIALOG_ROW_HOVER.with(|cell| cell.borrow_mut().push(target));
+    } else {
+        DIALOG_HOVER.with(|cell| cell.borrow_mut().push(target));
+    }
+}
+
+/// Called from `apply_hover` on the UI thread.
+pub(crate) fn apply_dialog_hover(x: i32, y: i32, pressed: bool, force: bool) {
+    DIALOG_HOVER.with(|cell| apply_hover_list(&mut cell.borrow_mut(), x, y, pressed, force));
+    DIALOG_ROW_HOVER.with(|cell| apply_hover_list(&mut cell.borrow_mut(), x, y, pressed, force));
+}
+
+/// Drop the rebuilt rows' hover plates (called before the list is rebuilt).
+pub(crate) fn clear_dialog_rows_hover() {
+    DIALOG_ROW_HOVER.with(|cell| cell.borrow_mut().clear());
+}
+
+/// Drop every hover plate of the dialog (called when the window is destroyed).
+pub(crate) fn clear_dialog_hover() {
+    DIALOG_HOVER.with(|cell| cell.borrow_mut().clear());
+    DIALOG_ROW_HOVER.with(|cell| cell.borrow_mut().clear());
+}
+
+// ---------------------------------------------------------------- theme-reset guard
+
+/// Paint `view` with `color` and remember it so `repaint_backgrounds` can restore it after
+/// CEF wipes every background on a theme change.
+pub(crate) fn keep_surface(view: &View, color: u32) {
+    view.set_background_color(color);
+    KEPT_BG.with(|cell| cell.borrow_mut().push((view.clone(), color)));
+}
+
+pub(crate) fn repaint_backgrounds() {
+    KEPT_BG.with(|cell| {
+        for (view, color) in cell.borrow().iter() {
+            view.set_background_color(*color);
+        }
+    });
+}
+
+/// Forget the remembered surfaces (the dialog owning them is going away).
+pub(crate) fn clear_backgrounds() {
+    KEPT_BG.with(|cell| cell.borrow_mut().clear());
+}
+
+// ---------------------------------------------------------------- primitives
+
+wrap_button_delegate! {
+    struct RmbKitText {
+        w: i32,
+        h: i32,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: self.w, height: self.h }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+fn set_label_colors(button: &LabelButton, normal: u32, hover: u32, pressed: u32) {
+    for (state, color) in [
+        (ButtonState::NORMAL, normal),
+        (ButtonState::HOVERED, hover),
+        (ButtonState::PRESSED, pressed),
+    ] {
+        button.set_text_color(state, color);
+    }
+}
+
+/// Zero-padding plate around one button: paints the hover / pressed colour over the plate and
+/// its button child. `normal` doubles as the surface behind the control, because CEF Views has
+/// no transparent background.
+fn plate(button: &LabelButton, normal: u32, hover: u32, pressed: u32) -> Option<Panel> {
+    let chip = panel_create(None)?;
+    chip.set_background_color(normal);
+    chip.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_insets: Insets { top: 0, left: 0, bottom: 0, right: 0 },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    button.set_background_color(normal);
+    let mut v = View::from(button);
+    chip.add_child_view(Some(&mut v));
+    let chip_view = View::from(&chip);
+    push_dialog_hover(false, &chip_view, &chip, normal, hover, pressed);
+    Some(chip)
+}
+
+// ---------------------------------------------------------------- window chrome
+
+/// 15/600 `#1F1F1F` window title. Kept for the Batch 2B windows (history / downloads / settings).
+#[allow(dead_code)]
+pub(crate) fn window_title(text: &str) -> Option<LabelButton> {
+    let mut d = RmbKitText::new(320, 24);
+    let b = label_button_create(Some(&mut d), Some(&CefString::from(text)))?;
+    b.set_font_list(Some(&CefString::from(UI_FONT_TITLE)));
+    set_label_colors(&b, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE);
+    b.set_horizontal_alignment(HorizontalAlignment::LEFT);
+    Some(b)
+}
+
+/// 12px `#80868B` status line (sits on the window background, 12px above the bottom edge via
+/// the root inset).
+pub(crate) fn status_line(text: &str) -> Option<LabelButton> {
+    let mut d = RmbKitText::new(320, 20);
+    let b = label_button_create(Some(&mut d), Some(&CefString::from(text)))?;
+    b.set_background_color(COLOR_BG);
+    b.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
+    set_label_colors(&b, COLOR_TEXT_MUTED, COLOR_TEXT_MUTED, COLOR_TEXT_MUTED);
+    b.set_horizontal_alignment(HorizontalAlignment::LEFT);
+    Some(b)
+}
+
+// ---------------------------------------------------------------- buttons
+
+/// Header action button: 32px high, icon + 13px label, hover `#F1F3F4`, pressed `#E4E6E8`.
+/// The caller creates the `LabelButton` (it owns the click delegate) and sets its V4 icon.
+pub(crate) fn toolbar_button(button: &LabelButton) -> Option<Panel> {
+    button.set_font_list(Some(&CefString::from(UI_FONT)));
+    set_label_colors(button, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE);
+    plate(button, COLOR_BG, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL)
+}
+
+/// Primary action: `#1A73E8` plate, white 13px label, hover `#1765CC`.
+pub(crate) fn primary_button(button: &LabelButton) -> Option<Panel> {
+    button.set_font_list(Some(&CefString::from(UI_FONT)));
+    set_label_colors(button, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF);
+    plate(button, COLOR_ACCENT, COLOR_ACCENT_HOVER, COLOR_ACCENT_HOVER)
+}
+
+/// Secondary action: white plate, `#1F1F1F` 13px label, hover `#F8F9FA`. The `#DADCE0` 1px
+/// outline from the spec cannot be drawn by CEF Views (no border API) - recorded as a gap.
+#[allow(dead_code)]
+pub(crate) fn secondary_button(button: &LabelButton) -> Option<Panel> {
+    button.set_font_list(Some(&CefString::from(UI_FONT)));
+    set_label_colors(button, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE);
+    plate(
+        button,
+        COLOR_BG,
+        COLOR_BTN_SECONDARY_HOVER,
+        COLOR_PRESSED_NEUTRAL,
+    )
+}
+
+/// Destructive action as a text button: `#C42B1C` 13px label, hover `#FCE8E6`.
+/// `surface` is the colour behind the button (the card it sits on): CEF has no transparent
+/// background, so the resting plate has to match that surface.
+pub(crate) fn danger_text_button(button: &LabelButton, surface: u32) -> Option<Panel> {
+    button.set_font_list(Some(&CefString::from(UI_FONT)));
+    set_label_colors(button, COLOR_DANGER, COLOR_DANGER, COLOR_DANGER);
+    plate(button, surface, COLOR_DANGER_HOVER, COLOR_DANGER_HOVER)
+}
+
+// ---------------------------------------------------------------- inputs
+
+fn style_field(field: &Textfield, placeholder: &str) {
+    field.set_placeholder_text(Some(&CefString::from(placeholder)));
+    // White on the `#F7F7F7` card; CEF still draws its own 1px `#DADCE0` outline and focus ring.
+    field.set_background_color(COLOR_BG);
+}
+
+/// 32px search box (height comes from the caller's `TextfieldDelegate::preferred_size`).
+pub(crate) fn search_field(field: &Textfield, placeholder: &str) {
+    style_field(field, placeholder);
+}
+
+/// 32px form field (same, kept as its own name so call sites read clearly).
+pub(crate) fn text_field(field: &Textfield, placeholder: &str) {
+    style_field(field, placeholder);
+}
+
+// ---------------------------------------------------------------- list & form rows
+
+/// One list row: 36px high (28px control + 4px top/bottom), 10px side padding, 16px favicon
+/// with 8px gap, hover `#F5F6F8`. `url = None` builds an icon-less row (folders).
+pub(crate) fn list_row(
+    button: &LabelButton,
+    profile_dir: Option<&Path>,
+    url: Option<&str>,
+) -> Option<Panel> {
+    button.set_font_list(Some(&CefString::from(UI_FONT)));
+    set_label_colors(button, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE);
+    let row = panel_create(None)?;
+    row.set_background_color(COLOR_BG);
+    let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 8,
+        inside_border_insets: Insets { top: 4, left: 10, bottom: 4, right: 10 },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    if let (Some(dir), Some(url)) = (profile_dir, url) {
+        let mut slot_delegate = RmbFaviconSlot::new(16, 16);
+        if let Some(icon_button) =
+            label_button_create(Some(&mut slot_delegate), Some(&CefString::from("")))
+        {
+            icon_button.set_tooltip_text(None);
+            icon_button.set_background_color(COLOR_BG);
+            let bytes = favicon::bytes_for_url(dir, url);
+            favicon::set_icon_image(&icon_button, bytes.as_deref());
+            let mut iv = View::from(&icon_button);
+            row.add_child_view(Some(&mut iv));
+        }
+    }
+    button.set_background_color(COLOR_BG);
+    let mut bv = View::from(button);
+    row.add_child_view(Some(&mut bv));
+    layout.set_flex_for_view(Some(&mut bv), 1);
+    let row_view = View::from(&row);
+    push_dialog_hover(
+        true,
+        &row_view,
+        &row,
+        COLOR_BG,
+        COLOR_ROW_HOVER,
+        COLOR_ROW_HOVER,
+    );
+    Some(row)
+}
+
+/// Form row on a card: 13px label button (its theme background is painted with the card
+/// surface so it does not show as a white block) + flexed field.
+pub(crate) fn form_row(label: &str, field: &Textfield, surface: u32) -> Option<Panel> {
+    let mut d = RmbKitText::new(78, 28);
+    let lbl = label_button_create(Some(&mut d), Some(&CefString::from(label)))?;
+    lbl.set_font_list(Some(&CefString::from(UI_FONT)));
+    set_label_colors(&lbl, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE);
+    lbl.set_horizontal_alignment(HorizontalAlignment::LEFT);
+    let row = panel_create(None)?;
+    let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 8,
+        inside_border_insets: Insets { top: 0, left: 0, bottom: 0, right: 0 },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let lv = View::from(&lbl);
+    let mut lv_add = View::from(&lbl);
+    row.add_child_view(Some(&mut lv_add));
+    keep_surface(&lv, surface);
+    let mut fv = View::from(field);
+    row.add_child_view(Some(&mut fv));
+    layout.set_flex_for_view(Some(&mut fv), 1);
+    let row_view = View::from(&row);
+    keep_surface(&row_view, surface);
+    Some(row)
+}
