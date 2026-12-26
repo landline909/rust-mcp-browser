@@ -11553,6 +11553,123 @@ wrap_browser_process_handler! {
     }
 }
 
+/// Chromium features that silently rewrite an `http://` navigation to `https://`
+/// (HTTPS-First Mode / HTTPS-Upgrades). RMB 浏览器 keeps the scheme the user (or the
+/// site) asked for: intranet panels, NAS boxes, routers and plain-IP download entries
+/// often have no HTTPS listener at all, and upgrading them turns a working page into
+/// a 404 / certificate error. Disabled unconditionally, not only for local hosts.
+const NO_HTTPS_UPGRADE_FEATURES: &[&str] = &[
+    "HttpsUpgrades",
+    "HttpsFirstMode",
+    "HttpsFirstModeV2ForEngagedSites",
+    "HttpsFirstModeV2ForTypicallySecureUsers",
+    "HttpsFirstBalancedMode",
+    "HttpsFirstBalancedModeAutoEnable",
+    "HttpsFirstModeWithEngagementHeuristic",
+    "HttpsFirstModeWithEsbPairing",
+    "HttpsOnlyMode",
+];
+
+/// Merge our `--disable-features` entries with any value already on the command line
+/// (deduplicated, existing entries kept first). `hidden` also turns off native window
+/// occlusion so a hidden automation window keeps painting frames for CDP screenshots.
+fn disable_features_value(existing: &str, hidden: bool) -> String {
+    let mut out: Vec<String> = existing
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for feat in NO_HTTPS_UPGRADE_FEATURES {
+        if !out.iter().any(|x| x == feat) {
+            out.push((*feat).to_string());
+        }
+    }
+    if hidden && !out.iter().any(|x| x == "CalculateNativeWinOcclusion") {
+        out.push("CalculateNativeWinOcclusion".to_string());
+    }
+    out.join(",")
+}
+
+/// Rewrite this process's command line (in the PEB) so the no-HTTPS-upgrade features are
+/// present before Chromium's browser process parses `--disable-features`. CEF's
+/// `on_before_command_line_processing` runs after that point: switches appended there only
+/// reach helper processes, and the browser process still upgraded `http://` navigations.
+/// Doing it on the real command line behaves exactly like the user passing the flag.
+#[cfg(target_os = "windows")]
+fn ensure_no_https_upgrade_flags_on_command_line() {
+    const PREFIX: &str = "--disable-features=";
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCommandLineW() -> *const u16;
+    }
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+    let raw = unsafe { GetCommandLineW() };
+    if raw.is_null() {
+        return;
+    }
+    let mut len = 0usize;
+    while unsafe { *raw.add(len) } != 0 {
+        len += 1;
+    }
+    let wide = unsafe { std::slice::from_raw_parts(raw, len) };
+    let Ok(text) = String::from_utf16(wide) else {
+        return;
+    };
+    let bytes = text.as_bytes();
+    let patched = if let Some(pos) = find_bytes(bytes, PREFIX.as_bytes()) {
+        let vstart = pos + PREFIX.len();
+        let vend = bytes[vstart..]
+            .iter()
+            .position(|b| *b == b' ' || *b == b'"')
+            .map(|i| vstart + i)
+            .unwrap_or(bytes.len());
+        let existing = &text[vstart..vend];
+        let mut list: Vec<String> = existing
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        let mut changed = false;
+        for feat in NO_HTTPS_UPGRADE_FEATURES {
+            if !list.iter().any(|x| x == feat) {
+                list.push((*feat).to_string());
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        let mut s = String::with_capacity(text.len() + 160);
+        s.push_str(&text[..vstart]);
+        s.push_str(&list.join(","));
+        s.push_str(&text[vend..]);
+        s
+    } else {
+        format!("{text} {PREFIX}{}", NO_HTTPS_UPGRADE_FEATURES.join(","))
+    };
+    let mut new_wide: Vec<u16> = patched.encode_utf16().collect();
+    new_wide.push(0);
+    let byte_len = (new_wide.len() - 1) * 2;
+    let max_len = new_wide.len() * 2;
+    let leaked: &'static mut [u16] = Box::leak(new_wide.into_boxed_slice());
+    let buf = leaked.as_ptr() as *mut u16;
+    unsafe {
+        let peb: *mut u8;
+        std::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly));
+        // PEB.ProcessParameters → RTL_USER_PROCESS_PARAMETERS.CommandLine (UNICODE_STRING).
+        let params = *(peb.add(0x20) as *const *mut u8);
+        if params.is_null() {
+            return;
+        }
+        let cmd = params.add(0x70);
+        *(cmd as *mut u16) = byte_len.min(u16::MAX as usize) as u16;
+        *(cmd.add(2) as *mut u16) = max_len.min(u16::MAX as usize) as u16;
+        *(cmd.add(8) as *mut *mut u16) = buf;
+    }
+}
+
 wrap_app! {
     pub struct RmbApp;
 
@@ -11606,14 +11723,26 @@ wrap_app! {
                         }
                     }
                 }
-                // A hidden window must keep painting frames for CDP screenshots: stop
-                // Chromium from throttling / occluding renderers of an invisible window.
-                if hidden_launch() {
-                    let feat = CefString::from("disable-features");
-                    let val = CefString::from("CalculateNativeWinOcclusion");
-                    if cmd.has_switch(Some(&feat)) == 0 {
-                        cmd.append_switch_with_value(Some(&feat), Some(&val));
+                // Keep the user's `http://` addresses on http (no HTTPS-First / HTTPS-Upgrades
+                // rewrite) and, for a hidden automation window, stop Chromium from throttling /
+                // occluding renderers so CDP screenshots keep working. Merge with any
+                // `--disable-features` value passed by the caller instead of clobbering it.
+                let feat = CefString::from("disable-features");
+                let has_feat = cmd.has_switch(Some(&feat)) != 0;
+                let existing = if has_feat {
+                    let sw = cmd.switch_value(Some(&feat));
+                    let s: CefString = (&sw).into();
+                    s.to_string()
+                } else {
+                    String::new()
+                };
+                let merged = disable_features_value(&existing, hidden_launch());
+                if !merged.is_empty() && merged != existing {
+                    let val = CefString::from(merged.as_str());
+                    if has_feat {
+                        cmd.remove_switch(Some(&feat));
                     }
+                    cmd.append_switch_with_value(Some(&feat), Some(&val));
                 }
                 // Note (Batch 3): CEF 158's Views scrollbar keeps its light palette under
                 // `--force-dark-mode`; DISABLING FluentScrollbar / enabling OverlayScrollbar
@@ -12357,6 +12486,9 @@ mod crash_guard {
 }
 
 fn main() {
+    // Keep `http://` addresses on http: must run before CEF starts (see the function docs).
+    #[cfg(target_os = "windows")]
+    ensure_no_https_upgrade_flags_on_command_line();
     // CEF API version must be registered before any other CEF call.
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
 
@@ -12471,6 +12603,11 @@ fn main() {
     let mut app = RmbApp::new();
     let settings = Settings {
         no_sandbox: 1,
+        // Localize every Chromium-native surface (views text-field context menus such as
+        // the address bar's 撤销/剪切/复制/粘贴/全选, JS dialogs, error pages) to Simplified
+        // Chinese. Without this CEF defaults to en-US even though the app ships zh-CN.pak.
+        locale: CefString::from("zh-CN"),
+        accept_language_list: CefString::from("zh-CN,zh,en-US,en"),
         remote_debugging_port: debug_port,
         cache_path: cache,
         log_file: cef_log,
@@ -12540,6 +12677,33 @@ mod tests {
         );
         assert_eq!(normalize_address("https://example.com"), "https://example.com");
         assert!(normalize_address("weather today").starts_with("https://www.bing.com/search?q="));
+    }
+
+    #[test]
+    fn explicit_http_addresses_are_never_upgraded() {
+        assert_eq!(
+            normalize_address("http://rmb.supay.tech/rmb/"),
+            "http://rmb.supay.tech/rmb/"
+        );
+        assert_eq!(
+            normalize_address("http://118.25.58.17/rmb/"),
+            "http://118.25.58.17/rmb/"
+        );
+    }
+
+    #[test]
+    fn chromium_https_upgrades_are_disabled() {
+        let v = disable_features_value("", false);
+        let list: Vec<&str> = v.split(',').collect();
+        for f in ["HttpsUpgrades", "HttpsFirstMode", "HttpsOnlyMode"] {
+            assert!(list.contains(&f), "{f} missing from {v}");
+        }
+        assert!(!list.contains(&"CalculateNativeWinOcclusion"));
+        let merged = disable_features_value("Foo, HttpsUpgrades", true);
+        let list2: Vec<&str> = merged.split(',').collect();
+        assert_eq!(list2[0], "Foo");
+        assert_eq!(list2.iter().filter(|x| **x == "HttpsUpgrades").count(), 1);
+        assert!(list2.contains(&"CalculateNativeWinOcclusion"));
     }
 
     #[test]

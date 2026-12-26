@@ -2,10 +2,15 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-## 当前状态（0.7.17：更新源改走公网 https://rmb.supay.tech，不再依赖内网 10.126.126.2；含 0.7.16 账号备份窗口重做 + 深色模式滚动列表修复、0.7.15 静默启动不再弹微信登录小窗、0.7.14 微信登录小窗修复、0.7.13 次级窗口统一牛标、0.7.12 暗色主题 + AI 调用默认静默）
+## 当前状态（0.7.18：浏览器右键菜单全中文 + 不再强制 http→https + 下载页加微信客服二维码 + 撤掉 IP 入口，只留 https://rmb.supay.tech/rmb/；含 0.7.17 公网 HTTPS 更新源、0.7.16 账号备份窗口重做 + 深色滚动列表修复、0.7.15 静默启动不弹微信小窗、0.7.14 微信登录小窗修复、0.7.13 次级窗口统一牛标、0.7.12 暗色主题 + AI 调用默认静默）
 
 RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-browser`**，定位「无广告 · 无捆绑推荐 · 默认本地」。
 
+- **右键菜单中文 + 不强制 HTTPS + 在线客服 + 撤 IP 入口（0.7.18）**：
+  - **右键菜单全中文**：CEF `Settings.locale="zh-CN"` + `accept_language_list="zh-CN,zh,en-US,en"`，Chromium 原生控件菜单（地址栏、网页原生输入框、JS 弹窗、错误页）从英文变简体中文；网页内容右键菜单继续走自研 `RmbContextMenuHandler` 中文菜单。
+  - **不强制 HTTPS**：`main()` 开头改写本进程 PEB 命令行，把 `HttpsUpgrades / HttpsFirst* / HttpsOnlyMode` 等 9 个特性并入 `--disable-features=`，`http://` 站点原样打开（`on_before_command_line_processing` 仍保留合并逻辑供子进程用）；单测 `explicit_http_addresses_are_never_upgraded`、`chromium_https_upgrades_are_disabled`。
+  - **在线客服**：`https://rmb.supay.tech/rmb/` 顶栏「在线客服」胶囊、页面 `#kf` 区与 `/rmb/kf.html` 展示微信客服二维码（扫码 → 汇享数科客服 → 回复人工），`/kf` 302 到 `/rmb/kf.html`；nginx 新增 `/api/v1/webhooks/wechat-kf` 反代到 `.6` 客服 bot（`127.0.0.1:18900` → `.6:8900`，systemd `easycent-kf.service` + `kf-tunnel.service`）。客服提示词已扩到同时回答 easycent 与 RMB 浏览器（安装/更新/使用/WorkBuddy 连接器信任）。
+  - **入口收敛**：删除 `118:/etc/nginx/conf.d/rmb-download.conf`，`http://118.25.58.17/rmb/` 返回 404，只保留 `https://rmb.supay.tech/rmb/` 与 `https://rmb.supay.tech/update.json`。
 - **更新源切公网（0.7.17）**：启动检查更新与下载引导页都改走公网 `https://rmb.supay.tech`（`update.json` 与 `/rmb/`，由 `supay.tech` 主机 118.25.58.17 上的 HTTPS 镜像提供，GitHub raw / jsDelivr 仍是后备）；不再访问内网 `10.126.126.2` 的更新清单和下载页。外网用户点「检查更新」也能找到新版本并自动升级。
 
 - **账号备份窗口重做 + 深色滚动列表修复（0.7.16）**：账号备份窗改用 0.7.11 的 `ui_kit` 套件重做——收藏夹预览按文件夹分组、有缓存 favicon 才预留 16px 图标槽（不再出现空槽豆腐块）、主/次按钮分色、三张卡片内状态行按语气显示绿/红/灰，底部状态不再被裁切；同时修掉深色主题下次级窗口 `ScrollView` 内容区塌缩为 6×6 的 bug（根因是 `SetWindowTheme(hwnd,"DarkMode_Explorer")`，历史记录、账号备份等滚动列表在深色下原本为空白，现恢复正常）。
@@ -57,7 +62,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 > **无广告 · 无捆绑推荐 · 默认本地**：没有广告位、没有捆绑推荐、没有账号绑定；书签、空间、历史记录、密码库默认只存在你自己的电脑上。**唯一会把数据发到本机之外的出口**是你在「账号备份」里主动点击「发送到我的邮箱」时——备份 CSV 会经自建邮件中继 `rmb-mail` 发到你已验证的邮箱；「一键导出到本地」、导入、浏览都不经过它。
 
-1. **安装**：打开下载页 `https://rmb.supay.tech/rmb/`，或直接双击 `RMB-Browser-Setup-0.7.17.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。旧版本在应用内点「是」升级（或点工具栏最右「检查更新」/ 标签栏 `▾` 菜单 → `⟳ 检查更新…`），书签 / 空间 / 历史 / 密码都保留。首次双击若弹出「Windows 已保护你的电脑」（SmartScreen 拦截未签名程序），点「更多信息」→「仍要运行」即可；从浏览器下载若提示不常见，在下载列表里选「保留」。
+1. **安装**：打开下载页 `https://rmb.supay.tech/rmb/`，或直接双击 `RMB-Browser-Setup-0.7.18.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。旧版本在应用内点「是」升级（或点工具栏最右「检查更新」/ 标签栏 `▾` 菜单 → `⟳ 检查更新…`），书签 / 空间 / 历史 / 密码都保留。首次双击若弹出「Windows 已保护你的电脑」（SmartScreen 拦截未签名程序），点「更多信息」→「仍要运行」即可；从浏览器下载若提示不常见，在下载列表里选「保留」。
 2. **接入 WorkBuddy**：完全退出并重新启动 WorkBuddy → 打开「连接器」→「自定义连接器」→ 在 `rmb-browser` 旁点「信任」即可。对应 `~/.workbuddy/mcp.json` 里的 `"rmb-browser": {"command": "…\\rust-mcp-browser.exe"}`（见下方「接入 MCP 客户端」）。
 3. **自动导入收藏和账号密码（内置，0.3.0 起）**：装好第一次打开 RMB 浏览器时，会自动在本机读取 Edge / Chrome / 360 极速 / 360 安全 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹和已保存密码：收藏夹按来源浏览器名归到独立文件夹（如 `360极速浏览器`）出现在书签栏（Edge 的仍按原目录结构同步为 `360收藏夹` / `观客来` 等），密码进加密密码库。也可以手动触发：① 点书签栏 `✎ 管理收藏夹` → 窗口顶部 `⇣ 导入其它浏览器`；② 点工具栏 `🔑` 打开密码库 → 顶部 `Import`；③ 在 WorkBuddy 里直接让 AI 调 `browser_import`。全程只在本机完成、不上传。Edge / Chrome 的 `v20`（App-Bound）加密密码第三方无法离线解密，导入报告会提示数量——在浏览器「设置 → 密码 → 导出密码」存成 CSV 放进下载目录（`%USERPROFILE%\Downloads`）后再点一次导入即可自动读入。
 4. **账号备份（0.4.0 起，邮箱验证 + 一键导出本地）**：点工具栏 `🔑` 打开密码库 → 表头 `Backup`（或点书签栏 `✎ 管理收藏夹` → 表头 `备份账号`）打开「账号备份 · 邮箱 / 本地导出」窗口。窗口顶部列出可备份条目（`文件夹 · 标题 · 账号 · ••••••`，不显示明文密码）。① **验证邮箱**：填邮箱 → `发送验证码` → 填 6 位验证码 → `验证邮箱`（验证后 30 天内有效；未验证不能发邮件）；② **导出**：`发送到我的邮箱` 把备份 CSV 作为附件发到已验证邮箱；`一键导出到本地` 把同一份 CSV 写进下载文件夹（同名不覆盖，自动加 `-2`、`-3`…），可直接用 Excel / WPS 打开；③ **会员方案**：`¥1 / 年`、`¥9.9 / 终身（推荐）` 均为一次性付费、不自动续费；内测期间免费，点一下只记下选择，不扣款，全部功能照常可用。

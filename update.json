@@ -1,9 +1,9 @@
 {
-  "version": "0.7.17",
-  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.17.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.17.exe",
-  "sha256": "5f3aa7d98a2a3f5044ed165231e85fc6d63b5aa4236f44c7eff8bd364f008d02",
-  "size": 150301563,
+  "version": "0.7.18",
+  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.18.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.18.exe",
+  "sha256": "8c348274098f1a319a7cda5bab2f3d3dc6416709a03487f2a67a65b077d8ba89",
+  "size": 150337322,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 更新源改走公网 https://rmb.supay.tech（不再依赖内网 10.126.126.2）：外网也能检查更新、自动下载安装包并校验 SHA-256；下载页 https://rmb.supay.tech/rmb/。\n- 含 0.7.16 账号备份窗口重做（按文件夹分组的收藏夹预览、站点图标、主/次按钮分色、三卡内状态行）与深色主题滚动列表 6×6 塌缩修复。\n- 含 0.7.15 及以前全部更新（静默启动不弹微信登录小窗、微信小窗白屏修复、次级窗口统一牛标、暗色主题、AI 调用默认静默、界面精修等）。"
+  "notes": "更新内容：\n- 浏览器右键菜单全中文：Chromium 原生控件（地址栏、网页原生输入框、js 弹窗、错误页）的右键菜单改为简体中文（CEF locale 固定 zh-CN，Accept-Language 首选 zh-CN）；网页内容右键菜单继续走自研中文菜单。\n- 不再强制把 http 升级为 https：关闭 Chromium HTTPS-First / HTTPS-Upgrades 系列特性，http 站点原样打开（局域网 / IP / 自签证书站点不再被改成 https 后打不开）。\n- 下载页 https://rmb.supay.tech/rmb/ 新增「在线客服」：页面与 /rmb/kf.html 展示微信客服二维码（扫码 → 汇享数科客服 → 回复人工），也可点按钮直接打开客服会话。\n- 下载 / 更新入口只保留 https://rmb.supay.tech/rmb/，撤掉 http://118.25.58.17/rmb/ 的 IP 入口。\n- 含 0.7.17 及以前全部更新。"
 }

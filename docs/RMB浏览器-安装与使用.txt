@@ -1,4 +1,4 @@
-﻿RMB 浏览器 · 安装与使用（0.7.17）
+﻿RMB 浏览器 · 安装与使用（0.7.18）
 ================================
 
 这份说明给不写代码的人看：怎么装、Windows 拦住时点什么、装好怎么用。
@@ -7,16 +7,17 @@
 
 一、安装包从哪来
 ----------------
-- 共享盘：Z://AI工具推荐//rmb浏览器//RMB-Browser-Setup-0.7.17.exe
+- 共享盘：Z://AI工具推荐//rmb浏览器//RMB-Browser-Setup-0.7.18.exe
 - 下载页：https://rmb.supay.tech/rmb/
-- 直链：  https://rmb.supay.tech/RMB-Browser-Setup-0.7.17.exe
+- 直链：  https://rmb.supay.tech/RMB-Browser-Setup-0.7.18.exe
+- 在线客服：下载页 https://rmb.supay.tech/rmb/ 的「在线客服」或 https://rmb.supay.tech/rmb/kf.html 扫码加微信客服（汇享数科客服），回复人工。
 
 文件名里的版本号越大越新，装最新那个即可。已装过旧版可直接装新版覆盖，书签、空间、历史、密码都保留。
 
 
 二、怎么装（Windows）
 --------------------
-1. 双击 RMB-Browser-Setup-0.7.17.exe。
+1. 双击 RMB-Browser-Setup-0.7.18.exe。
 2. 如果 Windows 弹出蓝框「Windows 已保护你的电脑」
    （提示 Microsoft Defender SmartScreen 已阻止无法识别的应用启动）：
    - 这是 Windows 对还没有代码签名证书的新程序的例行提醒，不是报毒。
