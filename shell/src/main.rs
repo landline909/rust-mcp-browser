@@ -32,6 +32,7 @@ mod platform;
 mod session;
 mod settings;
 mod ui_kit;
+mod ui_theme;
 mod ui_windows;
 mod update;
 mod vault;
@@ -126,63 +127,15 @@ fn download_guide_url(manifest_page: &str) -> String {
     }
 }
 
-// Ego-style light chrome (sampled from ego lite 0.6.5): white bars, #EBEBEB active-tab pill,
-// #F7F7F7 borderless address pill, no hard lines between the three bars, no border around the
-// page. Lightness carries the hierarchy: #FFFFFF / #F7F7F7 / #F1F3F4 / #EBEBEB / #E4E6E8.
-const COLOR_TOOLBAR: u32 = 0xFFFF_FFFF;
-const COLOR_TAB_BAR: u32 = 0xFFFF_FFFF;
-const COLOR_TAB_ACTIVE: u32 = 0xFF_EBEB_EB;
-const COLOR_TAB_INACTIVE: u32 = 0xFFFF_FFFF;
-const COLOR_TEXT_ACTIVE: u32 = 0xFF_1F1F_1F;
-const COLOR_TEXT_INACTIVE: u32 = 0xFF_5F63_68;
-const COLOR_BOOKMARKS_BAR: u32 = 0xFFFF_FFFF;
-const COLOR_STAR_ON: u32 = 0xFF_1A73_E8;
-const COLOR_BOOKMARK_CHIP: u32 = 0xFFFF_FFFF;
-const COLOR_ADDRESS_BG: u32 = 0xFF_F7F7_F7;
-const COLOR_PANEL_BORDER: u32 = 0xFF_D9DC_E0;
-// Hover / pressed feedback (ARGB) for the hand-rolled chips and toolbar buttons.
-const COLOR_HOVER_NEUTRAL: u32 = 0xFF_F1F3_F4;
-const COLOR_PRESSED_NEUTRAL: u32 = 0xFF_E4E6_E8;
-const COLOR_HOVER_BLUE: u32 = 0xFF_F1F3_F4;
-const COLOR_PRESSED_BLUE: u32 = 0xFF_E4E6_E8;
-// Left mode button (history/search arrow vs incognito X), drawn on the white tab bar.
-const COLOR_MODE_HOVER: u32 = 0xFF_F1F3_F4;
-const COLOR_MODE_PRESSED: u32 = 0xFF_E4E6_E8;
-const COLOR_MODE_OPEN: u32 = 0xFF_EBEB_EB;
-const COLOR_MODE_OPEN_HOVER: u32 = 0xFF_E1E3_E5;
-const COLOR_MODE_OPEN_PRESSED: u32 = 0xFF_D5D8_DB;
-const COLOR_INCOGNITO: u32 = 0xFF_7B3F_E4;
-const COLOR_INCOGNITO_HOVER: u32 = 0xFF_8E58_EC;
-const COLOR_INCOGNITO_PRESSED: u32 = 0xFF_6A32_C9;
-const COLOR_ICON: u32 = 0xFF_5F63_68;
-const COLOR_ICON_HOVER: u32 = 0xFF_1F1F_1F;
-const COLOR_WIN_CLOSE_HOVER: u32 = 0xFF_E811_23;
-// Secondary-window tokens (Batch 2 spec §3; same values as the NTP page CSS).
-const COLOR_BG: u32 = 0xFFFF_FFFF;
-const COLOR_SURFACE_1: u32 = 0xFF_F7F7_F7;
-const COLOR_ROW_HOVER: u32 = 0xFF_F5F6_F8;
-const COLOR_TEXT_MUTED: u32 = 0xFF_8086_8B;
-const COLOR_ACCENT: u32 = 0xFF_1A73_E8;
-const COLOR_ACCENT_HOVER: u32 = 0xFF_1765_CC;
-const COLOR_DANGER: u32 = 0xFF_C42B_1C;
-const COLOR_DANGER_HOVER: u32 = 0xFF_FCE8_E6;
-// Reserved for the Batch 2B windows (history / downloads / settings); defined here so every
-// window reads the same palette.
-#[allow(dead_code)]
-const COLOR_BTN_SECONDARY_HOVER: u32 = 0xFF_F8F9_FA;
-#[allow(dead_code)]
-const COLOR_BORDER_SUBTLE: u32 = 0xFF_ECEE_F1;
-#[allow(dead_code)]
-const COLOR_FIELD_BORDER: u32 = 0xFF_DADC_E0;
-#[allow(dead_code)]
-const COLOR_FOCUS_RING: u32 = 0xFF_D2E3_FC;
-#[allow(dead_code)]
-const COLOR_TEXT_FAINT: u32 = 0xFF_9AA0_A6;
-/// Font lists for the CEF Views controls.
+// Hand-painted colours come from `ui_theme::colors()` (light table = the 0.7.11 palette,
+// dark table = Batch 3), so every surface follows the theme resolved once at startup.
+/// Font lists for the CEF Views controls (the type scale is 13 / 12 / 11 / 15 / 22).
 const UI_FONT: &str = "Microsoft YaHei UI, 13px";
 const UI_FONT_SMALL: &str = "Microsoft YaHei UI, 12px";
 #[allow(dead_code)]
 const UI_FONT_TITLE: &str = "Microsoft YaHei UI, Bold 15px";
+/// Section headings inside windows (13px bold).
+const UI_FONT_SECTION: &str = "Microsoft YaHei UI, Bold 13px";
 
 // Window accelerator command ids (main window only).
 const CMD_NEW_TAB: i32 = 1001;
@@ -924,8 +877,8 @@ fn register_tab_hover(view: &View, panel: &Panel, tab: u64, normal: u32) {
         view,
         panel,
         normal,
-        COLOR_HOVER_NEUTRAL,
-        COLOR_PRESSED_NEUTRAL,
+        ui_theme::colors().hover_neutral,
+        ui_theme::colors().pressed_neutral,
         tab,
         None,
     );
@@ -951,19 +904,19 @@ fn register_mode_hover(view: &View, panel: &Panel) {
 fn mode_chip_color(state: u8) -> u32 {
     match MODE_VISUAL.with(|c| c.get()) {
         2 => match state {
-            0 => COLOR_INCOGNITO,
-            1 => COLOR_INCOGNITO_HOVER,
-            _ => COLOR_INCOGNITO_PRESSED,
+            0 => ui_theme::colors().incognito,
+            1 => ui_theme::colors().incognito_hover,
+            _ => ui_theme::colors().incognito_pressed,
         },
         1 => match state {
-            0 => COLOR_MODE_OPEN,
-            1 => COLOR_MODE_OPEN_HOVER,
-            _ => COLOR_MODE_OPEN_PRESSED,
+            0 => ui_theme::colors().mode_open,
+            1 => ui_theme::colors().mode_open_hover,
+            _ => ui_theme::colors().mode_open_pressed,
         },
         _ => match state {
-            0 => COLOR_TAB_BAR,
-            1 => COLOR_MODE_HOVER,
-            _ => COLOR_MODE_PRESSED,
+            0 => ui_theme::colors().tab_bar,
+            1 => ui_theme::colors().mode_hover,
+            _ => ui_theme::colors().mode_pressed,
         },
     }
 }
@@ -2163,9 +2116,9 @@ fn update_tab_styles(ui: &UiHandles) {
         for t in &space.tabs {
             let active = space.active_id == Some(t.id);
             let tab_bg = if active {
-                COLOR_TAB_ACTIVE
+                ui_theme::colors().tab_active
             } else {
-                COLOR_TAB_INACTIVE
+                ui_theme::colors().tab_inactive
             };
             t.tab_panel.set_background_color(tab_bg);
             t.icon_button.set_background_color(tab_bg);
@@ -2178,9 +2131,9 @@ fn update_tab_styles(ui: &UiHandles) {
             View::from(&t.audio_button).invalidate_layout();
             View::from(&t.close_button).invalidate_layout();
             let color = if active {
-                COLOR_TEXT_ACTIVE
+                ui_theme::colors().text_active
             } else {
-                COLOR_TEXT_INACTIVE
+                ui_theme::colors().text_inactive
             };
             for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
                 t.title_button.set_text_color(state, color);
@@ -2256,9 +2209,9 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
             // Hovering a tab turns its pill #F1F3F4 (pressed #E4E6E8); the base colour is the
             // active/inactive pill colour, kept current by update_tab_styles().
             let normal = if active_id == Some(t.id) {
-                COLOR_TAB_ACTIVE
+                ui_theme::colors().tab_active
             } else {
-                COLOR_TAB_INACTIVE
+                ui_theme::colors().tab_inactive
             };
             register_tab_hover(&View::from(&t.tab_panel), &t.tab_panel, t.id, normal);
         }
@@ -2304,7 +2257,29 @@ const ICON_BLUE: u32 = 0x1A73_E8;
 const ICON_RED: u32 = 0xC42B_1C;
 const ICON_LIGHT: u32 = 0x8A8F_98;
 
+/// Dark-theme inks for the three palette glyph colours (dark chrome `#202124`).
+const ICON_DARK_DARK: u32 = 0xE8EA_ED;
+const ICON_GRAY_DARK: u32 = 0x9AA0_A6;
+const ICON_LIGHT_DARK: u32 = 0x8086_8B;
+
+/// Theme mapping is applied once, before the lookup table: light passes the colour through
+/// untouched, dark swaps the three theme inks (blue / red / white keep their colour). Every
+/// caller (`icon_image`, `set_icon`, `set_icon_states`) goes through `icon_png`, and nothing
+/// compares icon colours against each other, so the mapping cannot desync button states.
+fn themed_icon_color(color: u32) -> u32 {
+    if !ui_theme::is_dark() {
+        return color;
+    }
+    match color {
+        ICON_DARK => ICON_DARK_DARK,
+        ICON_GRAY => ICON_GRAY_DARK,
+        ICON_LIGHT => ICON_LIGHT_DARK,
+        other => other,
+    }
+}
+
 fn icon_png(glyph: u32, color: u32, size: u32) -> Option<&'static [u8]> {
+    let color = themed_icon_color(color);
     Some(match (glyph, color, size) {
         (0xE70D, ICON_GRAY, 16) => include_bytes!("icons/e70d_5f6368_16.png"),
         (0xE70D, ICON_DARK, 16) => include_bytes!("icons/e70d_1f1f1f_16.png"),
@@ -2366,6 +2341,62 @@ fn icon_png(glyph: u32, color: u32, size: u32) -> Option<&'static [u8]> {
         (0xE70D, ICON_DARK, 14) => include_bytes!("icons/e70d_1f1f1f_14.png"),
         (0xE8BB, ICON_GRAY, 12) => include_bytes!("icons/e8bb_5f6368_12.png"),
         (0xE8BB, ICON_DARK, 12) => include_bytes!("icons/e8bb_1f1f1f_12.png"),
+        // --- Batch 3 dark-theme variants (same glyphs, dark ink on the #202124 chrome) ---
+        (0xE70D, ICON_GRAY_DARK, 16) => include_bytes!("icons/e70d_9aa0a6_16.png"),
+        (0xE70D, ICON_DARK_DARK, 16) => include_bytes!("icons/e70d_e8eaed_16.png"),
+        (0xE70E, ICON_DARK_DARK, 16) => include_bytes!("icons/e70e_e8eaed_16.png"),
+        (0xE8BB, ICON_GRAY_DARK, 16) => include_bytes!("icons/e8bb_9aa0a6_16.png"),
+        (0xE767, ICON_GRAY_DARK, 14) => include_bytes!("icons/e767_9aa0a6_14.png"),
+        (0xE767, ICON_DARK_DARK, 14) => include_bytes!("icons/e767_e8eaed_14.png"),
+        (0xE74F, ICON_GRAY_DARK, 14) => include_bytes!("icons/e74f_9aa0a6_14.png"),
+        (0xE74F, ICON_DARK_DARK, 14) => include_bytes!("icons/e74f_e8eaed_14.png"),
+        (0xE72B, ICON_GRAY_DARK, 16) => include_bytes!("icons/e72b_9aa0a6_16.png"),
+        (0xE72B, ICON_DARK_DARK, 16) => include_bytes!("icons/e72b_e8eaed_16.png"),
+        (0xE72A, ICON_GRAY_DARK, 16) => include_bytes!("icons/e72a_9aa0a6_16.png"),
+        (0xE72A, ICON_DARK_DARK, 16) => include_bytes!("icons/e72a_e8eaed_16.png"),
+        (0xE72C, ICON_GRAY_DARK, 16) => include_bytes!("icons/e72c_9aa0a6_16.png"),
+        (0xE72C, ICON_DARK_DARK, 16) => include_bytes!("icons/e72c_e8eaed_16.png"),
+        (0xE734, ICON_DARK_DARK, 16) => include_bytes!("icons/e734_e8eaed_16.png"),
+        (0xE8D7, ICON_GRAY_DARK, 16) => include_bytes!("icons/e8d7_9aa0a6_16.png"),
+        (0xE8D7, ICON_DARK_DARK, 16) => include_bytes!("icons/e8d7_e8eaed_16.png"),
+        (0xE896, ICON_GRAY_DARK, 16) => include_bytes!("icons/e896_9aa0a6_16.png"),
+        (0xE896, ICON_DARK_DARK, 16) => include_bytes!("icons/e896_e8eaed_16.png"),
+        (0xE8A9, ICON_GRAY_DARK, 16) => include_bytes!("icons/e8a9_9aa0a6_16.png"),
+        (0xE8A9, ICON_DARK_DARK, 16) => include_bytes!("icons/e8a9_e8eaed_16.png"),
+        (0xE921, ICON_GRAY_DARK, 16) => include_bytes!("icons/e921_9aa0a6_16.png"),
+        (0xE921, ICON_DARK_DARK, 16) => include_bytes!("icons/e921_e8eaed_16.png"),
+        (0xE922, ICON_GRAY_DARK, 16) => include_bytes!("icons/e922_9aa0a6_16.png"),
+        (0xE922, ICON_DARK_DARK, 16) => include_bytes!("icons/e922_e8eaed_16.png"),
+        (0xE923, ICON_GRAY_DARK, 16) => include_bytes!("icons/e923_9aa0a6_16.png"),
+        (0xE923, ICON_DARK_DARK, 16) => include_bytes!("icons/e923_e8eaed_16.png"),
+        (0xE710, ICON_LIGHT_DARK, 24) => include_bytes!("icons/e710_80868b_24.png"),
+        (0xE774, ICON_GRAY_DARK, 12) => include_bytes!("icons/e774_9aa0a6_12.png"),
+        (0xE8BB, ICON_DARK_DARK, 16) => include_bytes!("icons/e8bb_e8eaed_16.png"),
+        (0xE70E, ICON_GRAY_DARK, 16) => include_bytes!("icons/e70e_9aa0a6_16.png"),
+        (0xE710, ICON_GRAY_DARK, 16) => include_bytes!("icons/e710_9aa0a6_16.png"),
+        (0xE710, ICON_DARK_DARK, 16) => include_bytes!("icons/e710_e8eaed_16.png"),
+        (0xE7B3, ICON_GRAY_DARK, 16) => include_bytes!("icons/e7b3_9aa0a6_16.png"),
+        (0xE7B3, ICON_DARK_DARK, 16) => include_bytes!("icons/e7b3_e8eaed_16.png"),
+        (0xED1A, ICON_GRAY_DARK, 16) => include_bytes!("icons/ed1a_9aa0a6_16.png"),
+        (0xED1A, ICON_DARK_DARK, 16) => include_bytes!("icons/ed1a_e8eaed_16.png"),
+        (0xE70F, ICON_GRAY_DARK, 14) => include_bytes!("icons/e70f_9aa0a6_14.png"),
+        (0xE70F, ICON_DARK_DARK, 14) => include_bytes!("icons/e70f_e8eaed_14.png"),
+        (0xE895, ICON_GRAY_DARK, 14) => include_bytes!("icons/e895_9aa0a6_14.png"),
+        (0xE895, ICON_DARK_DARK, 14) => include_bytes!("icons/e895_e8eaed_14.png"),
+        (0xE8B7, ICON_GRAY_DARK, 14) => include_bytes!("icons/e8b7_9aa0a6_14.png"),
+        (0xE8B7, ICON_DARK_DARK, 14) => include_bytes!("icons/e8b7_e8eaed_14.png"),
+        (0xE777, ICON_GRAY_DARK, 14) => include_bytes!("icons/e777_9aa0a6_14.png"),
+        (0xE777, ICON_DARK_DARK, 14) => include_bytes!("icons/e777_e8eaed_14.png"),
+        (0xE715, ICON_GRAY_DARK, 14) => include_bytes!("icons/e715_9aa0a6_14.png"),
+        (0xE715, ICON_DARK_DARK, 14) => include_bytes!("icons/e715_e8eaed_14.png"),
+        (0xE8BB, ICON_GRAY_DARK, 14) => include_bytes!("icons/e8bb_9aa0a6_14.png"),
+        (0xE8BB, ICON_DARK_DARK, 14) => include_bytes!("icons/e8bb_e8eaed_14.png"),
+        (0xE70E, ICON_GRAY_DARK, 14) => include_bytes!("icons/e70e_9aa0a6_14.png"),
+        (0xE70E, ICON_DARK_DARK, 14) => include_bytes!("icons/e70e_e8eaed_14.png"),
+        (0xE70D, ICON_GRAY_DARK, 14) => include_bytes!("icons/e70d_9aa0a6_14.png"),
+        (0xE70D, ICON_DARK_DARK, 14) => include_bytes!("icons/e70d_e8eaed_14.png"),
+        (0xE8BB, ICON_GRAY_DARK, 12) => include_bytes!("icons/e8bb_9aa0a6_12.png"),
+        (0xE8BB, ICON_DARK_DARK, 12) => include_bytes!("icons/e8bb_e8eaed_12.png"),
         _ => return None,
     })
 }
@@ -2437,7 +2468,7 @@ fn make_bookmark_chip(profile_dir: &std::path::Path, title: &str, url: &str) -> 
         label_button_create(Some(&mut title_delegate), Some(&CefString::from(short.as_str())))?;
     title_button.set_tooltip_text(Some(&CefString::from(format!("{title}\n{url}").as_str())));
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        title_button.set_text_color(state, COLOR_TEXT_ACTIVE);
+        title_button.set_text_color(state, ui_theme::colors().text_active);
     }
 
     let mut remove_delegate = RmbBookmarkRemoveButton::new(url.to_string());
@@ -2449,7 +2480,7 @@ fn make_bookmark_chip(profile_dir: &std::path::Path, title: &str, url: &str) -> 
     remove_button.set_visible(0);
 
     let chip = panel_create(None)?;
-    chip.set_background_color(COLOR_BOOKMARKS_BAR);
+    chip.set_background_color(ui_theme::colors().bookmarks_bar);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 6,
@@ -2470,9 +2501,9 @@ fn make_bookmark_chip(profile_dir: &std::path::Path, title: &str, url: &str) -> 
         false,
         &chip_view,
         &chip,
-        COLOR_BOOKMARKS_BAR,
-        COLOR_HOVER_NEUTRAL,
-        COLOR_PRESSED_NEUTRAL,
+        ui_theme::colors().bookmarks_bar,
+        ui_theme::colors().hover_neutral,
+        ui_theme::colors().pressed_neutral,
         0,
         Some(remove_button.clone()),
     );
@@ -2547,12 +2578,12 @@ fn make_manager_chip() -> Option<Panel> {
         "管理收藏夹：新建 / 重命名 / 编辑网址 / 移动到文件夹 / 删除",
     )));
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        button.set_text_color(state, COLOR_TEXT_INACTIVE);
+        button.set_text_color(state, ui_theme::colors().text_inactive);
     }
-    button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+    button.set_text_color(ButtonState::HOVERED, ui_theme::colors().text_active);
     button.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
     let chip = panel_create(None)?;
-    chip.set_background_color(COLOR_BOOKMARKS_BAR);
+    chip.set_background_color(ui_theme::colors().bookmarks_bar);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
@@ -2565,7 +2596,14 @@ fn make_manager_chip() -> Option<Panel> {
     let mut bv = View::from(&button);
     chip.add_child_view(Some(&mut bv));
     let chip_view = View::from(&chip);
-    register_hover(false, &chip_view, &chip, COLOR_BOOKMARKS_BAR, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL);
+    register_hover(
+        false,
+        &chip_view,
+        &chip,
+        ui_theme::colors().bookmarks_bar,
+        ui_theme::colors().hover_neutral,
+        ui_theme::colors().pressed_neutral,
+    );
     Some(chip)
 }
 
@@ -2580,12 +2618,12 @@ fn make_folder_chip(folder: &str) -> Option<(Panel, MenuButton)> {
         format!("打开「{folder}」收藏夹（来自 Edge）").as_str(),
     )));
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        button.set_text_color(state, COLOR_TEXT_INACTIVE);
+        button.set_text_color(state, ui_theme::colors().text_inactive);
     }
-    button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+    button.set_text_color(ButtonState::HOVERED, ui_theme::colors().text_active);
     button.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
     let chip = panel_create(None)?;
-    chip.set_background_color(COLOR_BOOKMARKS_BAR);
+    chip.set_background_color(ui_theme::colors().bookmarks_bar);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
@@ -2598,7 +2636,14 @@ fn make_folder_chip(folder: &str) -> Option<(Panel, MenuButton)> {
     let mut bv = View::from(&button);
     chip.add_child_view(Some(&mut bv));
     let chip_view = View::from(&chip);
-    register_hover(false, &chip_view, &chip, COLOR_BOOKMARKS_BAR, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL);
+    register_hover(
+        false,
+        &chip_view,
+        &chip,
+        ui_theme::colors().bookmarks_bar,
+        ui_theme::colors().hover_neutral,
+        ui_theme::colors().pressed_neutral,
+    );
     Some((chip, button))
 }
 
@@ -2611,12 +2656,12 @@ fn make_sync_chip() -> Option<Panel> {
         "重新从 Edge 同步收藏夹（本浏览器里添加的书签会保留）",
     )));
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        button.set_text_color(state, COLOR_TEXT_INACTIVE);
+        button.set_text_color(state, ui_theme::colors().text_inactive);
     }
-    button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+    button.set_text_color(ButtonState::HOVERED, ui_theme::colors().text_active);
     button.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
     let chip = panel_create(None)?;
-    chip.set_background_color(COLOR_BOOKMARKS_BAR);
+    chip.set_background_color(ui_theme::colors().bookmarks_bar);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
@@ -2629,7 +2674,14 @@ fn make_sync_chip() -> Option<Panel> {
     let mut bv = View::from(&button);
     chip.add_child_view(Some(&mut bv));
     let chip_view = View::from(&chip);
-    register_hover(false, &chip_view, &chip, COLOR_BOOKMARKS_BAR, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL);
+    register_hover(
+        false,
+        &chip_view,
+        &chip,
+        ui_theme::colors().bookmarks_bar,
+        ui_theme::colors().hover_neutral,
+        ui_theme::colors().pressed_neutral,
+    );
     Some(chip)
 }
 
@@ -2663,7 +2715,7 @@ fn make_bar_chip(
 /// Wrap a toolbar glyph button in a padded panel that gets a hover / pressed background.
 fn make_tool_chip(button_view: View) -> Option<Panel> {
     let chip = panel_create(None)?;
-    chip.set_background_color(COLOR_TOOLBAR);
+    chip.set_background_color(ui_theme::colors().toolbar);
     chip.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
@@ -2676,7 +2728,14 @@ fn make_tool_chip(button_view: View) -> Option<Panel> {
     let mut v = button_view;
     chip.add_child_view(Some(&mut v));
     let chip_view = View::from(&chip);
-    register_hover(true, &chip_view, &chip, COLOR_TOOLBAR, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL);
+    register_hover(
+        true,
+        &chip_view,
+        &chip,
+        ui_theme::colors().toolbar,
+        ui_theme::colors().hover_neutral,
+        ui_theme::colors().pressed_neutral,
+    );
     Some(chip)
 }
 
@@ -3359,7 +3418,7 @@ fn open_bookmark_manager(preset: BmPreset) {
     set_icon_states(&backup_button, 0xE715, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
 
     let list = panel_create(None).expect("bm list");
-    list.set_background_color(COLOR_BG);
+    list.set_background_color(ui_theme::colors().bg);
     list.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 0,
         between_child_spacing: 2,
@@ -3404,7 +3463,7 @@ fn open_bookmark_manager(preset: BmPreset) {
 
     // header: search + toolbar buttons (32px plates, 8px apart)
     let header = panel_create(None).expect("bm header");
-    header.set_background_color(COLOR_BG);
+    header.set_background_color(ui_theme::colors().bg);
     let header_layout = header
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
@@ -3423,10 +3482,10 @@ fn open_bookmark_manager(preset: BmPreset) {
     add_toolbar_chip(&header, &new_bookmark_button);
     add_toolbar_chip(&header, &new_folder_button);
 
-    let title_row = ui_kit::form_row("标题", &title_field, COLOR_SURFACE_1).expect("bm title row");
-    let url_row = ui_kit::form_row("网址", &url_field, COLOR_SURFACE_1).expect("bm url row");
+    let title_row = ui_kit::form_row("标题", &title_field, ui_theme::colors().surface_1).expect("bm title row");
+    let url_row = ui_kit::form_row("网址", &url_field, ui_theme::colors().surface_1).expect("bm url row");
     let folder_row =
-        ui_kit::form_row("文件夹", &folder_field, COLOR_SURFACE_1).expect("bm folder row");
+        ui_kit::form_row("文件夹", &folder_field, ui_theme::colors().surface_1).expect("bm folder row");
 
     // Form card: #F7F7F7 surface, 12px padding, fields 8px apart, primary save + danger delete.
     let card = panel_create(None).expect("bm form card");
@@ -3440,7 +3499,7 @@ fn open_bookmark_manager(preset: BmPreset) {
     }))
     .expect("bm form card layout");
     let card_view = View::from(&card);
-    ui_kit::keep_surface(&card_view, COLOR_SURFACE_1);
+    ui_kit::keep_surface(&card_view, ui_theme::colors().surface_1);
     for row in [&title_row, &url_row, &folder_row] {
         let mut v = View::from(row);
         card.add_child_view(Some(&mut v));
@@ -3458,7 +3517,7 @@ fn open_bookmark_manager(preset: BmPreset) {
         }))
         .expect("bm actions layout");
     let actions_view = View::from(&actions);
-    ui_kit::keep_surface(&actions_view, COLOR_SURFACE_1);
+    ui_kit::keep_surface(&actions_view, ui_theme::colors().surface_1);
     let save_plate = ui_kit::primary_button(&save_button);
     if let Some(plate) = &save_plate {
         let mut v = View::from(plate);
@@ -3467,7 +3526,7 @@ fn open_bookmark_manager(preset: BmPreset) {
         let mut v = View::from(&save_button);
         actions.add_child_view(Some(&mut v));
     }
-    let delete_plate = ui_kit::danger_text_button(&delete_button, COLOR_SURFACE_1);
+    let delete_plate = ui_kit::danger_text_button(&delete_button, ui_theme::colors().surface_1);
     if let Some(plate) = &delete_plate {
         let mut v = View::from(plate);
         actions.add_child_view(Some(&mut v));
@@ -3479,7 +3538,7 @@ fn open_bookmark_manager(preset: BmPreset) {
     card.add_child_view(Some(&mut actions_child));
 
     let root = panel_create(None).expect("bm root");
-    root.set_background_color(COLOR_BG);
+    root.set_background_color(ui_theme::colors().bg);
     let root_layout = root
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -3924,7 +3983,7 @@ fn open_history_panel() {
     )));
 
     let list = panel_create(None).expect("hist list");
-    list.set_background_color(0xFF_FFFFFF);
+    list.set_background_color(ui_theme::colors().bg);
     list.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 0,
         between_child_spacing: 2,
@@ -3944,7 +4003,7 @@ fn open_history_panel() {
     }
 
     let root = panel_create(None).expect("hist root");
-    root.set_background_color(0xFF_FFFFFF);
+    root.set_background_color(ui_theme::colors().bg);
     let root_layout = root
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -4176,7 +4235,7 @@ fn hist_add_header(list: &Panel, text: &str) {
     if let Some(lbl) = label_button_create(Some(&mut delegate), Some(&CefString::from(text))) {
         lbl.set_horizontal_alignment(HorizontalAlignment::LEFT);
         for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-            lbl.set_text_color(state, 0xFF_5F6368);
+            lbl.set_text_color(state, ui_theme::colors().text_inactive);
         }
         let mut v = View::from(&lbl);
         list.add_child_view(Some(&mut v));
@@ -4187,7 +4246,7 @@ fn hist_add_row(list: &Panel, row: &HistRowView) {
     let Some(texts) = panel_create(None) else {
         return;
     };
-    texts.set_background_color(0xFF_FFFFFF);
+    texts.set_background_color(ui_theme::colors().bg);
     if texts.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 0,
         between_child_spacing: 0,
@@ -4207,7 +4266,7 @@ fn hist_add_row(list: &Panel, row: &HistRowView) {
         title_btn.set_horizontal_alignment(HorizontalAlignment::LEFT);
         title_btn.set_tooltip_text(Some(&CefString::from(row.title.as_str())));
         for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-            title_btn.set_text_color(state, 0xFF_202124);
+            title_btn.set_text_color(state, ui_theme::colors().text_heading);
         }
         let mut v = View::from(&title_btn);
         texts.add_child_view(Some(&mut v));
@@ -4219,7 +4278,7 @@ fn hist_add_row(list: &Panel, row: &HistRowView) {
     ) {
         sub_btn.set_horizontal_alignment(HorizontalAlignment::LEFT);
         for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-            sub_btn.set_text_color(state, 0xFF_80868B);
+            sub_btn.set_text_color(state, ui_theme::colors().text_muted);
         }
         let mut v = View::from(&sub_btn);
         texts.add_child_view(Some(&mut v));
@@ -4228,7 +4287,7 @@ fn hist_add_row(list: &Panel, row: &HistRowView) {
     let Some(row_panel) = panel_create(None) else {
         return;
     };
-    row_panel.set_background_color(0xFF_FFFFFF);
+    row_panel.set_background_color(ui_theme::colors().bg);
     let Some(row_layout) = row_panel.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 4,
@@ -4643,7 +4702,7 @@ fn ensure_overview_page() {
         let mut v = View::from(&view);
         ui.overview_panel.add_child_view(Some(&mut v));
         ui.overview_panel_layout.set_flex_for_view(Some(&mut v), 1);
-        ui.overview_panel.set_background_color(0xFF_F5F6_F9);
+        ui.overview_panel.set_background_color(ui_theme::colors().overview_bg);
         View::from(&ui.overview_panel).invalidate_layout();
         let pb = View::from(&ui.overview_panel).bounds();
         let vb = View::from(&view).bounds();
@@ -4794,7 +4853,7 @@ fn ensure_space_preview() -> bool {
     }
     dbg_ui!("[rmb-space] preview create start");
 
-    let white = 0xFFFF_FFFFu32;
+    let white = ui_theme::colors().bg;
     let mut thumb_del = RmbPreviewBox::new(104, 64);
     let Some(thumb) = label_button_create(Some(&mut thumb_del), Some(&CefString::from(""))) else {
         return false;
@@ -4805,7 +4864,13 @@ fn ensure_space_preview() -> bool {
     let Some(name) = label_button_create(Some(&mut name_del), Some(&CefString::from("Space 0"))) else {
         return false;
     };
-    preview_text_label(name.clone(), "Microsoft YaHei UI, Bold 14px", COLOR_TEXT_ACTIVE, white, HorizontalAlignment::LEFT);
+    preview_text_label(
+        name.clone(),
+        UI_FONT_SECTION,
+        ui_theme::colors().text_active,
+        white,
+        HorizontalAlignment::LEFT,
+    );
 
     let mut globe_del = RmbPreviewBox::new(24, 24);
     let Some(globe) = label_button_create(Some(&mut globe_del), Some(&CefString::from(""))) else {
@@ -4818,7 +4883,13 @@ fn ensure_space_preview() -> bool {
     let Some(title) = label_button_create(Some(&mut title_del), Some(&CefString::from("新标签页"))) else {
         return false;
     };
-    preview_text_label(title.clone(), UI_FONT_SMALL, COLOR_TEXT_INACTIVE, white, HorizontalAlignment::LEFT);
+    preview_text_label(
+        title.clone(),
+        UI_FONT_SMALL,
+        ui_theme::colors().text_inactive,
+        white,
+        HorizontalAlignment::LEFT,
+    );
 
     let Some(sub_row) = panel_create(None) else {
         return false;
@@ -4889,7 +4960,7 @@ fn ensure_space_preview() -> bool {
     let Some(outer) = panel_create(None) else {
         return false;
     };
-    outer.set_background_color(COLOR_PANEL_BORDER);
+    outer.set_background_color(ui_theme::colors().panel_border);
     outer
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -5004,7 +5075,7 @@ fn show_space_preview() -> bool {
     // Panels lose colours assigned before the window is visible; re-apply the 1px border now.
     SPACE_PREVIEW.with(|cell| {
         if let Some(p) = cell.borrow().as_ref() {
-            p.outer.set_background_color(COLOR_PANEL_BORDER);
+            p.outer.set_background_color(ui_theme::colors().panel_border);
             p.outer.invalidate_layout();
         }
     });
@@ -5765,7 +5836,7 @@ fn open_space_dialog() {
     let status = label_button_create(Some(&mut status_delegate), Some(&CefString::from("")))
         .expect("space status");
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        status.set_text_color(state, COLOR_TEXT_INACTIVE);
+        status.set_text_color(state, ui_theme::colors().text_inactive);
     }
 
     // Colour swatches row
@@ -5819,7 +5890,7 @@ fn open_space_dialog() {
     let hint = label_button_create(Some(&mut hint_delegate), Some(&CefString::from("空间名称。每个空间有独立的标签页、登录状态和缓存。")))
         .expect("space hint");
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        hint.set_text_color(state, COLOR_TEXT_INACTIVE);
+        hint.set_text_color(state, ui_theme::colors().text_inactive);
     }
 
     let root = panel_create(None).expect("space dialog root");
@@ -6351,7 +6422,7 @@ fn make_tab_widgets(
     let mut audio_delegate = RmbTabAudioButton::new(id);
     let audio_button =
         label_button_create(Some(&mut audio_delegate), Some(&CefString::from("")))?;
-    audio_button.set_background_color(COLOR_TAB_INACTIVE);
+    audio_button.set_background_color(ui_theme::colors().tab_inactive);
     set_icon_states(&audio_button, 0xE767, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
     audio_button.set_tooltip_text(Some(&CefString::from("正在播放声音（点击静音）")));
     audio_button.set_visible(0);
@@ -6367,7 +6438,7 @@ fn make_tab_widgets(
     }
 
     let tab_panel = panel_create(None)?;
-    tab_panel.set_background_color(COLOR_TAB_INACTIVE);
+    tab_panel.set_background_color(ui_theme::colors().tab_inactive);
     let _layout = tab_panel.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 0,
@@ -6457,9 +6528,9 @@ fn register_new_tab_ex(
         // New tabs join the bar without a rebuild, so register their hover pill here.
         if let Some(t) = space.tabs.last() {
             let normal = if space.active_id == Some(t.id) {
-                COLOR_TAB_ACTIVE
+                ui_theme::colors().tab_active
             } else {
-                COLOR_TAB_INACTIVE
+                ui_theme::colors().tab_inactive
             };
             register_tab_hover(&View::from(&t.tab_panel), &t.tab_panel, t.id, normal);
         }
@@ -8323,7 +8394,7 @@ fn make_vault_row(idx: usize, title: &str) -> Option<Panel> {
     let title_button =
         label_button_create(Some(&mut title_delegate), Some(&CefString::from(title)))?;
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        title_button.set_text_color(state, COLOR_TEXT_ACTIVE);
+        title_button.set_text_color(state, ui_theme::colors().text_active);
     }
     let mut fill_delegate = RmbVaultFillButton::new(idx);
     let fill_button =
@@ -8337,7 +8408,7 @@ fn make_vault_row(idx: usize, title: &str) -> Option<Panel> {
     del_button.set_tooltip_text(Some(&CefString::from("Delete this login")));
 
     let row = panel_create(None)?;
-    row.set_background_color(0xFF_FFFF_FF);
+    row.set_background_color(ui_theme::colors().bg);
     row.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 4,
@@ -8630,7 +8701,7 @@ fn make_form_row(label: &str, field: &Textfield) -> Panel {
     )
     .expect("vault form label");
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        label_button.set_text_color(state, COLOR_TEXT_ACTIVE);
+        label_button.set_text_color(state, ui_theme::colors().text_active);
     }
     let row = panel_create(None).expect("vault form row");
     let layout = row
@@ -8698,7 +8769,7 @@ fn open_vault_window_with(prefill: Option<&str>) {
     let backup_button = backup_ui::make_vault_backup_button().expect("vault backup button");
 
     let list = panel_create(None).expect("vault list panel");
-    list.set_background_color(0xFF_F1F3_F4);
+    list.set_background_color(ui_theme::colors().list_bg);
     list.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 0,
         between_child_spacing: 2,
@@ -8740,7 +8811,7 @@ fn open_vault_window_with(prefill: Option<&str>) {
     let status = label_button_create(Some(&mut status_delegate), Some(&CefString::from("")))
         .expect("vault status label");
     for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        status.set_text_color(state, COLOR_TEXT_INACTIVE);
+        status.set_text_color(state, ui_theme::colors().text_inactive);
     }
 
     // header row: filter + New
@@ -10936,7 +11007,7 @@ wrap_browser_process_handler! {
             let address =
                 textfield_create(Some(&mut address_delegate)).expect("create address bar");
             address.set_placeholder_text(Some(&CefString::from("搜索或输入网址")));
-            address.set_background_color(COLOR_ADDRESS_BG);
+            address.set_background_color(ui_theme::colors().address_bg);
 
             let mut star_delegate = RmbBookmarkStarButton::new();
             let star_button =
@@ -10971,21 +11042,21 @@ wrap_browser_process_handler! {
             update_button.set_font_list(Some(&CefString::from(UI_FONT)));
             set_icon_states(&update_button, 0xE777, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
             for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-                update_button.set_text_color(state, COLOR_ICON);
+                update_button.set_text_color(state, ui_theme::colors().icon);
             }
-            update_button.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+            update_button.set_text_color(ButtonState::HOVERED, ui_theme::colors().text_active);
 
             let mut zoom_delegate = RmbZoomToastLabel::new();
             let zoom_toast =
                 label_button_create(Some(&mut zoom_delegate), Some(&CefString::from("")))
                     .expect("create zoom toast");
             zoom_toast.set_font_list(Some(&CefString::from(UI_FONT)));
-            zoom_toast.set_background_color(COLOR_TOOLBAR);
-            zoom_toast.set_text_color(ButtonState::NORMAL, COLOR_TEXT_INACTIVE);
+            zoom_toast.set_background_color(ui_theme::colors().toolbar);
+            zoom_toast.set_text_color(ButtonState::NORMAL, ui_theme::colors().text_inactive);
             zoom_toast.set_tooltip_text(Some(&CefString::from("当前页面缩放比例")));
             zoom_toast.set_visible(0);
             let toolbar = panel_create(None).expect("create toolbar panel");
-            toolbar.set_background_color(COLOR_TOOLBAR);
+            toolbar.set_background_color(ui_theme::colors().toolbar);
             let toolbar_layout = toolbar
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
@@ -10999,7 +11070,7 @@ wrap_browser_process_handler! {
                     ..Default::default()
                 }))
                 .expect("toolbar box layout");
-            toolbar.set_background_color(COLOR_TOOLBAR);
+            toolbar.set_background_color(ui_theme::colors().toolbar);
             for button in [&back, &forward, &reload] {
                 if let Some(chip) = make_tool_chip(View::from(button)) {
                     let mut cv = View::from(&chip);
@@ -11052,7 +11123,7 @@ wrap_browser_process_handler! {
                     .expect("create mode button");
             set_icon_states(&mode_button, 0xE70D, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
             let mode_chip = panel_create(None).expect("create mode chip");
-            mode_chip.set_background_color(COLOR_TAB_BAR);
+            mode_chip.set_background_color(ui_theme::colors().tab_bar);
             mode_chip
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
@@ -11079,9 +11150,9 @@ wrap_browser_process_handler! {
                 &hide_bm_button,
                 5,
                 2,
-                COLOR_TAB_BAR,
-                COLOR_HOVER_NEUTRAL,
-                COLOR_PRESSED_NEUTRAL,
+                ui_theme::colors().tab_bar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
             )
             .expect("create hide bookmarks chip");
 
@@ -11094,9 +11165,9 @@ wrap_browser_process_handler! {
                 &space_button,
                 2,
                 2,
-                COLOR_TAB_BAR,
-                COLOR_HOVER_NEUTRAL,
-                COLOR_PRESSED_NEUTRAL,
+                ui_theme::colors().tab_bar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
             )
             .expect("create space chip");
 
@@ -11110,9 +11181,9 @@ wrap_browser_process_handler! {
                 &win_min_button,
                 0,
                 0,
-                COLOR_TAB_BAR,
-                COLOR_HOVER_NEUTRAL,
-                COLOR_PRESSED_NEUTRAL,
+                ui_theme::colors().tab_bar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
             )
             .expect("create minimize chip");
 
@@ -11126,9 +11197,9 @@ wrap_browser_process_handler! {
                 &win_max_button,
                 0,
                 0,
-                COLOR_TAB_BAR,
-                COLOR_HOVER_NEUTRAL,
-                COLOR_PRESSED_NEUTRAL,
+                ui_theme::colors().tab_bar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
             )
             .expect("create maximize chip");
 
@@ -11142,9 +11213,9 @@ wrap_browser_process_handler! {
                 &win_close_button,
                 0,
                 0,
-                COLOR_TAB_BAR,
-                0xFFE8_1123,
-                0xFFC5_0F1F,
+                ui_theme::colors().tab_bar,
+                ui_theme::colors().win_close_hover,
+                ui_theme::colors().win_close_pressed,
             )
             .expect("create close chip");
 
@@ -11154,7 +11225,7 @@ wrap_browser_process_handler! {
                 Some(&CefString::from("")),
             )
             .expect("create drag strip");
-            drag_strip.set_background_color(COLOR_TAB_BAR);
+            drag_strip.set_background_color(ui_theme::colors().tab_bar);
             drag_strip.set_tooltip_text(None);
 
             // --- Space overview (click the grid button): light-grey page with space cards ---
@@ -11162,10 +11233,10 @@ wrap_browser_process_handler! {
             let overview_title =
                 label_button_create(Some(&mut ov_title_delegate), Some(&CefString::from("1 Space")))
                     .expect("create overview title");
-            overview_title.set_font_list(Some(&CefString::from("Microsoft YaHei UI, Bold 13px")));
-            overview_title.set_background_color(COLOR_TAB_BAR);
+            overview_title.set_font_list(Some(&CefString::from(UI_FONT_SECTION)));
+            overview_title.set_background_color(ui_theme::colors().tab_bar);
             for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-                overview_title.set_text_color(state, COLOR_TEXT_ACTIVE);
+                overview_title.set_text_color(state, ui_theme::colors().text_active);
             }
 
             let mut ov_refresh_delegate = RmbOverviewRefreshButton::new();
@@ -11180,9 +11251,9 @@ wrap_browser_process_handler! {
                 &overview_refresh,
                 2,
                 2,
-                COLOR_TAB_BAR,
-                COLOR_HOVER_NEUTRAL,
-                COLOR_PRESSED_NEUTRAL,
+                ui_theme::colors().tab_bar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
             )
             .expect("create overview refresh chip");
 
@@ -11196,16 +11267,16 @@ wrap_browser_process_handler! {
             overview_update.set_font_list(Some(&CefString::from(UI_FONT)));
             set_icon_states(&overview_update, 0xE777, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
             for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-                overview_update.set_text_color(state, COLOR_ICON);
+                overview_update.set_text_color(state, ui_theme::colors().icon);
             }
-            overview_update.set_text_color(ButtonState::HOVERED, COLOR_TEXT_ACTIVE);
+            overview_update.set_text_color(ButtonState::HOVERED, ui_theme::colors().text_active);
             let overview_update_chip = make_bar_chip(
                 &overview_update,
                 6,
                 2,
-                COLOR_TAB_BAR,
-                COLOR_HOVER_NEUTRAL,
-                COLOR_PRESSED_NEUTRAL,
+                ui_theme::colors().tab_bar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
             )
             .expect("create overview update chip");
 
@@ -11213,10 +11284,10 @@ wrap_browser_process_handler! {
             let overview_spacer =
                 label_button_create(Some(&mut ov_spacer_delegate), Some(&CefString::from("")))
                     .expect("create overview spacer");
-            overview_spacer.set_background_color(COLOR_TAB_BAR);
+            overview_spacer.set_background_color(ui_theme::colors().tab_bar);
 
             let overview_panel = panel_create(None).expect("create space overview panel");
-            overview_panel.set_background_color(0xFF_F5F6_F9);
+            overview_panel.set_background_color(ui_theme::colors().overview_bg);
             let overview_panel_layout = overview_panel
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
@@ -11237,7 +11308,7 @@ wrap_browser_process_handler! {
 
             // --- tab bar ---
             let tab_bar = panel_create(None).expect("create tab bar panel");
-            tab_bar.set_background_color(COLOR_TAB_BAR);
+            tab_bar.set_background_color(ui_theme::colors().tab_bar);
             let tab_bar_layout = tab_bar
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
@@ -11262,7 +11333,7 @@ wrap_browser_process_handler! {
 
             // --- bookmarks bar: one chip per bookmark, hidden while empty ---
             let bookmarks_bar = panel_create(None).expect("create bookmarks bar");
-            bookmarks_bar.set_background_color(COLOR_BOOKMARKS_BAR);
+            bookmarks_bar.set_background_color(ui_theme::colors().bookmarks_bar);
             bookmarks_bar
                 .set_to_box_layout(Some(&BoxLayoutSettings {
                     horizontal: 1,
@@ -11293,18 +11364,18 @@ wrap_browser_process_handler! {
                 &new_tab_button,
                 2,
                 2,
-                COLOR_TAB_BAR,
-                COLOR_HOVER_NEUTRAL,
-                COLOR_PRESSED_NEUTRAL,
+                ui_theme::colors().tab_bar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
             )
             .expect("create new tab chip");
             let tab_menu_chip = make_bar_chip(
                 &LabelButton::from(&tab_menu_button),
                 2,
                 2,
-                COLOR_TAB_BAR,
-                COLOR_HOVER_NEUTRAL,
-                COLOR_PRESSED_NEUTRAL,
+                ui_theme::colors().tab_bar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
             )
             .expect("create tab menu chip");
             let saved_bookmarks = bookmarks::load(&profile_dir);
@@ -11474,6 +11545,7 @@ wrap_app! {
         /// pages) in the light palette no matter what Windows' app colour mode is. Without
         /// this, a machine in dark app mode renders half of this chrome light (the colours
         /// painted by hand below) and half dark (everything CEF themes), which looks broken.
+        /// Batch 3: the dark theme flips this to `force-dark-mode` when `ui_theme::is_dark()`.
         ///
         /// Software rendering is the default: on Windows boxes reached over remote desktop
         /// or carrying virtual display drivers, Chromium's GPU process dies on startup with
@@ -11486,7 +11558,11 @@ wrap_app! {
             command_line: Option<&mut CommandLine>,
         ) {
             if let Some(cmd) = command_line {
-                let switch = CefString::from("force-light-mode");
+                let switch = if ui_theme::is_dark() {
+                    CefString::from("force-dark-mode")
+                } else {
+                    CefString::from("force-light-mode")
+                };
                 if cmd.has_switch(Some(&switch)) == 0 {
                     cmd.append_switch(Some(&switch));
                 }
@@ -12262,6 +12338,18 @@ fn main() {
     let data_dir = std::env::var("RMB_USER_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| exe_dir.join("rmb-shell-data"));
+    // Appearance: settings.json `theme` (light / dark / auto), `RMB_THEME` overrides it,
+    // `auto` follows the Windows app colour mode. Resolved once here so every helper process
+    // and the browser process agree on `ui_theme::is_dark()`; changing it needs a restart.
+    {
+        let theme_setting = settings::load(&data_dir).theme;
+        let theme_env = std::env::var(ui_theme::THEME_ENV).ok();
+        ui_theme::set_dark(ui_theme::resolve_dark(
+            &theme_setting,
+            theme_env.as_deref(),
+            ui_theme::system_prefers_dark(),
+        ));
+    }
     // Applies to every process (also the CEF helpers that re-enter this main).
     #[cfg(windows)]
     crash_guard::install(&data_dir);

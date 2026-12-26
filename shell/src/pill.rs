@@ -62,9 +62,36 @@ pub enum PillAction {
     Stop,
 }
 
-// COLORREF = 0x00BBGGRR
-const COLOR_BAR_BG: u32 = 0x0024_2120; // #202124
-const COLOR_ICON_BG: u32 = 0x0033_302F; // #2F3033
+// COLORREF = 0x00BBGGRR. The pill is a dark chip in both themes; the dark palette lifts the
+// bar one step (#2D2E31) and the hover plates so the pill still reads on a dark page.
+fn bar_bg() -> u32 {
+    if crate::ui_theme::is_dark() {
+        0x002D_2E31 // #2D2E31
+    } else {
+        0x0024_2120 // #202124
+    }
+}
+fn icon_bg() -> u32 {
+    if crate::ui_theme::is_dark() {
+        0x003C_4043 // #3C4043
+    } else {
+        0x0033_302F // #2F3033
+    }
+}
+fn action_hover() -> u32 {
+    if crate::ui_theme::is_dark() {
+        0x0043_4043 // #3C4043
+    } else {
+        0x003A_3635 // #35363A
+    }
+}
+fn stop_hover() -> u32 {
+    if crate::ui_theme::is_dark() {
+        0x002A_2E4A // #4A2E2A
+    } else {
+        0x0028_2A3C // #3C2A28
+    }
+}
 const COLOR_ICON_FG: u32 = 0x00ED_EAE8; // #E8EAED
 const COLOR_TITLE: u32 = 0x00FF_FFFF; // #FFFFFF
 const COLOR_STATUS_BUSY: u32 = 0x00F8_B48A; // #8AB4F8
@@ -73,8 +100,6 @@ const COLOR_STATUS_STOPPED: u32 = 0x0082_8BF2; // #F28B82
 const COLOR_ACTION: u32 = 0x00ED_EAE8; // #E8EAED
 const COLOR_ACTION_ACCENT: u32 = 0x00F8_B48A; // #8AB4F8
 const COLOR_STOP: u32 = 0x0082_8BF2; // #F28B82
-const COLOR_ACTION_HOVER: u32 = 0x003A_3635; // #35363A
-const COLOR_STOP_HOVER: u32 = 0x0028_2A3C; // #3C2A28
 const COLOR_SEP: u32 = 0x0043_403C; // #3C4043
 
 pub const TITLE_BUSY: &str = "Agent 任务";
@@ -419,7 +444,7 @@ unsafe fn paint(hwnd: HWND) {
     let old_bmp = SelectObject(mem, bmp);
 
     let full = RECT { left: 0, top: 0, right: w, bottom: h };
-    let bg = CreateSolidBrush(COLOR_BAR_BG);
+    let bg = CreateSolidBrush(bar_bg());
     FillRect(mem, &full, bg);
     DeleteObject(bg);
     SetBkMode(mem, TRANSPARENT as i32);
@@ -430,9 +455,9 @@ unsafe fn paint(hwnd: HWND) {
     // Hover background behind the hovered button.
     if hover == 1 || hover == 2 {
         let (left, right, color) = if hover == 1 {
-            (layout.primary_left, layout.primary_right, COLOR_ACTION_HOVER)
+            (layout.primary_left, layout.primary_right, action_hover())
         } else {
-            (layout.stop_left, layout.stop_right, COLOR_STOP_HOVER)
+            (layout.stop_left, layout.stop_right, stop_hover())
         };
         let hb = CreateSolidBrush(color);
         let rgn = CreateRoundRectRgn(
@@ -452,7 +477,7 @@ unsafe fn paint(hwnd: HWND) {
 
     // Icon: dark circle + 4-point sparkle.
     {
-        let circle = CreateSolidBrush(COLOR_ICON_BG);
+        let circle = CreateSolidBrush(icon_bg());
         let old = SelectObject(mem, circle);
         let r = layout.icon_r;
         Ellipse(mem, layout.icon_cx - r, layout.icon_cy - r, layout.icon_cx + r, layout.icon_cy + r);

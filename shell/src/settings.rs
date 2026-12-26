@@ -21,11 +21,17 @@ pub const STARTUP_MODES: [(&str, &str); 3] = [
     ("homepage", "打开主页"),
 ];
 
+/// Appearance choices (Settings → 外观). `auto` follows the Windows app colour mode.
+pub const THEMES: [(&str, &str); 3] = [("light", "浅色"), ("dark", "深色"), ("auto", "跟随系统")];
+
 fn default_engine() -> String {
     "bing".to_string()
 }
 fn default_startup() -> String {
     "newtab".to_string()
+}
+fn default_theme() -> String {
+    "light".to_string()
 }
 fn default_true() -> bool {
     true
@@ -46,6 +52,9 @@ pub struct Settings {
     pub bookmarks_bar: bool,
     #[serde(default = "default_true")]
     pub save_passwords: bool,
+    /// "light" (default) / "dark" / "auto"; unknown values normalise to "light" on load.
+    #[serde(default = "default_theme")]
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -57,6 +66,7 @@ impl Default for Settings {
             download_dir: String::new(),
             bookmarks_bar: true,
             save_passwords: true,
+            theme: default_theme(),
         }
     }
 }
@@ -75,6 +85,9 @@ pub fn load(dir: &Path) -> Settings {
     }
     if !STARTUP_MODES.iter().any(|(k, _)| *k == s.startup) {
         s.startup = default_startup();
+    }
+    if !THEMES.iter().any(|(k, _)| *k == s.theme) {
+        s.theme = default_theme();
     }
     s
 }
@@ -163,18 +176,28 @@ mod tests {
         assert_eq!(s.startup, "newtab");
         assert!(s.bookmarks_bar);
         assert!(s.save_passwords);
+        assert_eq!(s.theme, "light");
         let tmp = std::env::temp_dir().join(format!("rmb-settings-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         std::fs::write(tmp.join("settings.json"), r#"{"search_engine":"nope","startup":"weird","extra":1}"#).unwrap();
         let loaded = load(&tmp);
         assert_eq!(loaded.search_engine, "bing");
         assert_eq!(loaded.startup, "newtab");
+        assert_eq!(loaded.theme, "light");
         let mut changed = loaded.clone();
         changed.search_engine = "baidu".into();
         changed.download_dir = "D:/dl".into();
         changed.bookmarks_bar = false;
+        changed.theme = "dark".into();
         assert!(save(&tmp, &changed));
         assert_eq!(load(&tmp), changed);
+        // An unknown appearance in a hand-edited file falls back to light; `auto` survives.
+        std::fs::write(tmp.join("settings.json"), r#"{"theme":"neon"}"#).unwrap();
+        assert_eq!(load(&tmp).theme, "light");
+        std::fs::write(tmp.join("settings.json"), r#"{"theme":"auto"}"#).unwrap();
+        assert_eq!(load(&tmp).theme, "auto");
+        std::fs::write(tmp.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(load(&tmp).theme, "dark");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

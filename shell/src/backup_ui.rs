@@ -148,7 +148,7 @@ fn backup_refresh_preview() {
                 "还没有可备份的账号：先在密码库保存登录，再给这个网站加书签（Ctrl+D）。",
                 700,
                 24,
-                COLOR_TEXT_INACTIVE,
+                ui_theme::colors().text_inactive,
                 true,
             ) {
                 let mut v = View::from(&btn);
@@ -173,7 +173,7 @@ fn backup_refresh_preview() {
                 truncate_label(&r.title, 24),
                 user
             );
-            if let Some(btn) = backup_label(&label, 720, 24, COLOR_TEXT_ACTIVE, true) {
+            if let Some(btn) = backup_label(&label, 720, 24, ui_theme::colors().text_active, true) {
                 let mut v = View::from(&btn);
                 ui.list.add_child_view(Some(&mut v));
             }
@@ -812,7 +812,7 @@ fn backup_hbox(spacing: i32) -> (Panel, BoxLayout) {
 
 fn backup_card() -> (Panel, BoxLayout) {
     let p = panel_create(None).expect("backup card");
-    p.set_background_color(0xFF_F8F9_FA);
+    p.set_background_color(ui_theme::colors().card_bg);
     let l = p
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -857,14 +857,14 @@ pub(crate) fn open_backup_window() {
         "账号备份 · 收藏夹网址的账号密码 → 邮箱 / 本地",
         730,
         26,
-        COLOR_TEXT_ACTIVE,
+        ui_theme::colors().text_active,
         true,
     )
     .expect("backup title");
-    let summary = backup_label("", 730, 22, COLOR_TEXT_INACTIVE, true).expect("backup summary");
+    let summary = backup_label("", 730, 22, ui_theme::colors().text_inactive, true).expect("backup summary");
 
     let list = panel_create(None).expect("backup list");
-    list.set_background_color(0xFF_F7F8_FA);
+    list.set_background_color(ui_theme::colors().surface_alt);
     list.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 0,
         between_child_spacing: 1,
@@ -888,7 +888,7 @@ pub(crate) fn open_backup_window() {
         "① 邮箱验证（验证后 30 天内有效）",
         710,
         22,
-        COLOR_TEXT_ACTIVE,
+        ui_theme::colors().text_active,
         true,
     )
     .expect("cap1");
@@ -905,7 +905,7 @@ pub(crate) fn open_backup_window() {
         "向这个邮箱发送 6 位验证码（60 秒内只能发一次）",
     )));
     let (row1, row1_layout) = backup_hbox(8);
-    let l1 = backup_label("邮箱", 56, 30, COLOR_TEXT_ACTIVE, true).expect("l1");
+    let l1 = backup_label("邮箱", 56, 30, ui_theme::colors().text_active, true).expect("l1");
     backup_add(&row1, &row1_layout, &l1, 0);
     backup_add(&row1, &row1_layout, &email, 1);
     backup_add(&row1, &row1_layout, &send_code_button, 0);
@@ -919,17 +919,17 @@ pub(crate) fn open_backup_window() {
     )
     .expect("backup verify");
     verify_button.set_tooltip_text(Some(&CefString::from("验证这个邮箱")));
-    let hint = backup_label("10 分钟内有效；收不到请检查垃圾邮件", 280, 30, COLOR_TEXT_INACTIVE, true)
+    let hint = backup_label("10 分钟内有效；收不到请检查垃圾邮件", 280, 30, ui_theme::colors().text_inactive, true)
         .expect("hint");
     let (row2, row2_layout) = backup_hbox(8);
-    let l2 = backup_label("验证码", 56, 30, COLOR_TEXT_ACTIVE, true).expect("l2");
+    let l2 = backup_label("验证码", 56, 30, ui_theme::colors().text_active, true).expect("l2");
     backup_add(&row2, &row2_layout, &l2, 0);
     backup_add(&row2, &row2_layout, &code, 0);
     backup_add(&row2, &row2_layout, &verify_button, 0);
     backup_add(&row2, &row2_layout, &hint, 1);
     backup_add(&card1, &card1_layout, &row2, 0);
 
-    let email_status = backup_label("", 710, 22, COLOR_TEXT_INACTIVE, true).expect("email status");
+    let email_status = backup_label("", 710, 22, ui_theme::colors().text_inactive, true).expect("email status");
     backup_add(&card1, &card1_layout, &email_status, 0);
 
     // ---- card ② export
@@ -938,7 +938,7 @@ pub(crate) fn open_backup_window() {
         "② 导出备份（邮箱附件和本地导出是同一份 CSV）",
         710,
         22,
-        COLOR_TEXT_ACTIVE,
+        ui_theme::colors().text_active,
         true,
     )
     .expect("cap2");
@@ -960,12 +960,12 @@ pub(crate) fn open_backup_window() {
         "存到下载文件夹，不覆盖旧文件",
     )));
     let (row3, row3_layout) = backup_hbox(10);
-    let l3 = backup_label("导出", 56, 34, COLOR_TEXT_ACTIVE, true).expect("l3");
+    let l3 = backup_label("导出", 56, 34, ui_theme::colors().text_active, true).expect("l3");
     backup_add(&row3, &row3_layout, &l3, 0);
     backup_add(&row3, &row3_layout, &email_button, 0);
     backup_add(&row3, &row3_layout, &local_button, 0);
     backup_add(&card2, &card2_layout, &row3, 0);
-    let action_status = backup_label("", 710, 24, COLOR_TEXT_INACTIVE, true).expect("action status");
+    let action_status = backup_label("", 710, 24, ui_theme::colors().text_inactive, true).expect("action status");
     backup_add(&card2, &card2_layout, &action_status, 0);
 
     // ---- card ③ placeholder pricing
@@ -974,7 +974,7 @@ pub(crate) fn open_backup_window() {
         "③ 会员方案（一次性付费，不自动续费；内测期间免费，全部功能可用）",
         710,
         22,
-        COLOR_TEXT_ACTIVE,
+        ui_theme::colors().text_active,
         true,
     )
     .expect("cap3");
@@ -998,12 +998,12 @@ pub(crate) fn open_backup_window() {
         "终身 ¥9.9（一次性买断，不自动续费；内测占位：只记选择，不扣款）",
     )));
     let (row4, row4_layout) = backup_hbox(10);
-    let l4 = backup_label("方案", 56, 32, COLOR_TEXT_ACTIVE, true).expect("l4");
+    let l4 = backup_label("方案", 56, 32, ui_theme::colors().text_active, true).expect("l4");
     backup_add(&row4, &row4_layout, &l4, 0);
     backup_add(&row4, &row4_layout, &plan_year_button, 0);
     backup_add(&row4, &row4_layout, &plan_life_button, 0);
     backup_add(&card3, &card3_layout, &row4, 0);
-    let plan_status = backup_label("", 710, 22, COLOR_TEXT_INACTIVE, true).expect("plan status");
+    let plan_status = backup_label("", 710, 22, ui_theme::colors().text_inactive, true).expect("plan status");
     backup_add(&card3, &card3_layout, &plan_status, 0);
 
     // ---- root

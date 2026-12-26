@@ -29,11 +29,36 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const CLASS_NAME: &str = "RmbAgentBubble";
 
-// COLORREF = 0x00BBGGRR
-const COLOR_BG: u32 = 0x00FF_FFFF; // #FFFFFF
-const COLOR_BORDER: u32 = 0x00E0_DCDA; // #DADCE0
-const COLOR_TEXT: u32 = 0x001F_1F1F; // #1F1F1F
-const COLOR_ARROW: u32 = 0x0024_2120; // #202124
+// COLORREF = 0x00BBGGRR. Light is the ego-style white caption; dark flips it to a dark card
+// so the caption does not glare over dark pages.
+fn bubble_bg() -> u32 {
+    if crate::ui_theme::is_dark() {
+        0x0034_3130 // #303134
+    } else {
+        0x00FF_FFFF // #FFFFFF
+    }
+}
+fn bubble_border() -> u32 {
+    if crate::ui_theme::is_dark() {
+        0x0068_635F // #5F6368
+    } else {
+        0x00E0_DCDA // #DADCE0
+    }
+}
+fn bubble_text() -> u32 {
+    if crate::ui_theme::is_dark() {
+        0x00ED_EAE8 // #E8EAED
+    } else {
+        0x001F_1F1F // #1F1F1F
+    }
+}
+fn bubble_arrow() -> u32 {
+    if crate::ui_theme::is_dark() {
+        0x00ED_EAE8 // #E8EAED
+    } else {
+        0x0024_2120 // #202124
+    }
+}
 
 struct Bubble {
     hwnd: HWND,
@@ -266,10 +291,10 @@ unsafe fn paint(hwnd: HWND) {
     // 1px border: fill the whole client with the border colour, then the inset rounded rect
     // with the background colour.
     let full = RECT { left: 0, top: 0, right: w, bottom: h };
-    let border = CreateSolidBrush(COLOR_BORDER);
+    let border = CreateSolidBrush(bubble_border());
     FillRect(mem, &full, border);
     DeleteObject(border);
-    let bg = CreateSolidBrush(COLOR_BG);
+    let bg = CreateSolidBrush(bubble_bg());
     let r = ((8.0 * scale).round() as i32 - 1).max(1);
     let inner = CreateRoundRectRgn(1, 1, w - 1, h - 1, r * 2, r * 2);
     if !inner.is_null() {
@@ -296,7 +321,7 @@ unsafe fn paint(hwnd: HWND) {
             y: layout.arrow_y + (py * scale).round() as i32,
         })
         .collect();
-    let arrow = CreateSolidBrush(COLOR_ARROW);
+    let arrow = CreateSolidBrush(bubble_arrow());
     let old_brush = SelectObject(mem, arrow);
     Polygon(mem, poly.as_ptr(), poly.len() as i32);
     SelectObject(mem, old_brush);
@@ -305,7 +330,7 @@ unsafe fn paint(hwnd: HWND) {
     let font_px = -((12.5 * scale).round() as i32);
     let font = make_font(font_px, FW_NORMAL as i32);
     let old_font = SelectObject(mem, font);
-    SetTextColor(mem, COLOR_TEXT);
+    SetTextColor(mem, bubble_text());
     let mut tr = RECT {
         left: layout.text_x,
         top: 0,

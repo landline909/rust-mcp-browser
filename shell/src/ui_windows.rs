@@ -59,7 +59,7 @@ fn action_btn(text: &str, action: i32, w: i32) -> Option<LabelButton> {
 /// hug the button (110 DIP) instead of stretching across the remaining row.
 fn chip_row(label: &str, widget: View, label_w: i32) -> Option<Panel> {
     let row = panel_create(None)?;
-    row.set_background_color(COLOR_BG);
+    row.set_background_color(ui_theme::colors().bg);
     row.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 8,
@@ -68,9 +68,9 @@ fn chip_row(label: &str, widget: View, label_w: i32) -> Option<Panel> {
         default_flex: 0,
         ..Default::default()
     }))?;
-    let lbl = text_label(label, label_w, 30, COLOR_TEXT_ACTIVE, true)?;
+    let lbl = text_label(label, label_w, 30, ui_theme::colors().text_active, true)?;
     lbl.set_font_list(Some(&CefString::from(UI_FONT)));
-    lbl.set_background_color(COLOR_BG);
+    lbl.set_background_color(ui_theme::colors().bg);
     let mut lv = View::from(&lbl);
     row.add_child_view(Some(&mut lv));
     let mut wv = widget;
@@ -81,7 +81,7 @@ fn chip_row(label: &str, widget: View, label_w: i32) -> Option<Panel> {
 /// A labelled row: fixed-width label on the left, flex widget on the right.
 fn row_with(label: &str, widget: View, label_w: i32) -> Option<Panel> {
     let row = panel_create(None)?;
-    row.set_background_color(COLOR_BG);
+    row.set_background_color(ui_theme::colors().bg);
     let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 8,
@@ -90,9 +90,9 @@ fn row_with(label: &str, widget: View, label_w: i32) -> Option<Panel> {
         default_flex: 0,
         ..Default::default()
     }))?;
-    let lbl = text_label(label, label_w, 30, COLOR_TEXT_ACTIVE, true)?;
+    let lbl = text_label(label, label_w, 30, ui_theme::colors().text_active, true)?;
     lbl.set_font_list(Some(&CefString::from(UI_FONT)));
-    lbl.set_background_color(COLOR_BG);
+    lbl.set_background_color(ui_theme::colors().bg);
     let mut lv = View::from(&lbl);
     row.add_child_view(Some(&mut lv));
     let mut wv = widget;
@@ -103,7 +103,7 @@ fn row_with(label: &str, widget: View, label_w: i32) -> Option<Panel> {
 
 fn buttons_row(buttons: &[View]) -> Option<Panel> {
     let row = panel_create(None)?;
-    row.set_background_color(COLOR_BG);
+    row.set_background_color(ui_theme::colors().bg);
     row.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 8,
@@ -120,9 +120,9 @@ fn buttons_row(buttons: &[View]) -> Option<Panel> {
 }
 
 fn section_label(text: &str) -> Option<LabelButton> {
-    let b = text_label(text, 560, 22, COLOR_TEXT_ACTIVE, true)?;
-    b.set_font_list(Some(&CefString::from("Microsoft YaHei UI, Bold 13px")));
-    b.set_background_color(COLOR_BG);
+    let b = text_label(text, 560, 22, ui_theme::colors().text_active, true)?;
+    b.set_font_list(Some(&CefString::from(UI_FONT_SECTION)));
+    b.set_background_color(ui_theme::colors().bg);
     Some(b)
 }
 
@@ -158,9 +158,9 @@ fn plate_view(button: &LabelButton, plate: Option<Panel>) -> View {
 }
 
 fn muted_label(text: &str, w: i32, h: i32) -> Option<LabelButton> {
-    let b = text_label(text, w, h, COLOR_TEXT_MUTED, true)?;
+    let b = text_label(text, w, h, ui_theme::colors().text_muted, true)?;
     b.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
-    b.set_background_color(COLOR_BG);
+    b.set_background_color(ui_theme::colors().bg);
     Some(b)
 }
 
@@ -200,6 +200,10 @@ const SA_CHECK_UPDATE: i32 = 11;
 const SA_OPEN_GUIDE: i32 = 12;
 const SA_CLOSE: i32 = 13;
 const SA_CLEAR_PERMS: i32 = 14;
+/// 外观: light / dark / auto (index into `settings::THEMES`, same order as the buttons).
+const SA_THEME_LIGHT: i32 = 15;
+const SA_THEME_DARK: i32 = 16;
+const SA_THEME_AUTO: i32 = 17;
 
 const ENGINE_CMD_BASE: i32 = 81000;
 const STARTUP_CMD_BASE: i32 = 82000;
@@ -212,6 +216,7 @@ struct SettingsUi {
     startup_btn: MenuButton,
     bar_btn: LabelButton,
     savepw_btn: LabelButton,
+    theme_btns: [LabelButton; 3],
     default_label: LabelButton,
     never_label: LabelButton,
     status: LabelButton,
@@ -515,6 +520,16 @@ fn settings_action(action: i32) {
             }
             settings_status("已清除网站权限记录，之后网站再请求权限时会重新询问");
         }
+        SA_THEME_LIGHT | SA_THEME_DARK | SA_THEME_AUTO => {
+            let idx = (action - SA_THEME_LIGHT) as usize;
+            let Some((key, _)) = settings::THEMES.get(idx) else {
+                return;
+            };
+            let key = key.to_string();
+            settings_mutate(|s| s.theme = key);
+            // The palette is resolved once at startup (main()), so this needs a relaunch.
+            settings_status("外观已保存，重启浏览器后生效");
+        }
         _ => {}
     }
     settings_refresh();
@@ -550,12 +565,24 @@ fn settings_refresh() {
         } else {
             "已关闭"
         })));
+        for (i, (key, name)) in settings::THEMES.iter().enumerate() {
+            let label = if *key == st.theme {
+                format!("{name} ✓")
+            } else {
+                (*name).to_string()
+            };
+            ui.theme_btns[i].set_text(Some(&CefString::from(label.as_str())));
+        }
         ui.default_label.set_text(Some(&CefString::from(if is_default {
             "当前是默认浏览器 ✓"
         } else {
             "当前不是默认浏览器"
         })));
-        let color = if is_default { 0xFF_188038u32 } else { COLOR_TEXT_MUTED };
+        let color = if is_default {
+            ui_theme::colors().ok_green
+        } else {
+            ui_theme::colors().text_muted
+        };
         for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
             ui.default_label.set_text_color(state, color);
         }
@@ -650,6 +677,9 @@ pub fn open_settings_window() {
     let save_btn = action_btn("保存主页与下载位置", SA_SAVE_HOME_DL, 170).expect("settings save");
     let bar_btn = action_btn("显示中 ✓", SA_TOGGLE_BOOKMARKS_BAR, 110).expect("settings bar");
     let savepw_btn = action_btn("开启 ✓", SA_TOGGLE_SAVE_PW, 110).expect("settings savepw");
+    let theme_light_btn = action_btn("浅色 ✓", SA_THEME_LIGHT, 76).expect("settings theme light");
+    let theme_dark_btn = action_btn("深色", SA_THEME_DARK, 76).expect("settings theme dark");
+    let theme_auto_btn = action_btn("跟随系统", SA_THEME_AUTO, 104).expect("settings theme auto");
     let default_btn = action_btn("设为默认…", SA_DEFAULT_OPEN, 110).expect("settings default");
     let default_refresh_btn = action_btn("刷新状态", SA_DEFAULT_REFRESH, 96).expect("settings default refresh");
     let default_label = muted_label("当前不是默认浏览器", 200, 32).expect("default label");
@@ -675,39 +705,42 @@ pub fn open_settings_window() {
     let save_view = plate_view(&save_btn, ui_kit::primary_button(&save_btn));
     let bar_view = plate_view(&bar_btn, ui_kit::toolbar_button(&bar_btn));
     let savepw_view = plate_view(&savepw_btn, ui_kit::toolbar_button(&savepw_btn));
+    let theme_light_view = plate_view(&theme_light_btn, ui_kit::toolbar_button(&theme_light_btn));
+    let theme_dark_view = plate_view(&theme_dark_btn, ui_kit::toolbar_button(&theme_dark_btn));
+    let theme_auto_view = plate_view(&theme_auto_btn, ui_kit::toolbar_button(&theme_auto_btn));
     let default_view = plate_view(&default_btn, ui_kit::secondary_button(&default_btn));
     let refresh_view =
         plate_view(&default_refresh_btn, ui_kit::secondary_button(&default_refresh_btn));
     let clear_never_view = plate_view(
         &clear_never_btn,
-        ui_kit::danger_text_button(&clear_never_btn, COLOR_BG),
+        ui_kit::danger_text_button(&clear_never_btn, ui_theme::colors().bg),
     );
     let clear_hist_view = plate_view(
         &clear_hist_btn,
-        ui_kit::danger_text_button(&clear_hist_btn, COLOR_BG),
+        ui_kit::danger_text_button(&clear_hist_btn, ui_theme::colors().bg),
     );
     let clear_cookie_view = plate_view(
         &clear_cookie_btn,
-        ui_kit::danger_text_button(&clear_cookie_btn, COLOR_BG),
+        ui_kit::danger_text_button(&clear_cookie_btn, ui_theme::colors().bg),
     );
     let clear_cache_view = plate_view(
         &clear_cache_btn,
-        ui_kit::danger_text_button(&clear_cache_btn, COLOR_BG),
+        ui_kit::danger_text_button(&clear_cache_btn, ui_theme::colors().bg),
     );
     let clear_all_view = plate_view(
         &clear_all_btn,
-        ui_kit::danger_text_button(&clear_all_btn, COLOR_BG),
+        ui_kit::danger_text_button(&clear_all_btn, ui_theme::colors().bg),
     );
     let clear_perms_view = plate_view(
         &clear_perms_btn,
-        ui_kit::danger_text_button(&clear_perms_btn, COLOR_BG),
+        ui_kit::danger_text_button(&clear_perms_btn, ui_theme::colors().bg),
     );
     let update_view = plate_view(&update_btn, ui_kit::secondary_button(&update_btn));
     let guide_view = plate_view(&guide_btn, ui_kit::secondary_button(&guide_btn));
     let close_view = plate_view(&close_btn, ui_kit::secondary_button(&close_btn));
 
     let (list, _list_layout) = vertical_panel(16, 4, 4).expect("settings list");
-    list.set_background_color(COLOR_BG);
+    list.set_background_color(ui_theme::colors().bg);
     // --- 搜索与启动 ---
     {
         let (g, _) = vertical_panel(8, 0, 0).expect("settings group");
@@ -723,10 +756,21 @@ pub fn open_settings_window() {
     {
         let (g, _) = vertical_panel(8, 0, 0).expect("settings group");
         add(&g, View::from(&section_label("界面与密码").unwrap()));
+        add(
+            &g,
+            View::from(
+                &chip_row(
+                    "外观",
+                    buttons_row(&[theme_light_view, theme_dark_view, theme_auto_view]).unwrap(),
+                    150,
+                )
+                .unwrap(),
+            ),
+        );
         add(&g, View::from(&chip_row("书签栏", bar_view, 150).unwrap()));
         add(&g, View::from(&chip_row("登录后询问保存密码", savepw_view, 150).unwrap()));
         let inline = panel_create(None).expect("never inline");
-        inline.set_background_color(COLOR_BG);
+        inline.set_background_color(ui_theme::colors().bg);
         inline
             .set_to_box_layout(Some(&BoxLayoutSettings {
                 horizontal: 1,
@@ -780,7 +824,7 @@ pub fn open_settings_window() {
 
     let scroll = scroll_wrap(&list).expect("settings scroll");
     let (root, root_layout) = vertical_panel(12, 16, 12).expect("settings root");
-    root.set_background_color(COLOR_BG);
+    root.set_background_color(ui_theme::colors().bg);
     let mut sv = View::from(&scroll);
     root.add_child_view(Some(&mut sv));
     root_layout.set_flex_for_view(Some(&mut sv), 1);
@@ -796,6 +840,11 @@ pub fn open_settings_window() {
             startup_btn: startup_btn.clone(),
             bar_btn: bar_btn.clone(),
             savepw_btn: savepw_btn.clone(),
+            theme_btns: [
+                theme_light_btn.clone(),
+                theme_dark_btn.clone(),
+                theme_auto_btn.clone(),
+            ],
             default_label: default_label.clone(),
             never_label: never_label.clone(),
             status: status.clone(),
@@ -906,9 +955,9 @@ fn downloads_refresh() {
         for (idx, it) in items.iter().enumerate() {
             let (line, layout) = ui_kit::action_row().expect("dl row");
             let text = format!("{}  ·  {}", truncate_label(&it.name, 44), downloads::status_text(it));
-            if let Some(l) = text_label(&text, 400, 28, COLOR_TEXT_ACTIVE, true) {
+            if let Some(l) = text_label(&text, 400, 28, ui_theme::colors().text_active, true) {
                 l.set_font_list(Some(&CefString::from(UI_FONT)));
-                l.set_background_color(COLOR_BG);
+                l.set_background_color(ui_theme::colors().bg);
                 l.set_tooltip_text(Some(&CefString::from(it.path.as_str())));
                 let mut v = View::from(&l);
                 line.add_child_view(Some(&mut v));
@@ -1019,16 +1068,16 @@ pub fn open_downloads_window() {
     ui_kit::clear_dialog_hover();
     ui_kit::clear_backgrounds();
     let (list, _list_layout) = vertical_panel(2, 6, 4).expect("dl list");
-    list.set_background_color(COLOR_BG);
+    list.set_background_color(ui_theme::colors().bg);
     let scroll = scroll_wrap(&list).expect("dl scroll");
     let status = ui_kit::status_line("").expect("dl status");
     let clear_btn = action_btn("清除记录", 101, 96).expect("dl clear");
     let close_btn = action_btn("关闭", 102, 84).expect("dl close");
-    let clear_view = plate_view(&clear_btn, ui_kit::danger_text_button(&clear_btn, COLOR_BG));
+    let clear_view = plate_view(&clear_btn, ui_kit::danger_text_button(&clear_btn, ui_theme::colors().bg));
     let close_view = plate_view(&close_btn, ui_kit::secondary_button(&close_btn));
 
     let (root, root_layout) = vertical_panel(12, 16, 12).expect("dl root");
-    root.set_background_color(COLOR_BG);
+    root.set_background_color(ui_theme::colors().bg);
     let mut sv = View::from(&scroll);
     root.add_child_view(Some(&mut sv));
     root_layout.set_flex_for_view(Some(&mut sv), 1);
@@ -1238,7 +1287,7 @@ fn history_window_refresh() {
                     label_button_create(Some(&mut slot), Some(&CefString::from("")))
                 {
                     icon_btn.set_tooltip_text(None);
-                    icon_btn.set_background_color(COLOR_BG);
+                    icon_btn.set_background_color(ui_theme::colors().bg);
                     favicon::set_icon_image(&icon_btn, bytes.as_deref());
                     add(&line, View::from(&icon_btn));
                 }
@@ -1249,9 +1298,9 @@ fn history_window_refresh() {
                 history::domain_of(&v.url),
                 history::time_ago(v.time, now)
             );
-            if let Some(l) = text_label(&text, 420, 28, COLOR_TEXT_ACTIVE, true) {
+            if let Some(l) = text_label(&text, 420, 28, ui_theme::colors().text_active, true) {
                 l.set_font_list(Some(&CefString::from(UI_FONT)));
-                l.set_background_color(COLOR_BG);
+                l.set_background_color(ui_theme::colors().bg);
                 l.set_tooltip_text(Some(&CefString::from(v.url.as_str())));
                 let mut vv = View::from(&l);
                 line.add_child_view(Some(&mut vv));
@@ -1351,14 +1400,14 @@ pub fn open_history_window() {
     let filter = textfield_create(Some(&mut filter_delegate)).expect("hist filter");
     ui_kit::search_field(&filter, "搜索历史记录：标题 / 网址");
     let clear_btn = action_btn("清除全部记录", 111, 130).expect("hist clear");
-    let clear_view = plate_view(&clear_btn, ui_kit::danger_text_button(&clear_btn, COLOR_BG));
+    let clear_view = plate_view(&clear_btn, ui_kit::danger_text_button(&clear_btn, ui_theme::colors().bg));
     let (list, _list_layout) = vertical_panel(2, 6, 4).expect("hist list");
-    list.set_background_color(COLOR_BG);
+    list.set_background_color(ui_theme::colors().bg);
     let scroll = scroll_wrap(&list).expect("hist scroll");
     let status = ui_kit::status_line("").expect("hist status");
 
     let header = panel_create(None).expect("hist header");
-    header.set_background_color(COLOR_BG);
+    header.set_background_color(ui_theme::colors().bg);
     let header_layout = header
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
@@ -1375,7 +1424,7 @@ pub fn open_history_window() {
     add(&header, clear_view);
 
     let (root, root_layout) = vertical_panel(12, 16, 12).expect("hist root");
-    root.set_background_color(COLOR_BG);
+    root.set_background_color(ui_theme::colors().bg);
     add(&root, View::from(&header));
     let mut sv = View::from(&scroll);
     root.add_child_view(Some(&mut sv));
@@ -1415,7 +1464,7 @@ fn close_history_window_now() {
 // ---------------------------------------------------------------- actions from downloads / history windows
 
 fn window_action(action: i32) {
-    if (1..=14).contains(&action) {
+    if (1..=SA_THEME_AUTO).contains(&action) {
         settings_action(action);
         return;
     }
@@ -1505,7 +1554,7 @@ pub fn build_find_bar() -> Option<(Panel, Textfield, LabelButton)> {
     let mut fd = RmbFindFieldDelegate::new();
     let field = textfield_create(Some(&mut fd))?;
     field.set_placeholder_text(Some(&CefString::from("在页面中查找")));
-    let count = text_label("", 76, 28, COLOR_TEXT_INACTIVE, false)?;
+    let count = text_label("", 76, 28, ui_theme::colors().text_inactive, false)?;
     let mut prev_d = RmbFindBtn::new(1);
     let prev = label_button_create(Some(&mut prev_d), Some(&CefString::from("")))?;
     set_icon_states(&prev, 0xE70E, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
@@ -1520,7 +1569,7 @@ pub fn build_find_bar() -> Option<(Panel, Textfield, LabelButton)> {
     close.set_tooltip_text(Some(&CefString::from("关闭查找 (Esc)")));
 
     let bar = panel_create(None)?;
-    bar.set_background_color(COLOR_TOOLBAR);
+    bar.set_background_color(ui_theme::colors().toolbar);
     let layout = bar.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 4,

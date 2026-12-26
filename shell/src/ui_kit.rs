@@ -123,7 +123,7 @@ pub(crate) fn apply_dialog_hover(x: i32, y: i32, pressed: bool, force: bool) {
                     t.hover
                 }
             } else if inside_row {
-                COLOR_ROW_HOVER
+                ui_theme::colors().row_hover
             } else {
                 t.normal
             };
@@ -239,7 +239,12 @@ pub(crate) fn window_title(text: &str) -> Option<LabelButton> {
     let mut d = RmbKitText::new(320, 24);
     let b = label_button_create(Some(&mut d), Some(&CefString::from(text)))?;
     b.set_font_list(Some(&CefString::from(UI_FONT_TITLE)));
-    set_label_colors(&b, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE);
+    set_label_colors(
+        &b,
+        ui_theme::colors().text_active,
+        ui_theme::colors().text_active,
+        ui_theme::colors().text_active,
+    );
     b.set_horizontal_alignment(HorizontalAlignment::LEFT);
     Some(b)
 }
@@ -249,9 +254,14 @@ pub(crate) fn window_title(text: &str) -> Option<LabelButton> {
 pub(crate) fn status_line(text: &str) -> Option<LabelButton> {
     let mut d = RmbKitText::new(320, 20);
     let b = label_button_create(Some(&mut d), Some(&CefString::from(text)))?;
-    b.set_background_color(COLOR_BG);
+    b.set_background_color(ui_theme::colors().bg);
     b.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
-    set_label_colors(&b, COLOR_TEXT_MUTED, COLOR_TEXT_MUTED, COLOR_TEXT_MUTED);
+    set_label_colors(
+        &b,
+        ui_theme::colors().text_muted,
+        ui_theme::colors().text_muted,
+        ui_theme::colors().text_muted,
+    );
     b.set_horizontal_alignment(HorizontalAlignment::LEFT);
     Some(b)
 }
@@ -262,15 +272,20 @@ pub(crate) fn status_line(text: &str) -> Option<LabelButton> {
 /// The caller creates the `LabelButton` (it owns the click delegate) and sets its V4 icon.
 pub(crate) fn toolbar_button(button: &LabelButton) -> Option<Panel> {
     button.set_font_list(Some(&CefString::from(UI_FONT)));
-    set_label_colors(button, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE);
-    plate(button, COLOR_BG, COLOR_HOVER_NEUTRAL, COLOR_PRESSED_NEUTRAL)
+    set_label_colors(
+        button,
+        ui_theme::colors().text_active,
+        ui_theme::colors().text_active,
+        ui_theme::colors().text_active,
+    );
+    plate(button, ui_theme::colors().bg, ui_theme::colors().hover_neutral, ui_theme::colors().pressed_neutral)
 }
 
 /// Primary action: `#1A73E8` plate, white 13px label, hover `#1765CC`.
 pub(crate) fn primary_button(button: &LabelButton) -> Option<Panel> {
     button.set_font_list(Some(&CefString::from(UI_FONT)));
     set_label_colors(button, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF);
-    plate(button, COLOR_ACCENT, COLOR_ACCENT_HOVER, COLOR_ACCENT_HOVER)
+    plate(button, ui_theme::colors().accent, ui_theme::colors().accent_hover, ui_theme::colors().accent_hover)
 }
 
 /// Secondary action: white plate, `#1F1F1F` 13px label, hover `#F8F9FA`. The `#DADCE0` 1px
@@ -278,12 +293,17 @@ pub(crate) fn primary_button(button: &LabelButton) -> Option<Panel> {
 #[allow(dead_code)]
 pub(crate) fn secondary_button(button: &LabelButton) -> Option<Panel> {
     button.set_font_list(Some(&CefString::from(UI_FONT)));
-    set_label_colors(button, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE);
+    set_label_colors(
+        button,
+        ui_theme::colors().text_active,
+        ui_theme::colors().text_active,
+        ui_theme::colors().text_active,
+    );
     plate(
         button,
-        COLOR_BG,
-        COLOR_BTN_SECONDARY_HOVER,
-        COLOR_PRESSED_NEUTRAL,
+        ui_theme::colors().bg,
+        ui_theme::colors().btn_secondary_hover,
+        ui_theme::colors().pressed_neutral,
     )
 }
 
@@ -292,8 +312,13 @@ pub(crate) fn secondary_button(button: &LabelButton) -> Option<Panel> {
 /// background, so the resting plate has to match that surface.
 pub(crate) fn danger_text_button(button: &LabelButton, surface: u32) -> Option<Panel> {
     button.set_font_list(Some(&CefString::from(UI_FONT)));
-    set_label_colors(button, COLOR_DANGER, COLOR_DANGER, COLOR_DANGER);
-    plate(button, surface, COLOR_DANGER_HOVER, COLOR_DANGER_HOVER)
+    set_label_colors(
+        button,
+        ui_theme::colors().danger,
+        ui_theme::colors().danger,
+        ui_theme::colors().danger,
+    );
+    plate(button, surface, ui_theme::colors().danger_hover, ui_theme::colors().danger_hover)
 }
 
 // ---------------------------------------------------------------- inputs
@@ -301,7 +326,7 @@ pub(crate) fn danger_text_button(button: &LabelButton, surface: u32) -> Option<P
 fn style_field(field: &Textfield, placeholder: &str) {
     field.set_placeholder_text(Some(&CefString::from(placeholder)));
     // White on the `#F7F7F7` card; CEF still draws its own 1px `#DADCE0` outline and focus ring.
-    field.set_background_color(COLOR_BG);
+    field.set_background_color(ui_theme::colors().bg);
 }
 
 /// 32px search box (height comes from the caller's `TextfieldDelegate::preferred_size`).
@@ -324,9 +349,14 @@ pub(crate) fn list_row(
     url: Option<&str>,
 ) -> Option<Panel> {
     button.set_font_list(Some(&CefString::from(UI_FONT)));
-    set_label_colors(button, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE);
+    set_label_colors(
+        button,
+        ui_theme::colors().text_active,
+        ui_theme::colors().text_active,
+        ui_theme::colors().text_active,
+    );
     let row = panel_create(None)?;
-    row.set_background_color(COLOR_BG);
+    row.set_background_color(ui_theme::colors().bg);
     let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 8,
@@ -341,14 +371,14 @@ pub(crate) fn list_row(
             label_button_create(Some(&mut slot_delegate), Some(&CefString::from("")))
         {
             icon_button.set_tooltip_text(None);
-            icon_button.set_background_color(COLOR_BG);
+            icon_button.set_background_color(ui_theme::colors().bg);
             let bytes = favicon::bytes_for_url(dir, url);
             favicon::set_icon_image(&icon_button, bytes.as_deref());
             let mut iv = View::from(&icon_button);
             row.add_child_view(Some(&mut iv));
         }
     }
-    button.set_background_color(COLOR_BG);
+    button.set_background_color(ui_theme::colors().bg);
     let mut bv = View::from(button);
     row.add_child_view(Some(&mut bv));
     layout.set_flex_for_view(Some(&mut bv), 1);
@@ -357,9 +387,9 @@ pub(crate) fn list_row(
         true,
         &row_view,
         &row,
-        COLOR_BG,
-        COLOR_ROW_HOVER,
-        COLOR_ROW_HOVER,
+        ui_theme::colors().bg,
+        ui_theme::colors().row_hover,
+        ui_theme::colors().row_hover,
     );
     Some(row)
 }
@@ -369,7 +399,7 @@ pub(crate) fn list_row(
 /// registered with `row_action_button` / `row_danger_button`.
 pub(crate) fn action_row() -> Option<(Panel, BoxLayout)> {
     let row = panel_create(None)?;
-    row.set_background_color(COLOR_BG);
+    row.set_background_color(ui_theme::colors().bg);
     let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 8,
@@ -383,9 +413,9 @@ pub(crate) fn action_row() -> Option<(Panel, BoxLayout)> {
         true,
         &row_view,
         &row,
-        COLOR_BG,
-        COLOR_ROW_HOVER,
-        COLOR_ROW_HOVER,
+        ui_theme::colors().bg,
+        ui_theme::colors().row_hover,
+        ui_theme::colors().row_hover,
     );
     Some((row, layout))
 }
@@ -419,10 +449,10 @@ pub(crate) fn row_action_button(button: &LabelButton, row: &Panel) {
     config_row_action(
         button,
         row,
-        COLOR_TEXT_ACTIVE,
-        COLOR_BG,
-        COLOR_HOVER_NEUTRAL,
-        COLOR_PRESSED_NEUTRAL,
+        ui_theme::colors().text_active,
+        ui_theme::colors().bg,
+        ui_theme::colors().hover_neutral,
+        ui_theme::colors().pressed_neutral,
     );
 }
 
@@ -431,10 +461,10 @@ pub(crate) fn row_danger_button(button: &LabelButton, row: &Panel) {
     config_row_action(
         button,
         row,
-        COLOR_DANGER,
-        COLOR_BG,
-        COLOR_DANGER_HOVER,
-        COLOR_DANGER_HOVER,
+        ui_theme::colors().danger,
+        ui_theme::colors().bg,
+        ui_theme::colors().danger_hover,
+        ui_theme::colors().danger_hover,
     );
 }
 
@@ -442,9 +472,14 @@ pub(crate) fn row_danger_button(button: &LabelButton, row: &Panel) {
 pub(crate) fn empty_hint(text: &str, width: i32) -> Option<LabelButton> {
     let mut d = RmbKitText::new(width, 48);
     let b = label_button_create(Some(&mut d), Some(&CefString::from(text)))?;
-    b.set_background_color(COLOR_BG);
+    b.set_background_color(ui_theme::colors().bg);
     b.set_font_list(Some(&CefString::from(UI_FONT)));
-    set_label_colors(&b, COLOR_TEXT_MUTED, COLOR_TEXT_MUTED, COLOR_TEXT_MUTED);
+    set_label_colors(
+        &b,
+        ui_theme::colors().text_muted,
+        ui_theme::colors().text_muted,
+        ui_theme::colors().text_muted,
+    );
     b.set_horizontal_alignment(HorizontalAlignment::CENTER);
     Some(b)
 }
@@ -455,7 +490,12 @@ pub(crate) fn form_row(label: &str, field: &Textfield, surface: u32) -> Option<P
     let mut d = RmbKitText::new(78, 28);
     let lbl = label_button_create(Some(&mut d), Some(&CefString::from(label)))?;
     lbl.set_font_list(Some(&CefString::from(UI_FONT)));
-    set_label_colors(&lbl, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE, COLOR_TEXT_ACTIVE);
+    set_label_colors(
+        &lbl,
+        ui_theme::colors().text_active,
+        ui_theme::colors().text_active,
+        ui_theme::colors().text_active,
+    );
     lbl.set_horizontal_alignment(HorizontalAlignment::LEFT);
     let row = panel_create(None)?;
     let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
