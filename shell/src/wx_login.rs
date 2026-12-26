@@ -224,9 +224,25 @@ thread_local! {
     static WX_FLAGS: RefCell<Option<Arc<WxAttemptFlags>>> = const { RefCell::new(None) };
 }
 
+/// Whether the quick-login window may pop up on its own.
+///
+/// A quiet/background launch (`--hidden`, automation switches/ports — see `hidden_launch`)
+/// promises not to put any window on the user's desktop, so the automatic popup stays off
+/// there; the page's own QR code still works. `RMB_NO_WX_LOGIN` disables the popup everywhere,
+/// `RMB_WX_LOGIN_SHOW=1` opts back in for a hidden launch.
+fn auto_popup_enabled(hidden: bool, forced_by_env: bool, disabled_by_env: bool) -> bool {
+    !disabled_by_env && (!hidden || forced_by_env)
+}
+
 /// Open the WebView2 login window for `qrconnect_url` (called on the CEF UI thread).
 pub fn open(qrconnect_url: &str) {
-    if std::env::var_os("RMB_NO_WX_LOGIN").is_some() {
+    let disabled = std::env::var_os("RMB_NO_WX_LOGIN").is_some();
+    if !auto_popup_enabled(hidden_launch(), env_flag("RMB_WX_LOGIN_SHOW"), disabled) {
+        if !disabled {
+            rmb_log!(
+                "[rmb-wx] hidden launch: auto popup skipped (set RMB_WX_LOGIN_SHOW=1 or --show to show it)"
+            );
+        }
         return;
     }
     if OPEN.swap(true, Ordering::SeqCst) {
@@ -846,5 +862,24 @@ fn run_attempt(
         Ok(AttemptEnd::Failed)
     } else {
         Ok(AttemptEnd::Closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::auto_popup_enabled;
+
+    #[test]
+    fn quiet_launch_does_not_pop_the_login_window() {
+        // Visible launch: popup allowed (old behaviour).
+        assert!(auto_popup_enabled(false, false, false));
+        // Quiet / automation launch: no surprise window on the user's desktop.
+        assert!(!auto_popup_enabled(true, false, false));
+        // Explicit opt-ins still work.
+        assert!(auto_popup_enabled(true, true, false));
+        assert!(auto_popup_enabled(false, true, false));
+        // RMB_NO_WX_LOGIN wins over everything.
+        assert!(!auto_popup_enabled(false, false, true));
+        assert!(!auto_popup_enabled(true, true, true));
     }
 }
