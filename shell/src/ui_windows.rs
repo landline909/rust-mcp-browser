@@ -28,7 +28,7 @@ wrap_button_delegate! {
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: self.w, height: 30 }
+            Size { width: self.w, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -58,16 +58,18 @@ fn action_btn(text: &str, action: i32, w: i32) -> Option<LabelButton> {
 /// A labelled row: fixed-width label on the left, flex widget on the right.
 fn row_with(label: &str, widget: View, label_w: i32) -> Option<Panel> {
     let row = panel_create(None)?;
+    row.set_background_color(COLOR_BG);
     let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: 8,
-        inside_border_horizontal_spacing: 0,
-        inside_border_vertical_spacing: 2,
+        inside_border_insets: Insets { top: 0, left: 0, bottom: 0, right: 0 },
         cross_axis_alignment: AxisAlignment::CENTER,
         default_flex: 0,
         ..Default::default()
     }))?;
     let lbl = text_label(label, label_w, 30, COLOR_TEXT_ACTIVE, true)?;
+    lbl.set_font_list(Some(&CefString::from(UI_FONT)));
+    lbl.set_background_color(COLOR_BG);
     let mut lv = View::from(&lbl);
     row.add_child_view(Some(&mut lv));
     let mut wv = widget;
@@ -76,26 +78,29 @@ fn row_with(label: &str, widget: View, label_w: i32) -> Option<Panel> {
     Some(row)
 }
 
-fn buttons_row(buttons: &[&LabelButton]) -> Option<Panel> {
+fn buttons_row(buttons: &[View]) -> Option<Panel> {
     let row = panel_create(None)?;
+    row.set_background_color(COLOR_BG);
     row.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
-        between_child_spacing: 6,
-        inside_border_horizontal_spacing: 0,
-        inside_border_vertical_spacing: 0,
+        between_child_spacing: 8,
+        inside_border_insets: Insets { top: 0, left: 0, bottom: 0, right: 0 },
         cross_axis_alignment: AxisAlignment::CENTER,
         default_flex: 0,
         ..Default::default()
     }))?;
-    for b in buttons {
-        let mut v = View::from(*b);
+    for view in buttons {
+        let mut v = View::clone(view);
         row.add_child_view(Some(&mut v));
     }
     Some(row)
 }
 
 fn section_label(text: &str) -> Option<LabelButton> {
-    text_label(text, 560, 26, COLOR_TEXT_INACTIVE, true)
+    let b = text_label(text, 560, 22, COLOR_TEXT_ACTIVE, true)?;
+    b.set_font_list(Some(&CefString::from("Microsoft YaHei UI, Bold 13px")));
+    b.set_background_color(COLOR_BG);
+    Some(b)
 }
 
 fn vertical_panel(spacing: i32, hpad: i32, vpad: i32) -> Option<(Panel, BoxLayout)> {
@@ -104,8 +109,12 @@ fn vertical_panel(spacing: i32, hpad: i32, vpad: i32) -> Option<(Panel, BoxLayou
         horizontal: 0,
         cross_axis_alignment: AxisAlignment::STRETCH,
         between_child_spacing: spacing,
-        inside_border_horizontal_spacing: hpad,
-        inside_border_vertical_spacing: vpad,
+        inside_border_insets: Insets {
+            top: vpad,
+            left: hpad,
+            bottom: vpad,
+            right: hpad,
+        },
         default_flex: 0,
         ..Default::default()
     }))?;
@@ -115,6 +124,21 @@ fn vertical_panel(spacing: i32, hpad: i32, vpad: i32) -> Option<(Panel, BoxLayou
 fn add(panel: &Panel, view: View) {
     let mut v = view;
     panel.add_child_view(Some(&mut v));
+}
+
+/// Wrap a button in its ui_kit hover plate when the plate could be created, else bare view.
+fn plate_view(button: &LabelButton, plate: Option<Panel>) -> View {
+    match plate {
+        Some(p) => View::from(&p),
+        None => View::from(button),
+    }
+}
+
+fn muted_label(text: &str, w: i32, h: i32) -> Option<LabelButton> {
+    let b = text_label(text, w, h, COLOR_TEXT_MUTED, true)?;
+    b.set_font_list(Some(&CefString::from(UI_FONT_SMALL)));
+    b.set_background_color(COLOR_BG);
+    Some(b)
 }
 
 /// Wrap a list panel in a vertical scroll view and return (scroll_view, handle).
@@ -178,7 +202,7 @@ wrap_textfield_delegate! {
     struct RmbSettingFieldDelegate {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 360, height: 30 }
+            Size { width: 360, height: 32 }
         }
     }
     impl TextfieldDelegate {}
@@ -190,7 +214,7 @@ wrap_menu_button_delegate! {
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 220, height: 30 }
+            Size { width: 220, height: 32 }
         }
     }
     impl ButtonDelegate {}
@@ -508,7 +532,7 @@ fn settings_refresh() {
         } else {
             "当前不是默认浏览器"
         })));
-        let color = if is_default { 0xFF_188038u32 } else { COLOR_TEXT_INACTIVE };
+        let color = if is_default { 0xFF_188038u32 } else { COLOR_TEXT_MUTED };
         for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
             ui.default_label.set_text_color(state, color);
         }
@@ -521,6 +545,8 @@ fn settings_refresh() {
 wrap_window_delegate! {
     struct RmbSettingsWindowDelegate {
         root: RefCell<Option<Panel>>,
+        // Native handle of this dialog; registered for the hover poller while open.
+        hwnd: RefCell<isize>,
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
@@ -542,9 +568,17 @@ wrap_window_delegate! {
             }
             window.set_title(Some(&CefString::from("RMB Browser 设置")));
             window.show();
+            ui_kit::settle_surfaces();
+            let hwnd = window.window_handle().0 as isize;
+            *self.hwnd.borrow_mut() = hwnd;
+            ui_kit::track_dialog_window(hwnd);
             settings_refresh();
         }
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            let hwnd = *self.hwnd.borrow();
+            ui_kit::untrack_dialog_window(hwnd);
+            ui_kit::clear_dialog_hover();
+            ui_kit::clear_backgrounds();
             SETTINGS_UI.with(|cell| {
                 cell.borrow_mut().take();
             });
@@ -571,13 +605,16 @@ pub fn open_settings_window() {
         settings_refresh();
         return;
     }
+    // Fresh dialog: drop stale hover plates / remembered surfaces from a previous window.
+    ui_kit::clear_dialog_hover();
+    ui_kit::clear_backgrounds();
     let st = settings_now();
 
     let homepage = textfield_create(Some(&mut RmbSettingFieldDelegate::new())).expect("settings homepage");
-    homepage.set_placeholder_text(Some(&CefString::from("例如 https://www.bing.com")));
+    ui_kit::text_field(&homepage, "例如 https://www.bing.com");
     homepage.set_text(Some(&CefString::from(st.homepage.as_str())));
     let download_dir = textfield_create(Some(&mut RmbSettingFieldDelegate::new())).expect("settings dl");
-    download_dir.set_placeholder_text(Some(&CefString::from("留空 = 系统「下载」文件夹")));
+    ui_kit::text_field(&download_dir, "留空 = 系统「下载」文件夹");
     download_dir.set_text(Some(&CefString::from(st.download_dir.as_str())));
 
     let mut engine_del = RmbSetMenuButton::new(1);
@@ -592,77 +629,140 @@ pub fn open_settings_window() {
     let savepw_btn = action_btn("开启 ✓", SA_TOGGLE_SAVE_PW, 110).expect("settings savepw");
     let default_btn = action_btn("设为默认…", SA_DEFAULT_OPEN, 110).expect("settings default");
     let default_refresh_btn = action_btn("刷新状态", SA_DEFAULT_REFRESH, 96).expect("settings default refresh");
-    let default_label = text_label("当前不是默认浏览器", 200, 30, COLOR_TEXT_INACTIVE, true).expect("default label");
-    let never_label = text_label("从不保存的网站：0 个", 220, 30, COLOR_TEXT_INACTIVE, true).expect("never label");
+    let default_label = muted_label("当前不是默认浏览器", 200, 32).expect("default label");
+    let never_label = muted_label("从不保存的网站：0 个", 220, 32).expect("never label");
     let clear_never_btn = action_btn("清除名单", SA_CLEAR_NEVER, 96).expect("clear never");
     let clear_hist_btn = action_btn("清除浏览记录", SA_CLEAR_HISTORY, 118).expect("clear hist");
     let clear_cookie_btn = action_btn("清除 Cookie", SA_CLEAR_COOKIES, 118).expect("clear cookies");
     let clear_cache_btn = action_btn("清除缓存", SA_CLEAR_CACHE, 104).expect("clear cache");
     let clear_all_btn = action_btn("清除全部", SA_CLEAR_ALL, 96).expect("clear all");
     let clear_perms_btn = action_btn("清除网站权限记录", SA_CLEAR_PERMS, 140).expect("clear perms");
-    let about_label = text_label(
+    let about_label = muted_label(
         &format!("RMB Browser v{APP_VERSION} · CEF 158 · 数据默认只存在本机"),
         360,
-        30,
-        COLOR_TEXT_INACTIVE,
-        true,
+        32,
     )
     .expect("about label");
     let update_btn = action_btn("检查更新", SA_CHECK_UPDATE, 100).expect("settings update");
     let guide_btn = action_btn("打开下载页", SA_OPEN_GUIDE, 104).expect("settings guide");
     let close_btn = action_btn("完成", SA_CLOSE, 84).expect("settings close");
-    let status = text_label("", 580, 28, COLOR_TEXT_INACTIVE, true).expect("settings status");
+    let status = ui_kit::status_line("").expect("settings status");
 
-    let (list, _list_layout) = vertical_panel(8, 4, 4).expect("settings list");
+    // One blue primary action (save); everything else is secondary/toolbar/danger text.
+    let save_view = plate_view(&save_btn, ui_kit::primary_button(&save_btn));
+    let bar_view = plate_view(&bar_btn, ui_kit::toolbar_button(&bar_btn));
+    let savepw_view = plate_view(&savepw_btn, ui_kit::toolbar_button(&savepw_btn));
+    let default_view = plate_view(&default_btn, ui_kit::secondary_button(&default_btn));
+    let refresh_view =
+        plate_view(&default_refresh_btn, ui_kit::secondary_button(&default_refresh_btn));
+    let clear_never_view = plate_view(
+        &clear_never_btn,
+        ui_kit::danger_text_button(&clear_never_btn, COLOR_BG),
+    );
+    let clear_hist_view = plate_view(
+        &clear_hist_btn,
+        ui_kit::danger_text_button(&clear_hist_btn, COLOR_BG),
+    );
+    let clear_cookie_view = plate_view(
+        &clear_cookie_btn,
+        ui_kit::danger_text_button(&clear_cookie_btn, COLOR_BG),
+    );
+    let clear_cache_view = plate_view(
+        &clear_cache_btn,
+        ui_kit::danger_text_button(&clear_cache_btn, COLOR_BG),
+    );
+    let clear_all_view = plate_view(
+        &clear_all_btn,
+        ui_kit::danger_text_button(&clear_all_btn, COLOR_BG),
+    );
+    let clear_perms_view = plate_view(
+        &clear_perms_btn,
+        ui_kit::danger_text_button(&clear_perms_btn, COLOR_BG),
+    );
+    let update_view = plate_view(&update_btn, ui_kit::secondary_button(&update_btn));
+    let guide_view = plate_view(&guide_btn, ui_kit::secondary_button(&guide_btn));
+    let close_view = plate_view(&close_btn, ui_kit::secondary_button(&close_btn));
+
+    let (list, _list_layout) = vertical_panel(16, 4, 4).expect("settings list");
+    list.set_background_color(COLOR_BG);
     // --- 搜索与启动 ---
-    add(&list, View::from(&section_label("搜索与启动").unwrap()));
-    add(&list, View::from(&row_with("搜索引擎", View::from(&engine_btn), 150).unwrap()));
-    add(&list, View::from(&row_with("启动时", View::from(&startup_btn), 150).unwrap()));
-    add(&list, View::from(&row_with("主页", View::from(&homepage), 150).unwrap()));
-    add(&list, View::from(&row_with("下载位置", View::from(&download_dir), 150).unwrap()));
-    add(&list, View::from(&buttons_row(&[&save_btn]).unwrap()));
-    // --- 界面与密码 ---
-    add(&list, View::from(&section_label("界面与密码").unwrap()));
-    add(&list, View::from(&row_with("书签栏", View::from(&bar_btn), 150).unwrap()));
-    add(&list, View::from(&row_with("登录后询问保存密码", View::from(&savepw_btn), 150).unwrap()));
     {
+        let (g, _) = vertical_panel(8, 0, 0).expect("settings group");
+        add(&g, View::from(&section_label("搜索与启动").unwrap()));
+        add(&g, View::from(&row_with("搜索引擎", View::from(&engine_btn), 150).unwrap()));
+        add(&g, View::from(&row_with("启动时", View::from(&startup_btn), 150).unwrap()));
+        add(&g, View::from(&row_with("主页", View::from(&homepage), 150).unwrap()));
+        add(&g, View::from(&row_with("下载位置", View::from(&download_dir), 150).unwrap()));
+        add(&g, View::from(&buttons_row(&[save_view]).unwrap()));
+        add(&list, View::from(&g));
+    }
+    // --- 界面与密码 ---
+    {
+        let (g, _) = vertical_panel(8, 0, 0).expect("settings group");
+        add(&g, View::from(&section_label("界面与密码").unwrap()));
+        add(&g, View::from(&row_with("书签栏", bar_view, 150).unwrap()));
+        add(&g, View::from(&row_with("登录后询问保存密码", savepw_view, 150).unwrap()));
         let inline = panel_create(None).expect("never inline");
+        inline.set_background_color(COLOR_BG);
         inline
             .set_to_box_layout(Some(&BoxLayoutSettings {
                 horizontal: 1,
-                between_child_spacing: 6,
+                between_child_spacing: 8,
+                inside_border_insets: Insets { top: 0, left: 0, bottom: 0, right: 0 },
                 cross_axis_alignment: AxisAlignment::CENTER,
                 default_flex: 0,
                 ..Default::default()
             }))
             .expect("never inline layout");
         add(&inline, View::from(&never_label));
-        add(&inline, View::from(&clear_never_btn));
-        add(&list, View::from(&row_with("从不保存密码", View::from(&inline), 150).unwrap()));
+        add(&inline, clear_never_view);
+        add(&g, View::from(&row_with("从不保存密码", View::from(&inline), 150).unwrap()));
+        add(&list, View::from(&g));
     }
     // --- 默认浏览器 ---
-    add(&list, View::from(&section_label("默认浏览器").unwrap()));
-    add(&list, View::from(&row_with("状态", View::from(&default_label), 150).unwrap()));
-    add(&list, View::from(&buttons_row(&[&default_btn, &default_refresh_btn]).unwrap()));
+    {
+        let (g, _) = vertical_panel(8, 0, 0).expect("settings group");
+        add(&g, View::from(&section_label("默认浏览器").unwrap()));
+        add(&g, View::from(&row_with("状态", View::from(&default_label), 150).unwrap()));
+        add(&g, View::from(&buttons_row(&[default_view, refresh_view]).unwrap()));
+        add(&list, View::from(&g));
+    }
     // --- 隐私与数据 ---
-    add(&list, View::from(&section_label("隐私与数据").unwrap()));
-    add(
-        &list,
-        View::from(&buttons_row(&[&clear_hist_btn, &clear_cookie_btn, &clear_cache_btn, &clear_all_btn]).unwrap()),
-    );
-    add(&list, View::from(&buttons_row(&[&clear_perms_btn]).unwrap()));
+    {
+        let (g, _) = vertical_panel(8, 0, 0).expect("settings group");
+        add(&g, View::from(&section_label("隐私与数据").unwrap()));
+        add(
+            &g,
+            View::from(
+                &buttons_row(&[
+                    clear_hist_view,
+                    clear_cookie_view,
+                    clear_cache_view,
+                    clear_all_view,
+                ])
+                .unwrap(),
+            ),
+        );
+        add(&g, View::from(&buttons_row(&[clear_perms_view]).unwrap()));
+        add(&list, View::from(&g));
+    }
     // --- 关于 ---
-    add(&list, View::from(&section_label("关于").unwrap()));
-    add(&list, View::from(&row_with("版本", View::from(&about_label), 150).unwrap()));
-    add(&list, View::from(&buttons_row(&[&update_btn, &guide_btn]).unwrap()));
+    {
+        let (g, _) = vertical_panel(8, 0, 0).expect("settings group");
+        add(&g, View::from(&section_label("关于").unwrap()));
+        add(&g, View::from(&row_with("版本", View::from(&about_label), 150).unwrap()));
+        add(&g, View::from(&buttons_row(&[update_view, guide_view]).unwrap()));
+        add(&list, View::from(&g));
+    }
 
     let scroll = scroll_wrap(&list).expect("settings scroll");
-    let (root, root_layout) = vertical_panel(8, 16, 14).expect("settings root");
+    let (root, root_layout) = vertical_panel(12, 16, 12).expect("settings root");
+    root.set_background_color(COLOR_BG);
     let mut sv = View::from(&scroll);
     root.add_child_view(Some(&mut sv));
     root_layout.set_flex_for_view(Some(&mut sv), 1);
-    add(&root, View::from(&buttons_row(&[&close_btn]).unwrap()));
-    add(&root, View::from(&row_with("", View::from(&status), 0).unwrap()));
+    add(&root, View::from(&buttons_row(&[close_view]).unwrap()));
+    add(&root, View::from(&status));
 
     SETTINGS_UI.with(|cell| {
         *cell.borrow_mut() = Some(SettingsUi {
@@ -678,7 +778,7 @@ pub fn open_settings_window() {
             status: status.clone(),
         });
     });
-    let mut delegate = RmbSettingsWindowDelegate::new(RefCell::new(Some(root)));
+    let mut delegate = RmbSettingsWindowDelegate::new(RefCell::new(Some(root)), RefCell::new(0));
     let win = window_create_top_level(Some(&mut delegate));
     if let Some(w) = win {
         SETTINGS_UI.with(|cell| {
@@ -721,7 +821,7 @@ wrap_button_delegate! {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size {
                 width: if self.action >= 3 { 52 } else { 76 },
-                height: 28,
+                height: 32,
             }
         }
     }
@@ -749,6 +849,18 @@ wrap_button_delegate! {
     }
 }
 
+fn dl_row_button(idx: usize, action: i32, label: &str, row: &Panel, danger: bool) {
+    let mut d = RmbDlRowBtn::new(idx, action);
+    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from(label))) {
+        if danger {
+            ui_kit::row_danger_button(&b, row);
+        } else {
+            ui_kit::row_action_button(&b, row);
+        }
+        add(row, View::from(&b));
+    }
+}
+
 fn downloads_refresh() {
     let items: Vec<downloads::Item> = DOWNLOADS.with(|cell| cell.borrow().clone());
     DOWNLOADS_UI.with(|cell| {
@@ -757,13 +869,10 @@ fn downloads_refresh() {
             return;
         };
         clear_children(&ui.list);
+        ui_kit::clear_dialog_rows_hover();
         if items.is_empty() {
-            if let Some(l) = text_label(
+            if let Some(l) = ui_kit::empty_hint(
                 "还没有下载记录。网页里的下载会出现在这里，可以打开文件或所在文件夹。",
-                540,
-                30,
-                COLOR_TEXT_INACTIVE,
-                true,
             ) {
                 add(&ui.list, View::from(&l));
             }
@@ -771,20 +880,11 @@ fn downloads_refresh() {
             return;
         }
         for (idx, it) in items.iter().enumerate() {
-            let line = panel_create(None).expect("dl row");
-            let layout = line
-                .set_to_box_layout(Some(&BoxLayoutSettings {
-                    horizontal: 1,
-                    between_child_spacing: 6,
-                    inside_border_horizontal_spacing: 4,
-                    inside_border_vertical_spacing: 3,
-                    cross_axis_alignment: AxisAlignment::CENTER,
-                    default_flex: 0,
-                    ..Default::default()
-                }))
-                .expect("dl row layout");
+            let (line, layout) = ui_kit::action_row().expect("dl row");
             let text = format!("{}  ·  {}", truncate_label(&it.name, 44), downloads::status_text(it));
             if let Some(l) = text_label(&text, 400, 28, COLOR_TEXT_ACTIVE, true) {
+                l.set_font_list(Some(&CefString::from(UI_FONT)));
+                l.set_background_color(COLOR_BG);
                 l.set_tooltip_text(Some(&CefString::from(it.path.as_str())));
                 let mut v = View::from(&l);
                 line.add_child_view(Some(&mut v));
@@ -792,40 +892,19 @@ fn downloads_refresh() {
             }
             match it.state.as_str() {
                 "done" => {
-                    let mut d = RmbDlRowBtn::new(idx, 1);
-                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("打开"))) {
-                        add(&line, View::from(&b));
-                    }
-                    let mut d = RmbDlRowBtn::new(idx, 2);
-                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("文件夹"))) {
-                        add(&line, View::from(&b));
-                    }
+                    dl_row_button(idx, 1, "打开", &line, false);
+                    dl_row_button(idx, 2, "文件夹", &line, false);
                 }
                 "downloading" => {
-                    let mut d = RmbDlRowBtn::new(idx, 3);
-                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("暂停"))) {
-                        add(&line, View::from(&b));
-                    }
-                    let mut d = RmbDlRowBtn::new(idx, 5);
-                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("取消"))) {
-                        add(&line, View::from(&b));
-                    }
+                    dl_row_button(idx, 3, "暂停", &line, false);
+                    dl_row_button(idx, 5, "取消", &line, true);
                 }
                 "paused" => {
-                    let mut d = RmbDlRowBtn::new(idx, 4);
-                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("继续"))) {
-                        add(&line, View::from(&b));
-                    }
-                    let mut d = RmbDlRowBtn::new(idx, 5);
-                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("取消"))) {
-                        add(&line, View::from(&b));
-                    }
+                    dl_row_button(idx, 4, "继续", &line, false);
+                    dl_row_button(idx, 5, "取消", &line, true);
                 }
                 "interrupted" | "canceled" => {
-                    let mut d = RmbDlRowBtn::new(idx, 6);
-                    if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("重试"))) {
-                        add(&line, View::from(&b));
-                    }
+                    dl_row_button(idx, 6, "重试", &line, false);
                 }
                 _ => {}
             }
@@ -853,6 +932,8 @@ pub fn schedule_downloads_refresh() {
 wrap_window_delegate! {
     struct RmbDownloadsWindowDelegate {
         root: RefCell<Option<Panel>>,
+        // Native handle of this dialog; registered for the hover poller while open.
+        hwnd: RefCell<isize>,
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
@@ -874,9 +955,17 @@ wrap_window_delegate! {
             }
             window.set_title(Some(&CefString::from("RMB Browser 下载内容")));
             window.show();
+            ui_kit::settle_surfaces();
+            let hwnd = window.window_handle().0 as isize;
+            *self.hwnd.borrow_mut() = hwnd;
+            ui_kit::track_dialog_window(hwnd);
             downloads_refresh();
         }
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            let hwnd = *self.hwnd.borrow();
+            ui_kit::untrack_dialog_window(hwnd);
+            ui_kit::clear_dialog_hover();
+            ui_kit::clear_backgrounds();
             DOWNLOADS_UI.with(|cell| {
                 cell.borrow_mut().take();
             });
@@ -903,18 +992,24 @@ pub fn open_downloads_window() {
         downloads_refresh();
         return;
     }
-    let (list, _list_layout) = vertical_panel(2, 4, 4).expect("dl list");
+    ui_kit::clear_dialog_hover();
+    ui_kit::clear_backgrounds();
+    let (list, _list_layout) = vertical_panel(2, 6, 4).expect("dl list");
+    list.set_background_color(COLOR_BG);
     let scroll = scroll_wrap(&list).expect("dl scroll");
-    let status = text_label("", 420, 28, COLOR_TEXT_INACTIVE, true).expect("dl status");
+    let status = ui_kit::status_line("").expect("dl status");
     let clear_btn = action_btn("清除记录", 101, 96).expect("dl clear");
     let close_btn = action_btn("关闭", 102, 84).expect("dl close");
+    let clear_view = plate_view(&clear_btn, ui_kit::danger_text_button(&clear_btn, COLOR_BG));
+    let close_view = plate_view(&close_btn, ui_kit::secondary_button(&close_btn));
 
-    let (root, root_layout) = vertical_panel(8, 14, 12).expect("dl root");
+    let (root, root_layout) = vertical_panel(12, 16, 12).expect("dl root");
+    root.set_background_color(COLOR_BG);
     let mut sv = View::from(&scroll);
     root.add_child_view(Some(&mut sv));
     root_layout.set_flex_for_view(Some(&mut sv), 1);
-    add(&root, View::from(&buttons_row(&[&clear_btn, &close_btn]).unwrap()));
-    add(&root, View::from(&row_with("", View::from(&status), 0).unwrap()));
+    add(&root, View::from(&buttons_row(&[clear_view, close_view]).unwrap()));
+    add(&root, View::from(&status));
 
     DOWNLOADS_UI.with(|cell| {
         *cell.borrow_mut() = Some(DownloadsUi {
@@ -923,7 +1018,7 @@ pub fn open_downloads_window() {
             status: status.clone(),
         });
     });
-    let mut delegate = RmbDownloadsWindowDelegate::new(RefCell::new(Some(root)));
+    let mut delegate = RmbDownloadsWindowDelegate::new(RefCell::new(Some(root)), RefCell::new(0));
     let win = window_create_top_level(Some(&mut delegate));
     if let Some(w) = win {
         DOWNLOADS_UI.with(|cell| {
@@ -993,7 +1088,7 @@ wrap_button_delegate! {
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 64, height: 28 }
+            Size { width: 64, height: 32 }
         }
     }
     impl ButtonDelegate {
@@ -1092,29 +1187,19 @@ fn history_window_refresh() {
             return;
         };
         clear_children(&ui.list);
+        ui_kit::clear_dialog_rows_hover();
         if rows.is_empty() {
             let msg = if total == 0 {
                 "还没有浏览记录。打开过的网页会出现在这里。"
             } else {
                 "没有匹配的记录，换个关键词试试。"
             };
-            if let Some(l) = text_label(msg, 520, 30, COLOR_TEXT_INACTIVE, true) {
+            if let Some(l) = ui_kit::empty_hint(msg) {
                 add(&ui.list, View::from(&l));
             }
         }
         for (idx, (_, v)) in rows.iter().enumerate() {
-            let line = panel_create(None).expect("hist row");
-            let layout = line
-                .set_to_box_layout(Some(&BoxLayoutSettings {
-                    horizontal: 1,
-                    between_child_spacing: 6,
-                    inside_border_horizontal_spacing: 4,
-                    inside_border_vertical_spacing: 3,
-                    cross_axis_alignment: AxisAlignment::CENTER,
-                    default_flex: 0,
-                    ..Default::default()
-                }))
-                .expect("hist row layout");
+            let (line, layout) = ui_kit::action_row().expect("hist row");
             let title = if v.title.trim().is_empty() {
                 v.url.clone()
             } else {
@@ -1124,11 +1209,12 @@ fn history_window_refresh() {
             {
                 let bytes = favicon::current_profile_dir()
                     .and_then(|d| favicon::bytes_for_url(&d, &v.url));
-                let mut slot = RmbFaviconSlot::new(18, 24);
+                let mut slot = RmbFaviconSlot::new(16, 16);
                 if let Some(icon_btn) =
                     label_button_create(Some(&mut slot), Some(&CefString::from("")))
                 {
                     icon_btn.set_tooltip_text(None);
+                    icon_btn.set_background_color(COLOR_BG);
                     favicon::set_icon_image(&icon_btn, bytes.as_deref());
                     add(&line, View::from(&icon_btn));
                 }
@@ -1140,6 +1226,8 @@ fn history_window_refresh() {
                 history::time_ago(v.time, now)
             );
             if let Some(l) = text_label(&text, 420, 28, COLOR_TEXT_ACTIVE, true) {
+                l.set_font_list(Some(&CefString::from(UI_FONT)));
+                l.set_background_color(COLOR_BG);
                 l.set_tooltip_text(Some(&CefString::from(v.url.as_str())));
                 let mut vv = View::from(&l);
                 line.add_child_view(Some(&mut vv));
@@ -1148,12 +1236,14 @@ fn history_window_refresh() {
             {
                 let mut d = RmbHistWinRowBtn::new(idx, 1);
                 if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("打开"))) {
+                    ui_kit::row_action_button(&b, &line);
                     add(&line, View::from(&b));
                 }
             }
             {
                 let mut d = RmbHistWinRowBtn::new(idx, 2);
                 if let Some(b) = label_button_create(Some(&mut d), Some(&CefString::from("删除"))) {
+                    ui_kit::row_danger_button(&b, &line);
                     add(&line, View::from(&b));
                 }
             }
@@ -1171,6 +1261,8 @@ fn history_window_refresh() {
 wrap_window_delegate! {
     struct RmbHistWinWindowDelegate {
         root: RefCell<Option<Panel>>,
+        // Native handle of this dialog; registered for the hover poller while open.
+        hwnd: RefCell<isize>,
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
@@ -1192,9 +1284,17 @@ wrap_window_delegate! {
             }
             window.set_title(Some(&CefString::from("RMB Browser 历史记录")));
             window.show();
+            ui_kit::settle_surfaces();
+            let hwnd = window.window_handle().0 as isize;
+            *self.hwnd.borrow_mut() = hwnd;
+            ui_kit::track_dialog_window(hwnd);
             history_window_refresh();
         }
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            let hwnd = *self.hwnd.borrow();
+            ui_kit::untrack_dialog_window(hwnd);
+            ui_kit::clear_dialog_hover();
+            ui_kit::clear_backgrounds();
             HISTWIN_UI.with(|cell| {
                 cell.borrow_mut().take();
             });
@@ -1221,21 +1321,25 @@ pub fn open_history_window() {
         history_window_refresh();
         return;
     }
+    ui_kit::clear_dialog_hover();
+    ui_kit::clear_backgrounds();
     let mut filter_delegate = RmbHistWinFilterDelegate::new();
     let filter = textfield_create(Some(&mut filter_delegate)).expect("hist filter");
-    filter.set_placeholder_text(Some(&CefString::from("搜索历史记录：标题 / 网址")));
+    ui_kit::search_field(&filter, "搜索历史记录：标题 / 网址");
     let clear_btn = action_btn("清除全部记录", 111, 130).expect("hist clear");
-    let (list, _list_layout) = vertical_panel(2, 4, 4).expect("hist list");
+    let clear_view = plate_view(&clear_btn, ui_kit::danger_text_button(&clear_btn, COLOR_BG));
+    let (list, _list_layout) = vertical_panel(2, 6, 4).expect("hist list");
+    list.set_background_color(COLOR_BG);
     let scroll = scroll_wrap(&list).expect("hist scroll");
-    let status = text_label("", 420, 28, COLOR_TEXT_INACTIVE, true).expect("hist status");
+    let status = ui_kit::status_line("").expect("hist status");
 
     let header = panel_create(None).expect("hist header");
+    header.set_background_color(COLOR_BG);
     let header_layout = header
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
-            between_child_spacing: 6,
-            inside_border_horizontal_spacing: 0,
-            inside_border_vertical_spacing: 0,
+            between_child_spacing: 8,
+            inside_border_insets: Insets { top: 0, left: 0, bottom: 0, right: 0 },
             cross_axis_alignment: AxisAlignment::CENTER,
             default_flex: 0,
             ..Default::default()
@@ -1244,14 +1348,15 @@ pub fn open_history_window() {
     let mut fv = View::from(&filter);
     header.add_child_view(Some(&mut fv));
     header_layout.set_flex_for_view(Some(&mut fv), 1);
-    add(&header, View::from(&clear_btn));
+    add(&header, clear_view);
 
-    let (root, root_layout) = vertical_panel(8, 14, 12).expect("hist root");
+    let (root, root_layout) = vertical_panel(12, 16, 12).expect("hist root");
+    root.set_background_color(COLOR_BG);
     add(&root, View::from(&header));
     let mut sv = View::from(&scroll);
     root.add_child_view(Some(&mut sv));
     root_layout.set_flex_for_view(Some(&mut sv), 1);
-    add(&root, View::from(&row_with("", View::from(&status), 0).unwrap()));
+    add(&root, View::from(&status));
 
     HISTWIN_UI.with(|cell| {
         *cell.borrow_mut() = Some(HistWinUi {
@@ -1261,7 +1366,7 @@ pub fn open_history_window() {
             status: status.clone(),
         });
     });
-    let mut delegate = RmbHistWinWindowDelegate::new(RefCell::new(Some(root)));
+    let mut delegate = RmbHistWinWindowDelegate::new(RefCell::new(Some(root)), RefCell::new(0));
     let win = window_create_top_level(Some(&mut delegate));
     if let Some(w) = win {
         HISTWIN_UI.with(|cell| {

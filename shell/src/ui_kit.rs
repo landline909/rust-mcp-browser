@@ -20,11 +20,25 @@ use std::sync::Mutex;
 
 // ---------------------------------------------------------------- dialog hover scopes
 
+/// Hover entry for a button that sits inside an action row (text + several buttons):
+/// the row paints the whole row `#F5F6F8`, then this entry gives the button its own hover
+/// colour, or matches the row colour when the row is hovered but the button is not.
+struct RowActionHover {
+    view: View,
+    row: View,
+    normal: u32,
+    hover: u32,
+    pressed: u32,
+    painted: u32,
+}
+
 thread_local! {
     /// Hover plates of the open secondary window: toolbar plates, buttons, card surfaces.
     static DIALOG_HOVER: RefCell<Vec<HoverTarget>> = const { RefCell::new(Vec::new()) };
     /// Hover plates of the dialog's list rows; rebuilt on every list refresh.
     static DIALOG_ROW_HOVER: RefCell<Vec<HoverTarget>> = const { RefCell::new(Vec::new()) };
+    /// Buttons inside action rows (history `打开`/`删除`, download row actions).
+    static DIALOG_ROW_ACTIONS: RefCell<Vec<RowActionHover>> = const { RefCell::new(Vec::new()) };
     /// Backgrounds that must survive CEF's theme-change reset (card surface, form labels).
     static KEPT_BG: RefCell<Vec<(View, u32)>> = const { RefCell::new(Vec::new()) };
 }
@@ -85,17 +99,54 @@ fn push_dialog_hover(rows: bool, view: &View, panel: &Panel, normal: u32, hover:
 pub(crate) fn apply_dialog_hover(x: i32, y: i32, pressed: bool, force: bool) {
     DIALOG_HOVER.with(|cell| apply_hover_list(&mut cell.borrow_mut(), x, y, pressed, force));
     DIALOG_ROW_HOVER.with(|cell| apply_hover_list(&mut cell.borrow_mut(), x, y, pressed, force));
+    DIALOG_ROW_ACTIONS.with(|cell| {
+        let mut actions = cell.borrow_mut();
+        for t in actions.iter_mut() {
+            let inside = {
+                let b = t.view.bounds();
+                match view_screen_to_local(&t.view, x, y) {
+                    Some((lx, ly)) => lx >= 0 && ly >= 0 && lx < b.width && ly < b.height,
+                    None => false,
+                }
+            };
+            let inside_row = {
+                let b = t.row.bounds();
+                match view_screen_to_local(&t.row, x, y) {
+                    Some((lx, ly)) => lx >= 0 && ly >= 0 && lx < b.width && ly < b.height,
+                    None => false,
+                }
+            };
+            let color = if inside {
+                if pressed {
+                    t.pressed
+                } else {
+                    t.hover
+                }
+            } else if inside_row {
+                COLOR_ROW_HOVER
+            } else {
+                t.normal
+            };
+            if color != t.painted || force {
+                t.painted = color;
+                t.view.set_background_color(color);
+                t.view.invalidate_layout();
+            }
+        }
+    });
 }
 
 /// Drop the rebuilt rows' hover plates (called before the list is rebuilt).
 pub(crate) fn clear_dialog_rows_hover() {
     DIALOG_ROW_HOVER.with(|cell| cell.borrow_mut().clear());
+    DIALOG_ROW_ACTIONS.with(|cell| cell.borrow_mut().clear());
 }
 
 /// Drop every hover plate of the dialog (called when the window is destroyed).
 pub(crate) fn clear_dialog_hover() {
     DIALOG_HOVER.with(|cell| cell.borrow_mut().clear());
     DIALOG_ROW_HOVER.with(|cell| cell.borrow_mut().clear());
+    DIALOG_ROW_ACTIONS.with(|cell| cell.borrow_mut().clear());
 }
 
 // ---------------------------------------------------------------- theme-reset guard
@@ -311,6 +362,91 @@ pub(crate) fn list_row(
         COLOR_ROW_HOVER,
     );
     Some(row)
+}
+
+/// 36px list row that hosts a text label plus several action buttons (history / downloads).
+/// The row itself gets the `#F5F6F8` hover; buttons are added directly as children and
+/// registered with `row_action_button` / `row_danger_button`.
+pub(crate) fn action_row() -> Option<(Panel, BoxLayout)> {
+    let row = panel_create(None)?;
+    row.set_background_color(COLOR_BG);
+    let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 8,
+        inside_border_insets: Insets { top: 2, left: 10, bottom: 2, right: 10 },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let row_view = View::from(&row);
+    push_dialog_hover(
+        true,
+        &row_view,
+        &row,
+        COLOR_BG,
+        COLOR_ROW_HOVER,
+        COLOR_ROW_HOVER,
+    );
+    Some((row, layout))
+}
+
+fn config_row_action(
+    button: &LabelButton,
+    row: &Panel,
+    text: u32,
+    normal: u32,
+    hover: u32,
+    pressed: u32,
+) {
+    button.set_font_list(Some(&CefString::from(UI_FONT)));
+    set_label_colors(button, text, text, text);
+    button.set_background_color(normal);
+    let row_view = View::from(row);
+    DIALOG_ROW_ACTIONS.with(|cell| {
+        cell.borrow_mut().push(RowActionHover {
+            view: View::from(button),
+            row: row_view,
+            normal,
+            hover,
+            pressed,
+            painted: normal,
+        });
+    });
+}
+
+/// Action button inside an `action_row`: 13px `#1F1F1F`, hover `#F1F3F4`, pressed `#E4E6E8`.
+pub(crate) fn row_action_button(button: &LabelButton, row: &Panel) {
+    config_row_action(
+        button,
+        row,
+        COLOR_TEXT_ACTIVE,
+        COLOR_BG,
+        COLOR_HOVER_NEUTRAL,
+        COLOR_PRESSED_NEUTRAL,
+    );
+}
+
+/// Destructive action inside an `action_row`: `#C42B1C`, hover `#FCE8E6`.
+pub(crate) fn row_danger_button(button: &LabelButton, row: &Panel) {
+    config_row_action(
+        button,
+        row,
+        COLOR_DANGER,
+        COLOR_BG,
+        COLOR_DANGER_HOVER,
+        COLOR_DANGER_HOVER,
+    );
+}
+
+/// 13px `#80868B` centred empty-state hint, 48px tall for breathing room.
+pub(crate) fn empty_hint(text: &str) -> Option<LabelButton> {
+    let mut d = RmbKitText::new(320, 48);
+    let b = label_button_create(Some(&mut d), Some(&CefString::from(text)))?;
+    b.set_background_color(COLOR_BG);
+    b.set_font_list(Some(&CefString::from(UI_FONT)));
+    set_label_colors(&b, COLOR_TEXT_MUTED, COLOR_TEXT_MUTED, COLOR_TEXT_MUTED);
+    b.set_horizontal_alignment(HorizontalAlignment::CENTER);
+    Some(b)
 }
 
 /// Form row on a card: 13px label button (its theme background is painted with the card
