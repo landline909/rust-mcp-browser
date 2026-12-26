@@ -1029,7 +1029,7 @@ wrap_task! {
         y: i32,
         pressed: i32,
         force: i32,
-        /// 1 = the main window itself is foreground; 0 = only a secondary window is.
+        // 1 = the main window itself is foreground; 0 = only a secondary window is.
         main_fg: i32,
     }
     impl Task {
@@ -3669,8 +3669,8 @@ wrap_button_delegate! {
 wrap_window_delegate! {
     struct RmbBmWindowDelegate {
         root: RefCell<Option<Panel>>,
-        /// Native handle while the window is open: the hover poller keeps polling when the
-        /// manager (not the main window) is foreground.
+        // Native handle while the window is open: the hover poller keeps polling when the
+        // manager (not the main window) is foreground.
         hwnd: RefCell<isize>,
     }
     impl ViewDelegate {
