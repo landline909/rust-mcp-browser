@@ -107,6 +107,19 @@ pub(crate) fn keep_surface(view: &View, color: u32) {
     KEPT_BG.with(|cell| cell.borrow_mut().push((view.clone(), color)));
 }
 
+/// Call right after `window.show()` on a secondary window. CEF resets every painted background
+/// when the new window receives its first theme (card surface, primary plate, hover plates go
+/// white); the main window's restyle task is not triggered by secondary windows, so repaint now
+/// and once more after the theme settles.
+pub(crate) fn settle_surfaces() {
+    repaint_backgrounds();
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut task = RmbRestyleTask::new();
+        post_task(ThreadId::UI, Some(&mut task));
+    });
+}
+
 pub(crate) fn repaint_backgrounds() {
     KEPT_BG.with(|cell| {
         for (view, color) in cell.borrow().iter() {

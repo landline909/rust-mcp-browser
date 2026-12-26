@@ -3694,6 +3694,7 @@ wrap_window_delegate! {
             window.set_title(Some(&CefString::from("收藏夹管理")));
             window.show();
             window.center_window(Some(&Size { width: 840, height: 660 }));
+            ui_kit::settle_surfaces();
             let hwnd = window.window_handle().0 as isize;
             *self.hwnd.borrow_mut() = hwnd;
             ui_kit::track_dialog_window(hwnd);
