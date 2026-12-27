@@ -35,7 +35,7 @@ pub enum Action {
 // ------------------------------------------------------------ user takeover (rmb-shell)
 
 /// Message returned to the model while the user holds manual control of the browser.
-pub const USER_TAKEOVER_MSG: &str = "user_takeover: 用户已手动接管浏览器（点了窗口底部任务条的「接管」），AI 操作已暂停。请等用户在浏览器窗口点击「交还 AI」后再继续，不要重试本操作。";
+pub const USER_TAKEOVER_MSG: &str = "user_takeover: 用户已手动接管浏览器（点了窗口底部任务条的「接管」），AI 操作已暂停。请等用户在浏览器窗口点击「交还给 Agent」后再继续，不要重试本操作。";
 /// Message returned to the model after the user pressed 「终止任务」 on the browser task bar.
 pub const TASK_STOPPED_MSG: &str = "task_stopped: 用户已终止当前任务（点了窗口底部任务条的「终止任务」），AI 操作已停止。请停止继续操作并等待用户指示，不要重试本操作；用户点击「恢复 AI」后才可以继续调用工具。";
 
@@ -251,7 +251,7 @@ pub fn control_task(op: &str, title: Option<&str>) -> Option<ControlAck> {
     Some(parse_ack(&v))
 }
 
-/// Show the shell's action bubble ("Clicking element") next to a viewport point (CSS px).
+/// Show the shell's action bubble ("正在浏览网页" / "正在输入") next to a viewport point (CSS px).
 /// Best-effort: ignored when no shell endpoint answers or the user holds control.
 pub fn control_pointer(x: f64, y: f64, label: &str) {
     if !x.is_finite() || !y.is_finite() {
@@ -1689,8 +1689,35 @@ impl BrowserSession {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB:
+            // the browser must outlive the AI tool's process tree — when the MCP server (or
+            // its host) is killed on a task abort, a child inside its Job object dies with
+            // it (the "browser flashed and vanished" report). If the host's Job forbids
+            // breakaway the spawn fails, so fall back to the plain flag.
+            cmd.creation_flags(0x0800_0000 | 0x0100_0000 | 0x0000_0200);
         }
+        #[cfg(windows)]
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => {
+                use std::os::windows::process::CommandExt;
+                let mut plain = std::process::Command::new(exe);
+                plain.arg("--show").arg("--url=about:blank");
+                plain.env("RMB_USER_DATA_DIR", &profile_env);
+                plain.env("RMB_REMOTE_DEBUG_PORT", cdp.to_string());
+                plain.env("RMB_CONTROL_PORT", ctl.to_string());
+                plain.env("RMB_UPDATE_URL", "");
+                plain
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                plain.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                plain
+                    .spawn()
+                    .with_context(|| format!("spawn rmb-shell {}", exe.display()))?
+            }
+        };
+        #[cfg(not(windows))]
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn rmb-shell {}", exe.display()))?;
@@ -1939,6 +1966,18 @@ impl BrowserSession {
             ));
         }
         let closed_idx: Vec<usize> = (0..tabs.len()).filter(|i| !keep_idx.contains(i)).collect();
+        // Tell the shell the task is over FIRST: `/control/task?op=end` clears the task lease
+        // and flips the bar to "任务已完成"; only then does the shell accept
+        // `/control/space?op=close` (it refuses to tear down a Space while a task is still
+        // running or while the user holds control / stopped the task).
+        if let Some(port) = control_port() {
+            let _ = control_http_timeout_on(
+                port,
+                "POST",
+                "/control/task?op=end",
+                Duration::from_millis(800),
+            );
+        }
         let mut space_closed = false;
         if space != 0 && keep_idx.is_empty() {
             // Whole task Space goes away: the shell closes its tabs and drops it from the strip.
@@ -1974,9 +2013,6 @@ impl BrowserSession {
                     let _ = t.close().await;
                 }
             }
-        }
-        if let Some(port) = control_port() {
-            let _ = control_http_timeout_on(port, "POST", "/control/task?op=end", Duration::from_millis(800));
         }
         {
             let mut g = self.state.lock().await;
@@ -2160,7 +2196,7 @@ impl BrowserSession {
                         .get("y")
                         .and_then(|n| n.as_f64())
                         .ok_or_else(|| anyhow!("step {i}: click point missing y"))?;
-                    control_pointer(x, y, "Clicking element");
+                    control_pointer(x, y, "正在浏览网页");
                     tab.click(x, y)
                         .await
                         .with_context(|| format!("step {i} mouse click at ({x}, {y})"))?;
@@ -2188,7 +2224,7 @@ impl BrowserSession {
                         v.get("x").and_then(|n| n.as_f64()),
                         v.get("y").and_then(|n| n.as_f64()),
                     ) {
-                        control_pointer(x, y, "Typing text");
+                        control_pointer(x, y, "正在输入");
                     }
                     done.push(json!({ "step": i, "op": "fill", "ok": true, "target": target }));
                 }

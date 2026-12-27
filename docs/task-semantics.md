@@ -40,7 +40,7 @@
 ```
 
 **说明**：
-- 这是**观测字段**，不是状态机入口；恢复仍走控制口 `/control/resume`（用户点「交还 AI」/「恢复 AI」）或技能约定。
+- 这是**观测字段**，不是状态机入口；恢复仍走控制口 `/control/resume`（用户点「交还给 Agent」/「恢复 AI」）或技能约定。
 - 状态行本身不做任何拒绝；拒绝仍由既有守卫完成（接管 → `-32600 user_takeover`，终止 → `-32600 task_stopped`）。
 - 每次调用现查控制口（失败按未接管/未终止处理），所以用户点「接手」后的下一次结果就显示 `user_control`。
 
@@ -152,4 +152,62 @@ python tests/task_semantics.py \
 ## 6. 未做 / 后续
 
 - 已随 `0.7.22` 发布（2026-12-27）：生产安装目录（`%LOCALAPPDATA%\Programs\RMB Browser`）已覆盖安装 0.7.22，0.7.22 包含 `0.7.21+` 任务语义代码；版本号、`update.json`、安装包随 0.7.22 同步，仓库提交与推送见交接说明。
+- 已随 `0.7.23` 发布（2026-12-27）：§7 AI 任务控制态（任务条常驻/四态/输入屏蔽/空间图标与总览徽标/关空间 409 守卫）随 0.7.23 安装包发布，本机已 `/S` 覆盖安装 0.7.23（哈希一致）。
 - 未覆盖：多任务并行（同时跟踪两个任务空间）；无 `start` 直接 `end` 的专门用例；`state` 在 `browser_screenshot` / `browser_ocr` 等其余工具上的附加以外的统一化（本次只加在任务/标签/页面读写这 5 个高频工具）。
+
+---
+
+## 7. 补章（0.7.23，2026-12-27）：AI 任务控制态（任务条 / 输入屏蔽 / 空间图标 / 关空间守卫）
+
+> 依据：RMB 浏览器「AI 任务控制态」吃透（`D:/AI/workbuddy/电脑/rmb浏览器吃透-20261227/`、`ego运行态实测-20261227/`）+ 隔离实例实测 `tools/_tmp/ui_check_0723.py`（`UI CHECK OK`）。
+
+### 7.1 状态模型（驱动源：任务，不是租约）
+
+`ControlState`（`shell/src/main.rs`）：`last_activity_ms` 10 s 租约（安全网）、`taken_over`、`stopped`、`tool`、`task_title`、`task_active`（`POST /control/task?op=start|end`）、`completed_until_ms`（`end` 时有标题则 `now + 2500ms`）。`GET /control/state` 返回 `{busy, takenOver, stopped, taskActive, completed, task, tool}`；`completed` 为 `completed_until_ms > now`。
+
+| 态 | 判据（`control_snapshot`） | 任务条文案 / 按钮（`pill.rs`） | 页面输入 |
+|---|---|---|---|
+| Busy | `task_active || busy`（且未 taken/stopped/completed） | `Agent 正在控制`（蓝旋转环 + 白星）｜`接管`｜`终止任务` | 页面区鼠标/键盘被屏蔽（`shield` + `on_pre_key_event`），任务条/地址栏/标签栏可用 |
+| Taken | `taken_over` | `你正在控制`（灰静止环）｜`交还给 Agent`｜`终止任务` | 页面恢复正常 |
+| Stopped | `stopped` | `任务已终止`（红静止环）｜`恢复 AI` | 页面恢复正常 |
+| Completed | `completed_until_ms > now`（2.5 s） | `任务已完成`（绿星，**无按钮、不可点**） | 页面正常；到期清标题、收条、图标/徽标复位 |
+
+- `/control/activity`：在 `taken_over` 时只记 `last_activity_ms` 不延租；否则续租 10 s。
+- `/control/takeover`：仅 `task_active || busy` 时置 `taken_over=true`（否则 409 语义不变：`{ok:false}`）。
+- `/control/stop`：只置 `stopped=true`（不动页面/空间/窗口）；`/control/resume`：清 `taken_over`/`stopped`，`task_active` 时 `last_activity_ms=now`（回到 Busy、标题保留），否则回空闲。
+- `/control/task?op=end`：`stopped`/`taken_over` 时不动任务条；否则清 `task_active` 与租约，若有 `task_title` 置 `completed_until_ms=now+2500`（完成闪示），否则立即隐藏。
+- `control_input_locked() = (task_active || busy) && !taken_over && !stopped && !completed`。
+
+### 7.2 鼠标 / 键盘屏蔽（`shell/src/shield.rs`）
+
+- **为什么不是透明子窗**：本机 CEF 顶层窗下 `CreateWindowExW(WS_EX_LAYERED…)` 返回 NULL（`GetLastError=0`），创建后再 `SetWindowLong`/`SetLayeredWindowAttributes` 也失败 → 改为 `SetWindowsHookExW(WH_MOUSE_LL)`。
+- **拦截范围**：仅当 `locked`（上表 Busy）时 armed；`blocked_at(pt)` = `ScreenToClient(parent)` 落在 page rect（`tab_bar` 以下到 content 底，按客户区比例换算）且 `WindowFromPoint(pt)` 类名 ∈ `Chrome_RenderWidgetHostHWND / Chrome_WidgetWin_1 / Chrome_WidgetWin_0 / Intermediate D3D Window` → 吞掉 button/wheel 消息（返回 1），其余放行（任务条、地址栏、标签栏、其它进程）。
+- **提示**：光标在被锁页面时气泡 `Agent 正在控制 · 点「接管」可自己操作`（复用 `bubble.rs` 位置跟随）。
+- **键盘**：`RmbKeyboardHandler::on_pre_key_event` 末尾 `if control_input_locked() { return 1; }`（Esc 关总览、Ctrl 快捷键、F11 仍先处理）。
+- 非 Busy 时 `shield::update(false, …)` 立刻 unhook；`apply_control_ui` 每 200 ms 由 poller 重算并调用。
+
+### 7.3 任务条与图标
+
+- `pill.rs`：`PillMode::{Busy,Taken,Stopped,Completed}`；文案常量 `Agent 任务 / Agent 正在控制 / 你正在控制 / 任务已终止 / 任务已完成`，按钮 `接管 / 交还给 Agent / 恢复 AI / 终止任务`；`show_stop = matches!(mode, Busy|Taken)`；主按钮宽度取三个文案最大值（`primary_button_text_width`），条宽恒定；`Busy` 时 `SetTimer(80ms)` 推进 `anim_phase 0..8` 重绘旋转环，其他态 `KillTimer`；`GDI` 用 `GetStockObject(NULL_PEN)` 去黑框；`Completed` 时 `interactive=false` 不绘分隔线/按钮、`hit_button → 0`；`pill::raise()` 每次显示置顶。
+- 顶栏空间图标 ▦（`update_space_button`）：停止红 `#F28B82` / 接管灰 / 控制中 `#1A73E8`↔`#8AB4F8` 320 ms 脉冲 / 完成绿 `#81C995`（新图标 `shell/src/icons/e8a9_{1a73e8,8ab4f8,f28b82,81c995}_16.png`）。
+- 总览页（`overview_page.rs`）：`render_with_status(spaces, ai_status)` → 顶部 `.ai-state.{busy|taken|stopped|completed}` 徽标（CSS `@keyframes aiPulse`，暗色覆盖）。
+
+### 7.4 关空间 / 关标签守卫
+
+- `POST /control/space?op=close`：`stopped` / `taken_over` / `task_active || busy` → `409 {"ok":false,"closed":false,"error":"…"}`；成功 `200 {"ok":true,"id":N,"closed":true}`（`N` 不存在或仅剩最后空间仍 409）。
+- MCP `finish_task`：先 `POST /control/task?op=end`，再 `POST /control/space?op=close`（顺序反了会被 409 拒）。
+- `finish_removed_tab`：顺序 `next_active → next_space → fallback_space（switch_space_now，必要时开一个新标签页）→ 仅单空间且无其它空间才关窗`（删除原无条件 `window.close()` 兜底）。
+- `switch_space_now`：目标空间 `active_id` 为空但 `tabs` 非空 → 取首个标签；`close_space_now` 不再补开新标签页（修复关闭空空间双开 New Tab）。
+- 护栏：`tests/task_semantics.py` A2 段（busy 关空间 409、接管/终止/恢复语义、`browser_task end` 与 `browser_snapshot` 报 `task_stopped`）+ UI 探针 `tools/_tmp/ui_check_0723.py`。
+
+### 7.5 变更文件（0.7.23）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/shield.rs`（新） | `WH_MOUSE_LL` 低级钩子 + 命中区白名单 + 气泡提示 + `init/update/is_visible/hide` |
+| `shell/src/pill.rs` | 四态、文案/按钮、旋转计时器、恒宽主按钮、图标重绘、`Completed` 不可点、`raise()` |
+| `shell/src/main.rs` | `task_active`/`completed_until_ms`、`/control/task`、`takeover/stop/resume/activity` 语义、`/control/space` 409 守卫、`update_space_button` 脉冲、`on_pre_key_event` 吞键、总览徽标 `overview_ai_status`、`switch_space_now`/`close_space_now`/`RemovePlan.fallback_space` |
+| `shell/src/overview_page.rs` | `render_with_status` + `.ai-state` 样式/暗色 + 单测 `status_chip_only_for_known_states` |
+| `src/browser.rs` | `finish_task` 先 `task?op=end` 再 close space；文案「交还给 Agent」；拉起壳 `CREATE_BREAKAWAY_FROM_JOB` |
+| `tests/task_semantics.py` | A2 段新增控制态断言（409 守卫、`taskActive`/`completed`、stop 后 CDP 标签不变） |
+| `shell/src/icons/e8a9_*.png` ×4 | 空间图标脉冲/状态色 |

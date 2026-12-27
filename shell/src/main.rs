@@ -34,6 +34,7 @@ mod perms;
 mod platform;
 mod session;
 mod settings;
+mod shield;
 mod ui_kit;
 mod ui_theme;
 mod ui_windows;
@@ -1190,14 +1191,19 @@ fn start_hover_poller() {
 //   POST /control/stop                  user aborts the task (AI calls are refused until resumed)
 //   POST /control/resume                user hands control back to the AI
 //
-// While the AI is active the main window shows a dark task bar at the bottom centre:
-//   [✦] Agent 任务 / Agent 正在控制   │ 接管  终止任务
-// 「接管」 flips it to "你已接管 · AI 已暂停 / 交还 AI"; 「终止任务」 flips it to
-// "任务已终止 · AI 已暂停 / 恢复 AI". Both stay visible until the user hands control back.
-// Each element action also shows a small "Clicking element" bubble next to the target.
+// While the AI is active the main window shows a dark task bar at the bottom centre
+// (ego-aligned): [✦] Agent 任务 / Agent 正在控制  │ 接管 终止任务. The bar stays up for the
+// whole task (task_active), not just while the 10s activity lease lasts; the spinner runs
+// while busy. 接管 flips it to "你正在控制 / 交还给 Agent 终止任务"; 终止任务 flips it to
+// "任务已终止 / 恢复 AI" without closing any page; `task end` shows a brief "任务已完成".
+// While the AI is in control a native shield window blocks page clicks and a hint bubble
+// ("Agent 正在控制 · 点「接管」可自己操作") follows the cursor.
+// Each element action also shows a small "正在浏览网页" bubble next to the target.
 
 const DEFAULT_CONTROL_PORT: u16 = 9223;
 const CONTROL_BUSY_MS: u64 = 10_000;
+/// How long the "任务已完成" flash stays on the task bar after `task end`.
+const COMPLETED_FLASH_MS: u64 = 2_500;
 /// How long an action bubble stays on screen after the last pointer update.
 const POINTER_BUBBLE_MS: u64 = 1_800;
 
@@ -1221,6 +1227,11 @@ struct ControlState {
     task_title: String,
     pointer: Option<PointerMark>,
     pointer_seq: u64,
+    /// A named AI task is running (`/control/task?op=start` .. `end`). Keeps the task bar up
+    /// for the whole task, independent of the 10s activity lease.
+    task_active: bool,
+    /// Timestamp (control_now_ms) until which the `任务已完成` flash is shown.
+    completed_until_ms: Option<u64>,
 }
 
 /// Snapshot for the task-bar poller.
@@ -1231,6 +1242,8 @@ struct ControlSnap {
     stopped: bool,
     title: String,
     tool: String,
+    task_active: bool,
+    completed: bool,
 }
 
 fn control_now_ms() -> u64 {
@@ -1249,6 +1262,8 @@ fn control_state() -> &'static Mutex<ControlState> {
             task_title: String::new(),
             pointer: None,
             pointer_seq: 0,
+            task_active: false,
+            completed_until_ms: None,
         })
     })
 }
@@ -1259,20 +1274,48 @@ fn control_busy(st: &ControlState) -> bool {
         .unwrap_or(false)
 }
 
+/// Expire the "任务已完成" flash (and its kept title) once its window has passed.
+fn tick_completed(st: &mut ControlState, now: u64) {
+    if let Some(until) = st.completed_until_ms {
+        if now >= until {
+            st.completed_until_ms = None;
+            if !st.task_active {
+                st.task_title.clear();
+            }
+        }
+    }
+}
+
+/// True when the AI is in control and the user's clicks / keys on the page must be blocked:
+/// a task is running (or the activity lease is warm) and the user has neither taken over
+/// nor stopped it. Used by the input shield and the page keyboard handler.
+pub(crate) fn control_input_locked() -> bool {
+    let now = control_now_ms();
+    let mut st = control_state().lock().unwrap();
+    tick_completed(&mut st, now);
+    !st.stopped && !st.taken_over && (st.task_active || control_busy(&st))
+}
+
 /// busy means the AI touched the browser within the lease window.
 fn control_snapshot() -> ControlSnap {
-    let st = control_state().lock().unwrap();
+    let now = control_now_ms();
+    let mut st = control_state().lock().unwrap();
+    tick_completed(&mut st, now);
     ControlSnap {
         busy: control_busy(&st),
         taken_over: st.taken_over,
         stopped: st.stopped,
         title: st.task_title.clone(),
         tool: st.tool.clone(),
+        task_active: st.task_active,
+        completed: st.completed_until_ms.is_some(),
     }
 }
 
 fn control_state_json() -> String {
-    let st = control_state().lock().unwrap();
+    let now = control_now_ms();
+    let mut st = control_state().lock().unwrap();
+    tick_completed(&mut st, now);
     let busy = control_busy(&st);
     serde_json::json!({
         "busy": busy,
@@ -1280,6 +1323,8 @@ fn control_state_json() -> String {
         "stopped": st.stopped,
         "tool": st.tool,
         "task": st.task_title,
+        "taskActive": st.task_active,
+        "completed": st.completed_until_ms.is_some(),
     })
     .to_string()
 }
@@ -1308,9 +1353,13 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
         ("GET", "/control/state") => ("200 OK", control_state_json()),
         ("POST", "/control/activity") => {
             {
+                let now = control_now_ms();
                 let mut st = control_state().lock().unwrap();
-                if !st.stopped {
-                    st.last_activity_ms = Some(control_now_ms());
+                tick_completed(&mut st, now);
+                // While the user holds control (接管) or stopped the task, AI activity must
+                // not refresh the lease: the bar stays in the user's state until handed back.
+                if !st.stopped && !st.taken_over {
+                    st.last_activity_ms = Some(now);
                     if let Some(tool) = query_param(query, "tool") {
                         st.tool = tool;
                     }
@@ -1328,15 +1377,26 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
         ("POST", "/control/task") => {
             let op = query_param(query, "op").unwrap_or_default();
             {
+                let now = control_now_ms();
                 let mut st = control_state().lock().unwrap();
+                tick_completed(&mut st, now);
                 if op == "end" {
                     if !st.taken_over && !st.stopped {
+                        st.task_active = false;
                         st.last_activity_ms = None;
-                        st.task_title.clear();
                         st.pointer = None;
+                        if !st.task_title.trim().is_empty() {
+                            // Keep the title for the brief "任务已完成" flash; tick_completed
+                            // clears it when the flash expires.
+                            st.completed_until_ms = Some(now + COMPLETED_FLASH_MS);
+                        } else {
+                            st.task_title.clear();
+                        }
                     }
                 } else if op == "start" && !st.stopped && !st.taken_over {
-                    st.last_activity_ms = Some(control_now_ms());
+                    st.task_active = true;
+                    st.completed_until_ms = None;
+                    st.last_activity_ms = Some(now);
                     st.tool = "browser_task".to_string();
                     if let Some(t) = query_param(query, "title") {
                         let t = settings::percent_decode(&t);
@@ -1386,8 +1446,13 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
         }
         ("POST", "/control/takeover") => {
             {
+                let now = control_now_ms();
                 let mut st = control_state().lock().unwrap();
-                if !st.stopped {
+                tick_completed(&mut st, now);
+                // Only an in-flight AI task can be taken over: a stray POST while idle (or
+                // after the user stopped the task) must not pop the task bar.
+                let running = st.task_active || control_busy(&st);
+                if !st.stopped && running {
                     st.taken_over = true;
                     st.pointer = None;
                 }
@@ -1398,8 +1463,11 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
         }
         ("POST", "/control/stop") => {
             {
+                let now = control_now_ms();
                 let mut st = control_state().lock().unwrap();
-                if st.last_activity_ms.is_some() || st.taken_over {
+                tick_completed(&mut st, now);
+                if st.last_activity_ms.is_some() || st.taken_over || st.task_active {
+                    // Abort = pause the AI: no page / Space / window is touched here.
                     st.stopped = true;
                     st.taken_over = false;
                     st.last_activity_ms = None;
@@ -1412,13 +1480,22 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
         }
         ("POST", "/control/resume") => {
             {
+                let now = control_now_ms();
                 let mut st = control_state().lock().unwrap();
+                tick_completed(&mut st, now);
                 st.taken_over = false;
                 st.stopped = false;
-                // Returning control resets the lease so the task bar disappears right away.
-                st.last_activity_ms = None;
-                st.task_title.clear();
+                st.completed_until_ms = None;
                 st.pointer = None;
+                if st.task_active {
+                    // Handing control back to a still-running task returns to Busy: the bar
+                    // stays up with its title and shows "Agent 正在控制" again.
+                    st.last_activity_ms = Some(now);
+                } else {
+                    // No task to hand back to: hide the bar.
+                    st.last_activity_ms = None;
+                    st.task_title.clear();
+                }
             }
             let mut task = RmbControlRefreshTask::new();
             post_task(ThreadId::UI, Some(&mut task));
@@ -1483,16 +1560,42 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             let id = query_param(query, "id")
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(0);
-            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
-            let mut task = RmbAiSpaceTask::new(op, id, name, Some(tx));
-            post_task(ThreadId::UI, Some(&mut task));
-            match rx.recv_timeout(Duration::from_secs(4)) {
-                Ok(json) => (
-                    if json.contains("\"ok\":true") { "200 OK" } else { "409 Conflict" },
-                    json,
-                ),
-                Err(_) => {
-                    ("504 Gateway Timeout", "{\"ok\":false,\"error\":\"space request timed out\"}".to_string())
+            // Closing a Space is destructive (its tabs go away): refuse while the user holds
+            // control / stopped the task, or while the AI is still mid-task. `browser_task end`
+            // sends `/control/task?op=end` first, so its follow-up close is not blocked.
+            let blocked: Option<&'static str> = if op == "close" {
+                let now = control_now_ms();
+                let mut st = control_state().lock().unwrap();
+                tick_completed(&mut st, now);
+                if st.stopped {
+                    Some("task is stopped: space close refused")
+                } else if st.taken_over {
+                    Some("user holds control: space close refused")
+                } else if st.task_active || control_busy(&st) {
+                    Some("AI task is still running: space close refused")
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(err) = blocked {
+                (
+                    "409 Conflict",
+                    serde_json::json!({ "ok": false, "closed": false, "error": err }).to_string(),
+                )
+            } else {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+                let mut task = RmbAiSpaceTask::new(op, id, name, Some(tx));
+                post_task(ThreadId::UI, Some(&mut task));
+                match rx.recv_timeout(Duration::from_secs(4)) {
+                    Ok(json) => (
+                        if json.contains("\"ok\":true") { "200 OK" } else { "409 Conflict" },
+                        json,
+                    ),
+                    Err(_) => {
+                        ("504 Gateway Timeout", "{\"ok\":false,\"error\":\"space request timed out\"}".to_string())
+                    }
                 }
             }
         }
@@ -1748,30 +1851,46 @@ wrap_task! {
     }
 }
 
-/// Click on the pill: flip between "AI is in control" and "user took over".
-/// Task-bar primary button: 接管 (busy) → 交还 AI (taken) / 恢复 AI (stopped).
+/// Task-bar primary button click (ego-aligned):
+///   Busy  → 接管           : user takes manual control (AI calls refused with user_takeover)
+///   Taken → 交还给 Agent    : return to Busy **without** clearing the task (bar stays up)
+///   Stopped → 恢复 AI      : resume the same task (Busy again) or hide when there was none
 fn pill_primary_action() {
     {
+        let now = control_now_ms();
         let mut st = control_state().lock().unwrap();
+        tick_completed(&mut st, now);
         if st.stopped || st.taken_over {
             st.stopped = false;
             st.taken_over = false;
-            st.last_activity_ms = None;
-            st.task_title.clear();
+            st.completed_until_ms = None;
             st.pointer = None;
+            if st.task_active {
+                st.last_activity_ms = Some(now);
+            } else {
+                st.last_activity_ms = None;
+                st.task_title.clear();
+            }
         } else {
-            st.taken_over = true;
-            st.pointer = None;
+            let running = st.task_active || control_busy(&st);
+            if running {
+                st.taken_over = true;
+                st.pointer = None;
+            }
         }
     }
     apply_control_ui();
 }
 
-/// 「终止任务」: abort the running task and refuse further AI calls until the user clicks 恢复 AI.
+/// 「终止任务」: pause/abort the running task (every AI call is refused until 恢复 AI).
+/// Deliberately does NOT close tabs, clear the task Space or touch the window — an abort
+/// must leave exactly what the user was looking at on screen.
 fn pill_stop_action() {
     {
+        let now = control_now_ms();
         let mut st = control_state().lock().unwrap();
-        if st.last_activity_ms.is_none() && !st.taken_over {
+        tick_completed(&mut st, now);
+        if st.last_activity_ms.is_none() && !st.taken_over && !st.task_active {
             return;
         }
         st.stopped = true;
@@ -1855,17 +1974,53 @@ fn init_control_ui(window: &mut Window) -> Option<()> {
     apply_exe_icon(hwnd);
     pill::init(hwnd, pill_action);
     bubble::init(hwnd);
+    #[cfg(windows)]
+    shield::init(hwnd);
     Some(())
 }
 
-/// Sync the task bar with the control state. UI thread only.
+/// Rect of the page content (below the tab bar) in physical pixels relative to the main
+/// window's client area — where the input shield sits while the AI controls the page.
+#[cfg(windows)]
+fn control_shield_rect() -> Option<(i32, i32, i32, i32)> {
+    let (client_w, _client_h) = pill::client_size()?;
+    if client_w <= 0 {
+        return None;
+    }
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        // The Space overview is the user's own panel: never shield it.
+        if ui.overview_open {
+            return None;
+        }
+        let tb = View::from(&ui.tab_bar).bounds_in_screen();
+        let ct = View::from(&ui.content).bounds_in_screen();
+        if tb.width <= 0 || ct.width <= 0 || ct.height <= 0 {
+            return None;
+        }
+        // CEF logical space -> physical pixels, measured live from the tab bar width ratio
+        // (same technique as `map_screen_point_to_cef`, so a DPI change cannot misplace it).
+        let scale = client_w as f32 / tb.width as f32;
+        let x = ((ct.x - tb.x) as f32 * scale).round() as i32;
+        let y = ((ct.y - tb.y) as f32 * scale).round() as i32;
+        let w = (ct.width as f32 * scale).round() as i32;
+        let h = (ct.height as f32 * scale).round() as i32;
+        Some((x.max(0), y.max(0), w, h))
+    })
+}
+
+/// Sync the task bar + input shield + Space icon with the control state. UI thread only.
 fn apply_control_ui() {
     let snap = control_snapshot();
-    let visible = snap.busy || snap.taken_over || snap.stopped;
+    let visible =
+        snap.busy || snap.taken_over || snap.stopped || snap.task_active || snap.completed;
     let mode = if snap.stopped {
         pill::PillMode::Stopped
     } else if snap.taken_over {
         pill::PillMode::Taken
+    } else if snap.completed && !snap.task_active && !snap.busy {
+        pill::PillMode::Completed
     } else {
         pill::PillMode::Busy
     };
@@ -1874,11 +2029,28 @@ fn apply_control_ui() {
         pill::PillMode::Busy => pill::STATUS_BUSY,
         pill::PillMode::Taken => pill::STATUS_TAKEN,
         pill::PillMode::Stopped => pill::STATUS_STOPPED,
+        pill::PillMode::Completed => pill::STATUS_COMPLETED,
     };
     pill::update(visible, mode, title, status);
-    if !visible {
+    // The page only ignores the user's mouse while the AI is really in control (Busy);
+    // 接管 / 终止 / 完成 all release it immediately.
+    #[cfg(windows)]
+    {
+        let locked = visible && mode == pill::PillMode::Busy;
+        shield::update(locked, if locked { control_shield_rect() } else { None });
+    }
+    if visible {
+        // The shield was just raised to HWND_TOP; bring the task bar back above it.
+        pill::raise();
+    } else {
         bubble::hide();
     }
+    // The ▦ Space button mirrors the AI state (blue pulse / grey / red / green).
+    UI.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            update_space_button(ui);
+        }
+    });
 }
 
 /// Place the action bubble next to the target element (viewport CSS px) inside the page view.
@@ -1984,15 +2156,19 @@ wrap_task! {
 /// (A lease has to expire on its own after the last AI call, so this cannot be push-only.)
 fn start_control_poller() {
     std::thread::spawn(move || {
-        let mut last: Option<(ControlSnap, i32, i32, bool)> = None;
+        let mut last: Option<(ControlSnap, i32, i32, bool, u64)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let snap = control_snapshot();
             let (cw, ch) = pill::client_size().unwrap_or((0, 0));
             // CEF's render widget may be raised above our child windows again (e.g. on
-            // navigation); re-run the sync so the task bar climbs back to the top.
+            // navigation); re-run the sync so the task bar + shield climb back to the top.
             let covered = pill::covered_by_sibling();
-            let cur = (snap, cw, ch, covered);
+            // While a task is live, flip the pulse tick every ~320ms so the ▦ Space icon
+            // animates even though the control state itself did not change.
+            let live = snap.stopped || snap.taken_over || snap.busy || snap.task_active || snap.completed;
+            let tick = if live { (control_now_ms() / 320) % 2 } else { 0 };
+            let cur = (snap, cw, ch, covered, tick);
             if last.as_ref() != Some(&cur) {
                 last = Some(cur);
                 let mut task = RmbControlRefreshTask::new();
@@ -2209,13 +2385,40 @@ fn startup_url_from(cmd_line: &CommandLine) -> String {
     String::new()
 }
 
+thread_local! {
+    /// Last colour painted on the ▦ Space button (skip redundant CEF image uploads).
+    static SPACE_ICON_KEY: Cell<u32> = const { Cell::new(u32::MAX) };
+}
+
 /// Refresh the Space overview button (ego-style 2×2 grid glyph at the right of the tab bar).
+/// Doubles as the AI activity light: blue pulsing while the AI drives (the poller re-posts
+/// every ~320ms so the phase flips), grey when the user took over, red when the task was
+/// stopped, green on the "任务已完成" flash.
 fn update_space_button(ui: &UiHandles) {
-    let name = ui
-        .active_space_ref()
-        .map(|s| s.name.clone())
-        .unwrap_or_default();
-    let _ = name;
+    let snap = control_snapshot();
+    let color = if snap.stopped {
+        ICON_RED_SOFT
+    } else if snap.taken_over {
+        ICON_GRAY
+    } else if snap.task_active || snap.busy {
+        if (control_now_ms() / 320) % 2 == 0 { ICON_BLUE } else { ICON_BLUE_SOFT }
+    } else if snap.completed {
+        ICON_GREEN_SOFT
+    } else {
+        ICON_GRAY
+    };
+    let key = color ^ if ui_theme::is_dark() { 0x8000_0000 } else { 0 };
+    let changed = SPACE_ICON_KEY.with(|c| {
+        if c.get() == key {
+            false
+        } else {
+            c.set(key);
+            true
+        }
+    });
+    if changed {
+        set_icon_states(&ui.space_button, 0xE8A9, color, color, color, 16);
+    }
     // No native tooltip here: hovering the ▦ button shows the rich Space preview card instead.
     ui.space_button.set_tooltip_text(None);
 }
@@ -2432,6 +2635,10 @@ const ICON_WHITE: u32 = 0xFFFF_FFFF;
 const ICON_BLUE: u32 = 0x1A73_E8;
 const ICON_RED: u32 = 0xC42B_1C;
 const ICON_LIGHT: u32 = 0x8A8F_98;
+/// Extra ▦ Space-button state inks (state colour variants of the same glyph).
+const ICON_BLUE_SOFT: u32 = 0x8AB4_F8;
+const ICON_RED_SOFT: u32 = 0xF28B_82;
+const ICON_GREEN_SOFT: u32 = 0x81C9_95;
 
 /// Dark-theme inks for the three palette glyph colours (dark chrome `#202124`).
 const ICON_DARK_DARK: u32 = 0xE8EA_ED;
@@ -2481,6 +2688,10 @@ fn icon_png(glyph: u32, color: u32, size: u32) -> Option<&'static [u8]> {
         (0xE896, ICON_DARK, 16) => include_bytes!("icons/e896_1f1f1f_16.png"),
         (0xE8A9, ICON_GRAY, 16) => include_bytes!("icons/e8a9_5f6368_16.png"),
         (0xE8A9, ICON_DARK, 16) => include_bytes!("icons/e8a9_1f1f1f_16.png"),
+        (0xE8A9, ICON_BLUE, 16) => include_bytes!("icons/e8a9_1a73e8_16.png"),
+        (0xE8A9, ICON_BLUE_SOFT, 16) => include_bytes!("icons/e8a9_8ab4f8_16.png"),
+        (0xE8A9, ICON_RED_SOFT, 16) => include_bytes!("icons/e8a9_f28b82_16.png"),
+        (0xE8A9, ICON_GREEN_SOFT, 16) => include_bytes!("icons/e8a9_81c995_16.png"),
         (0xE921, ICON_GRAY, 16) => include_bytes!("icons/e921_5f6368_16.png"),
         (0xE921, ICON_DARK, 16) => include_bytes!("icons/e921_1f1f1f_16.png"),
         (0xE922, ICON_GRAY, 16) => include_bytes!("icons/e922_5f6368_16.png"),
@@ -4832,8 +5043,24 @@ fn overview_snapshot() -> Vec<overview_page::OverviewSpace> {
     })
 }
 
+/// AI control state shown as a status chip in the Space overview header.
+fn overview_ai_status() -> &'static str {
+    let snap = control_snapshot();
+    if snap.stopped {
+        "stopped"
+    } else if snap.taken_over {
+        "taken"
+    } else if snap.task_active || snap.busy {
+        "busy"
+    } else if snap.completed {
+        "completed"
+    } else {
+        ""
+    }
+}
+
 fn overview_data_url() -> String {
-    let html = overview_page::render(&overview_snapshot());
+    let html = overview_page::render_with_status(&overview_snapshot(), overview_ai_status());
     format!(
         "data:text/html;charset=utf-8;base64,{}",
         B64.encode(html.as_bytes())
@@ -7644,6 +7871,14 @@ fn switch_space_now(id: u64) {
             return (false, None);
         }
         ui.active_space = idx;
+        // A Space whose tabs exist but whose active id was never set (restored session /
+        // leftover from a closed tab) still has pages: show the first one instead of an
+        // empty content area.
+        if let Some(space) = ui.active_space_mut() {
+            if space.active_id.is_none() {
+                space.active_id = space.tabs.first().map(|t| t.id);
+            }
+        }
         rebuild_tab_bar(ui);
         update_tab_styles(ui);
         let active = ui.active_space_ref().and_then(|s| s.active_id);
@@ -7851,8 +8086,9 @@ fn close_space_now(id: u64) -> bool {
         return false;
     };
     if other_tabs == 0 {
+        // `switch_space_now` opens one New Tab page itself when the target Space is empty;
+        // opening another one here left two blank tabs behind every finished task.
         switch_space_now(other_id);
-        open_new_tab(ntp::NEWTAB_URL);
     }
     // 2) Close the tabs still in the Space being removed (tab removal works on the active Space).
     let tabs: Vec<u64> = UI.with(|cell| {
@@ -7944,6 +8180,9 @@ struct RemovePlan {
     browser: Option<Browser>,
     next_active: Option<u64>,
     next_space: Option<u64>,
+    /// Any other Space id (even one without tabs yet): switching to it opens a New Tab page
+    /// rather than ever closing the window.
+    fallback_space: Option<u64>,
     window: Option<Window>,
     all_empty: bool,
 }
@@ -7986,7 +8225,7 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
                 ui.shown_tab = None;
             }
         }
-        let (next_active, next_space, all_empty) = {
+        let (next_active, next_space, fallback_space, all_empty) = {
             let len = ui.active_space_ref().map(|s| s.tabs.len()).unwrap_or(0);
             let next_active = if was_active && len > 0 {
                 match ui.active_space_ref() {
@@ -7996,17 +8235,28 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
             } else {
                 None
             };
+            // Another Space with pages wins; if every other Space is empty, fall back to any
+            // other Space so the window stays alive with a fresh New Tab page.
             let next_space = if len == 0 {
                 ui.spaces
                     .iter()
                     .enumerate()
-                    .find(|(i, s)| *i != si && s.active_id.is_some() && !s.tabs.is_empty())
+                    .find(|(i, s)| *i != si && !s.tabs.is_empty())
+                    .map(|(_, s)| s.id)
+            } else {
+                None
+            };
+            let fallback_space = if len == 0 {
+                ui.spaces
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| *i != si)
                     .map(|(_, s)| s.id)
             } else {
                 None
             };
             let all_empty = ui.spaces.iter().all(|s| s.tabs.is_empty());
-            (next_active, next_space, all_empty)
+            (next_active, next_space, fallback_space, all_empty)
         };
         if was_active && next_active.is_none() {
             if let Some(space) = ui.active_space_mut() {
@@ -8020,6 +8270,7 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
             browser,
             next_active,
             next_space,
+            fallback_space,
             window,
             all_empty,
         })
@@ -8047,17 +8298,18 @@ fn finish_removed_tab(plan: RemovePlan, close_browser: bool) {
     } else if let Some(space_id) = plan.next_space {
         // Active space ran out of tabs but other spaces still have pages: hop to the next one.
         switch_space_now(space_id);
+    } else if let Some(space_id) = plan.fallback_space {
+        // Another Space exists but has no tab right now: switch to it — `switch_space_now`
+        // opens a fresh New Tab page there. Tearing down a task Space must never close the
+        // window (that was the "browser flashed and vanished" bug after finishing a task).
+        dbg_ui!("[rmb-tab] active space empty; switching to other space {space_id}");
+        switch_space_now(space_id);
     } else if plan.all_empty {
+        // Only one Space and its last tab was closed: this is the user's own "close window".
         if let Some(window) = plan.window.as_ref() {
             if window.is_closed() == 0 {
                 window.close();
             }
-        }
-    } else if let Some(window) = plan.window.as_ref() {
-        // Should not happen (empty space + no other tabbed space), but never strand the window.
-        dbg_ui!("[rmb-tab] no tabs left anywhere; closing window");
-        if window.is_closed() == 0 {
-            window.close();
         }
     }
 }
@@ -11171,6 +11423,11 @@ wrap_keyboard_handler! {
             if vk == 0x7A && !ctrl {
                 // F11: fullscreen
                 toggle_fullscreen();
+                return 1;
+            }
+            // While the AI is in control, keys aimed at the page are swallowed too (only this
+            // page-scoped handler is affected: the address bar / tab bar still type normally).
+            if crate::control_input_locked() {
                 return 1;
             }
             0

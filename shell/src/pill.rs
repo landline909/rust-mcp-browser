@@ -9,7 +9,13 @@
 //! Layout (ego-style, dark rounded bar):
 //!   [✦]  Agent 任务              │  接管   终止任务
 //!        Agent 正在控制
-//! States: Busy (接管 / 终止任务), Taken (交还 AI), Stopped (恢复 AI).
+//! States (ego-aligned):
+//!   Busy      正在跑任务：Agent 正在控制 + 旋转蓝色进度环 + [接管][终止任务]
+//!   Taken     用户点了接管：你正在控制 + 静止灰环 + [交还给 Agent][终止任务]
+//!   Stopped   用户点了终止：任务已终止 + 静止红环 + [恢复 AI]
+//!   Completed 任务刚结束：任务已完成 + 绿星，2.5s 后自动收起（无按钮）
+//! The bar stays up for the whole task (driven by `task_active`, not the 10s activity lease);
+//! the lease only flips the spinner between fast/slow (`anim_fast`).
 //!
 //! UI-thread only (created from `on_window_created`, repainted by `update` on the UI thread
 //! and by the window procedure).
@@ -21,19 +27,19 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, W
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, FillRgn,
-    GetTextExtentPoint32W, GetDC, InvalidateRect, Polygon, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, PAINTSTRUCT, SRCCOPY,
-    TRANSPARENT,
+    GetStockObject, GetTextExtentPoint32W, GetDC, InvalidateRect, Polygon, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, NULL_PEN, PAINTSTRUCT,
+    SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClassNameW, GetClientRect, GetWindow,
-    LoadCursorW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow, GW_HWNDPREV, HTCLIENT,
-    HWND_TOP, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE,
-    SW_HIDE, SW_SHOWNA, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR,
+    CreateWindowExW, DefWindowProcW, GetClassNameW, GetClientRect, GetWindow, KillTimer,
+    LoadCursorW, RegisterClassExW, SetCursor, SetTimer, SetWindowPos, ShowWindow, GW_HWNDPREV,
+    HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNA, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
     WNDCLASSEXW,
 };
 
@@ -47,10 +53,12 @@ const CLASS_NAME: &str = "RmbControlPill";
 pub enum PillMode {
     /// AI is driving the browser: [接管] [终止任务].
     Busy = 0,
-    /// User clicked 接管: [交还 AI].
+    /// User clicked 接管: [交还给 Agent] [终止任务].
     Taken = 1,
     /// User clicked 终止任务: [恢复 AI].
     Stopped = 2,
+    /// Task just ended: a 2.5s "任务已完成" flash with no buttons.
+    Completed = 3,
 }
 
 /// Which button the user clicked.
@@ -100,16 +108,25 @@ const COLOR_STATUS_STOPPED: u32 = 0x0082_8BF2; // #F28B82
 const COLOR_ACTION: u32 = 0x00ED_EAE8; // #E8EAED
 const COLOR_ACTION_ACCENT: u32 = 0x00F8_B48A; // #8AB4F8
 const COLOR_STOP: u32 = 0x0082_8BF2; // #F28B82
+const COLOR_STATUS_COMPLETED: u32 = 0x0095_C981; // #81C995
+const COLOR_ICON_TAKEN: u32 = 0x00A6_A09A; // #9AA0A6
+const COLOR_RING_DIM1: u32 = 0x00C0_865E; // #5E86C0
+const COLOR_RING_DIM2: u32 = 0x0085_5A3F; // #3F5A85
 const COLOR_SEP: u32 = 0x0043_403C; // #3C4043
 
 pub const TITLE_BUSY: &str = "Agent 任务";
 pub const STATUS_BUSY: &str = "Agent 正在控制";
-pub const STATUS_TAKEN: &str = "你已接管 · AI 已暂停";
-pub const STATUS_STOPPED: &str = "任务已终止 · AI 已暂停";
+pub const STATUS_TAKEN: &str = "你正在控制";
+pub const STATUS_STOPPED: &str = "任务已终止";
+pub const STATUS_COMPLETED: &str = "任务已完成";
 const ACTION_HANDOFF: &str = "接管";
-const ACTION_RESUME_AI: &str = "交还 AI";
+const ACTION_RESUME_AI: &str = "交还给 Agent";
 const ACTION_RESTORE: &str = "恢复 AI";
 const ACTION_STOP: &str = "终止任务";
+/// Timer id for the busy spinner (WM_TIMER).
+const ANIM_TIMER_ID: usize = 1;
+/// Spinner frame interval (ms): 8 steps ≈ 640ms per turn.
+const ANIM_INTERVAL_MS: u32 = 80;
 
 struct Pill {
     parent: HWND,
@@ -122,6 +139,10 @@ struct Pill {
     status: String,
     hover: u8, // 0 = none, 1 = primary, 2 = stop
     tracking: bool,
+    /// Spinner frame 0..8 (advanced by WM_TIMER while Busy).
+    anim_phase: u32,
+    /// True while the WM_TIMER spinner is armed.
+    timer_on: bool,
     layout: Layout,
 }
 
@@ -145,6 +166,8 @@ struct Layout {
     btn_top: i32,
     btn_bottom: i32,
     show_stop: bool,
+    /// False for Completed: the bar is a status flash, its button rects are inert.
+    interactive: bool,
     scale: f32,
 }
 
@@ -217,6 +240,8 @@ pub fn init(parent: isize, on_action: fn(PillAction)) {
                 status: STATUS_BUSY.to_string(),
                 hover: 0,
                 tracking: false,
+                anim_phase: 0,
+                timer_on: false,
                 layout: Layout::default(),
             });
         }
@@ -246,7 +271,7 @@ pub fn client_size() -> Option<(i32, i32)> {
 
 /// Show/hide the task bar, update its texts and re-dock it bottom-centre. UI thread only.
 pub fn update(visible: bool, mode: PillMode, title: &str, status: &str) {
-    let (hwnd, parent, layout) = {
+    let (hwnd, parent, layout, arm_timer, disarm_timer) = {
         let mut guard = PILL.lock().unwrap();
         let Some(p) = guard.as_mut() else {
             return;
@@ -263,9 +288,23 @@ pub fn update(visible: bool, mode: PillMode, title: &str, status: &str) {
                 p.hover = 0;
             }
         }
-        (p.hwnd, p.parent, p.layout)
+        let want_timer = visible && mode == PillMode::Busy;
+        let arm_timer = want_timer && !p.timer_on;
+        let disarm_timer = !want_timer && p.timer_on;
+        if arm_timer {
+            p.timer_on = true;
+        }
+        if disarm_timer {
+            p.timer_on = false;
+        }
+        (p.hwnd, p.parent, p.layout, arm_timer, disarm_timer)
     };
     unsafe {
+        if arm_timer {
+            SetTimer(hwnd, ANIM_TIMER_ID, ANIM_INTERVAL_MS, None);
+        } else if disarm_timer {
+            KillTimer(hwnd, ANIM_TIMER_ID);
+        }
         let mut cr = RECT::default();
         GetClientRect(parent, &mut cr);
         let margin = (14.0 * layout.scale).round() as i32;
@@ -286,6 +325,29 @@ pub fn update(visible: bool, mode: PillMode, title: &str, status: &str) {
     }
 }
 
+/// Bring the visible bar back to the top of the sibling z-order (called after another
+/// native overlay — e.g. the input shield — was raised above the page).
+pub fn raise() {
+    let hwnd = {
+        let guard = PILL.lock().unwrap();
+        match guard.as_ref() {
+            Some(p) if p.visible => p.hwnd,
+            _ => return,
+        }
+    };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
 /// True when another sibling window (e.g. CEF's render widget, which Chromium creates after us
 /// and may re-raise on navigation) sits above the visible task bar in z-order and would swallow
 /// clicks aimed at our buttons. Our own action bubble is ignored (it is click-through).
@@ -303,7 +365,7 @@ pub fn covered_by_sibling() -> bool {
             let mut buf = [0u16; 64];
             let n = GetClassNameW(h, buf.as_mut_ptr(), 64).max(0) as usize;
             let cls = String::from_utf16_lossy(&buf[..n]);
-            if cls != "RmbAgentBubble" {
+            if cls != "RmbAgentBubble" && cls != "RmbControlShield" {
                 return true;
             }
             h = GetWindow(h, GW_HWNDPREV);
@@ -356,7 +418,18 @@ fn primary_label(mode: PillMode) -> &'static str {
         PillMode::Busy => ACTION_HANDOFF,
         PillMode::Taken => ACTION_RESUME_AI,
         PillMode::Stopped => ACTION_RESTORE,
+        PillMode::Completed => "",
     }
+}
+
+/// Width of the primary button: the widest of all primary labels so the bar never changes
+/// width (and its buttons never shift under the cursor) when the state flips.
+fn primary_button_text_width(btn_px: i32) -> i32 {
+    [ACTION_HANDOFF, ACTION_RESUME_AI, ACTION_RESTORE]
+        .iter()
+        .map(|l| text_width(btn_px, FW_NORMAL as i32, l))
+        .max()
+        .unwrap_or(0)
 }
 
 fn compute_layout(dpi: u32, mode: PillMode, title: &str, status: &str) -> Layout {
@@ -381,17 +454,17 @@ fn compute_layout(dpi: u32, mode: PillMode, title: &str, status: &str) -> Layout
     let btn_bottom = btn_top + btn_h;
     let btn_pad = (12.0 * scale).round() as i32;
 
-    let show_stop = mode == PillMode::Busy;
+    // Busy and Taken both show [primary][终止任务]; Stopped shows [恢复 AI] only; Completed
+    // shows no buttons. The rects (and so the bar width) are always reserved, so the bar
+    // does not jump when the state flips or the status text changes length.
+    let interactive = mode != PillMode::Completed;
+    let show_stop = matches!(mode, PillMode::Busy | PillMode::Taken);
     let primary_left = sep_x + (12.0 * scale).round() as i32;
-    let primary_right = primary_left + text_width(btn_px, FW_NORMAL as i32, primary_label(mode)) + 2 * btn_pad;
-    let (stop_left, stop_right) = if show_stop {
-        let l = primary_right + (2.0 * scale).round() as i32;
-        let r = l + text_width(btn_px, FW_NORMAL as i32, ACTION_STOP) + 2 * btn_pad;
-        (l, r)
-    } else {
-        (0, 0)
-    };
-    let right_edge = if show_stop { stop_right } else { primary_right };
+    let primary_right = primary_left + primary_button_text_width(btn_px) + 2 * btn_pad;
+    let l = primary_right + (2.0 * scale).round() as i32;
+    let stop_right = l + text_width(btn_px, FW_NORMAL as i32, ACTION_STOP) + 2 * btn_pad;
+    let (stop_left, stop_right) = (l, stop_right);
+    let right_edge = stop_right;
     let w = right_edge + (8.0 * scale).round() as i32;
 
     Layout {
@@ -413,6 +486,7 @@ fn compute_layout(dpi: u32, mode: PillMode, title: &str, status: &str) -> Layout
         btn_top,
         btn_bottom,
         show_stop,
+        interactive,
         scale,
     }
 }
@@ -422,12 +496,12 @@ unsafe fn paint(hwnd: HWND) {
         let guard = PILL.lock().unwrap();
         match guard.as_ref() {
             Some(p) if p.hwnd == hwnd => {
-                Some((p.layout, p.hover, p.mode, p.title.clone(), p.status.clone()))
+                Some((p.layout, p.hover, p.mode, p.title.clone(), p.status.clone(), p.anim_phase))
             }
             _ => None,
         }
     };
-    let Some((layout, hover, mode, title, status)) = snap else {
+    let Some((layout, hover, mode, title, status, anim_phase)) = snap else {
         return;
     };
     let (w, h) = (layout.w, layout.h);
@@ -442,6 +516,9 @@ unsafe fn paint(hwnd: HWND) {
     let mem = CreateCompatibleDC(hdc);
     let bmp = CreateCompatibleBitmap(hdc, w, h);
     let old_bmp = SelectObject(mem, bmp);
+    // No outline pen: every shape below is a flat fill (the default 1px black pen would
+    // draw a box around the sparkle / dots / disc).
+    let old_pen = SelectObject(mem, GetStockObject(NULL_PEN));
 
     let full = RECT { left: 0, top: 0, right: w, bottom: h };
     let bg = CreateSolidBrush(bar_bg());
@@ -475,7 +552,7 @@ unsafe fn paint(hwnd: HWND) {
         DeleteObject(hb);
     }
 
-    // Icon: dark circle + 4-point sparkle.
+    // Icon: dark circle + 4-point sparkle + state ring.
     {
         let circle = CreateSolidBrush(icon_bg());
         let old = SelectObject(mem, circle);
@@ -484,8 +561,43 @@ unsafe fn paint(hwnd: HWND) {
         SelectObject(mem, old);
         DeleteObject(circle);
 
-        let ro = 7.3 * scale;
-        let ri = 3.0 * scale;
+        // State ring: 8 dots on a circle inside the disc. Busy is a rotating 3-dot comet
+        // (one step per WM_TIMER tick, see ANIM_INTERVAL_MS); Taken/Stopped are a static
+        // grey/red ring; Completed shows no ring.
+        if mode != PillMode::Completed {
+            let ring_r = layout.icon_r as f64 * 0.74;
+            let dot = ((1.55 * scale).round() as i32).max(1);
+            for k in 0..8 {
+                let (draw, color) = match mode {
+                    PillMode::Busy => {
+                        let dist = (k + 8 - (anim_phase % 8)) % 8;
+                        match dist {
+                            0 => (true, COLOR_STATUS_BUSY),
+                            1 => (true, COLOR_RING_DIM1),
+                            2 => (true, COLOR_RING_DIM2),
+                            _ => (false, 0),
+                        }
+                    }
+                    PillMode::Taken => (true, COLOR_ICON_TAKEN),
+                    _ => (true, COLOR_STATUS_STOPPED),
+                };
+                if !draw {
+                    continue;
+                }
+                let ang = std::f64::consts::FRAC_PI_4 * k as f64 - std::f64::consts::FRAC_PI_2;
+                let cx = layout.icon_cx + (ang.cos() * ring_r).round() as i32;
+                let cy = layout.icon_cy + (ang.sin() * ring_r).round() as i32;
+                let b = CreateSolidBrush(color);
+                let old = SelectObject(mem, b);
+                Ellipse(mem, cx - dot, cy - dot, cx + dot, cy + dot);
+                SelectObject(mem, old);
+                DeleteObject(b);
+            }
+        }
+
+        // Sparkle (slightly smaller while the ring is shown so the two do not touch).
+        let ro = (if mode == PillMode::Completed { 7.3 } else { 6.3 }) * scale;
+        let ri = (if mode == PillMode::Completed { 3.0 } else { 2.6 }) * scale;
         let mut poly: Vec<POINT> = Vec::with_capacity(8);
         for k in 0..8 {
             let ang = std::f64::consts::FRAC_PI_4 * k as f64 - std::f64::consts::FRAC_PI_2;
@@ -495,7 +607,12 @@ unsafe fn paint(hwnd: HWND) {
                 y: layout.icon_cy + (ang.sin() * rad as f64).round() as i32,
             });
         }
-        let star = CreateSolidBrush(COLOR_ICON_FG);
+        let star_color = match mode {
+            PillMode::Busy => COLOR_ICON_FG,
+            PillMode::Completed => COLOR_STATUS_COMPLETED,
+            PillMode::Taken | PillMode::Stopped => COLOR_ICON_TAKEN,
+        };
+        let star = CreateSolidBrush(star_color);
         let old = SelectObject(mem, star);
         Polygon(mem, poly.as_ptr(), poly.len() as i32);
         SelectObject(mem, old);
@@ -527,6 +644,7 @@ unsafe fn paint(hwnd: HWND) {
             PillMode::Busy => COLOR_STATUS_BUSY,
             PillMode::Taken => COLOR_STATUS_TAKEN,
             PillMode::Stopped => COLOR_STATUS_STOPPED,
+            PillMode::Completed => COLOR_STATUS_COMPLETED,
         },
     );
     let mut sr = RECT {
@@ -538,60 +656,63 @@ unsafe fn paint(hwnd: HWND) {
     let sw = wide(&status);
     DrawTextW(mem, sw.as_ptr(), -1, &mut sr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
 
-    // Separator.
-    let sep = RECT {
-        left: layout.sep_x,
-        top: layout.btn_top + (4.0 * scale).round() as i32,
-        right: layout.sep_x + 1,
-        bottom: layout.btn_bottom - (4.0 * scale).round() as i32,
-    };
-    let sep_brush = CreateSolidBrush(COLOR_SEP);
-    FillRect(mem, &sep, sep_brush);
-    DeleteObject(sep_brush);
+    // Separator + buttons (Completed is a status flash only: no divider, no buttons).
+    if layout.interactive {
+        let sep = RECT {
+            left: layout.sep_x,
+            top: layout.btn_top + (4.0 * scale).round() as i32,
+            right: layout.sep_x + 1,
+            bottom: layout.btn_bottom - (4.0 * scale).round() as i32,
+        };
+        let sep_brush = CreateSolidBrush(COLOR_SEP);
+        FillRect(mem, &sep, sep_brush);
+        DeleteObject(sep_brush);
 
-    // Buttons.
-    let btn_font = make_font(btn_px, FW_NORMAL as i32);
-    SelectObject(mem, btn_font);
-    SetTextColor(
-        mem,
-        match mode {
-            PillMode::Busy => COLOR_ACTION,
-            PillMode::Taken | PillMode::Stopped => COLOR_ACTION_ACCENT,
-        },
-    );
-    let mut pr = RECT {
-        left: layout.primary_left,
-        top: layout.btn_top,
-        right: layout.primary_right,
-        bottom: layout.btn_bottom,
-    };
-    let pw = wide(primary_label(mode));
-    DrawTextW(mem, pw.as_ptr(), -1, &mut pr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-
-    if layout.show_stop {
-        SetTextColor(mem, COLOR_STOP);
-        let mut stop_rect = RECT {
-            left: layout.stop_left,
+        let btn_font = make_font(btn_px, FW_NORMAL as i32);
+        SelectObject(mem, btn_font);
+        SetTextColor(
+            mem,
+            match mode {
+                PillMode::Busy => COLOR_ACTION,
+                PillMode::Taken | PillMode::Stopped => COLOR_ACTION_ACCENT,
+                PillMode::Completed => COLOR_ACTION,
+            },
+        );
+        let mut pr = RECT {
+            left: layout.primary_left,
             top: layout.btn_top,
-            right: layout.stop_right,
+            right: layout.primary_right,
             bottom: layout.btn_bottom,
         };
-        let stw = wide(ACTION_STOP);
-        DrawTextW(
-            mem,
-            stw.as_ptr(),
-            -1,
-            &mut stop_rect,
-            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
-        );
+        let pw = wide(primary_label(mode));
+        DrawTextW(mem, pw.as_ptr(), -1, &mut pr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+
+        if layout.show_stop {
+            SetTextColor(mem, COLOR_STOP);
+            let mut stop_rect = RECT {
+                left: layout.stop_left,
+                top: layout.btn_top,
+                right: layout.stop_right,
+                bottom: layout.btn_bottom,
+            };
+            let stw = wide(ACTION_STOP);
+            DrawTextW(
+                mem,
+                stw.as_ptr(),
+                -1,
+                &mut stop_rect,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+            );
+        }
+        DeleteObject(btn_font);
     }
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
 
     SelectObject(mem, old_font);
+    SelectObject(mem, old_pen);
     DeleteObject(title_font);
     DeleteObject(status_font);
-    DeleteObject(btn_font);
     SelectObject(mem, old_bmp);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -600,6 +721,9 @@ unsafe fn paint(hwnd: HWND) {
 
 /// Which button is under client point `(x, y)`: 0 none, 1 primary, 2 stop.
 fn hit_button(layout: &Layout, x: i32, y: i32) -> u8 {
+    if !layout.interactive {
+        return 0;
+    }
     if y < layout.btn_top || y > layout.btn_bottom {
         return 0;
     }
@@ -619,6 +743,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_ERASEBKGND => 1,
+        WM_TIMER => {
+            if wparam == ANIM_TIMER_ID {
+                let mut repaint = false;
+                {
+                    let mut guard = PILL.lock().unwrap();
+                    if let Some(p) = guard.as_mut() {
+                        if p.hwnd == hwnd && p.visible && p.mode == PillMode::Busy {
+                            p.anim_phase = p.anim_phase.wrapping_add(1) % 8;
+                            repaint = true;
+                        }
+                    }
+                }
+                if repaint {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i32;

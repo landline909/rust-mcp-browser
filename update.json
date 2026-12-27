@@ -1,9 +1,9 @@
 {
-  "version": "0.7.22",
-  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.22.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.22.exe",
-  "sha256": "e51194acd802a92841e22d9bf0e13f7cda84e5427e00fa7622b65ad82883da6c",
-  "size": 152711991,
+  "version": "0.7.23",
+  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.23.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.23.exe",
+  "sha256": "00e28cf6fc5e88bd322ddc8646d458d8799debd85edefd4dc907cab4fa929b30",
+  "size": 152734398,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 修复窗口拖不动：系统缩放/DPI 变化后，顶栏拖拽用的光标坐标与窗口实际位置错位，导致在标签栏空白处按住拖拽、双击最大化、从最大化拖出还原都点不中；现在用实时窗口几何换算，各种缩放/分辨率下都能正常拖动。\n- 含 0.7.21+ 任务语义：状态行 state（ready/user_control/stopped/finished）、快照作用域 ref（stale_ref / unknown_ref）、browser_task end 支持 keep:[...] 保留指定标签、结束任务空间绝不留空窗。\n- 含 0.7.21：安装包内置 MCP 服务端 rust-mcp-browser.exe 与离线 ocr/，安装时自动写入 WorkBuddy 连接器（mcp.json 合并/备份/幂等）、完成页 3 步引导（完全退出并重开 AI 工具 → 连接器 → 自定义连接器 → rmb-browser 点信任）、MCP 优先同目录壳、新增 --version。\n- 含 0.7.20：取消 hidden 模式（AI 调用为可见窗口）、ego 式任务空间（/control/space）、清掉崩溃恢复气泡与 no-sandbox 提示。"
+  "notes": "更新内容：\n- AI 任务条重做：任务进行中持续显示（不再 10 秒后消失），带旋转状态环与任务名；按钮「接管 / 终止任务」，接管后为「你正在控制 / 交还给 Agent」，终止后为「任务已终止 / 恢复 AI」，任务结束显示「任务已完成」绿色对勾 2.5 秒后自动收起。\n- AI 控制页面时（任务进行中），页面上的鼠标点击与键盘输入被屏蔽，点「接管」即可自己操作，点「交还给 Agent」或「恢复 AI」交回去；任务条、地址栏、标签栏始终可点。\n- 终止任务不再关闭浏览器窗口或空间；关闭空间或标签只切到其它空间并开一个新标签页。\n- 顶栏空间图标在 AI 控制时蓝色脉冲、接管后灰色、终止后红色、完成时绿色；空间总览页顶部显示 AI 状态徽标。\n- 修复关闭空空间时重复弹出两个新标签页的问题；修复终止任务后窗口跟着消失的问题。"
 }

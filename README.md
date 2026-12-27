@@ -2,11 +2,21 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-## 当前状态（0.7.22：修复窗口拖不动——DPI/缩放变化后顶栏拖拽坐标错位；含 0.7.21+ 任务语义、0.7.21 安装包内置 MCP 服务端 + 一键写 WorkBuddy 连接器 + 离线 `ocr/`、0.7.20 可见窗口与任务空间、0.7.19 密码库中文化等）
+## 当前状态（0.7.23：AI 任务控制态对齐 ego——任务条常驻 + 旋转状态环 + 四态文案 + 页面输入屏蔽 + 空间图标/总览徽标；含 0.7.22 窗口拖拽修复、0.7.21 安装包内置 MCP 服务端等）
 
 RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-browser`**，定位「无广告 · 无捆绑推荐 · 默认本地」。
 
-- **窗口拖拽修复（0.7.22，本轮）**：
+- **AI 任务控制态对齐 ego（0.7.23，本轮）**：
+  - **任务条常驻（`shell/src/pill.rs`）**：四态 `Agent 正在控制`（蓝，旋转点环 + 白星 + `接管` + `终止任务`）/ `你正在控制`（灰静止环 + `交还给 Agent` + `终止任务`）/ `任务已终止`（红静止环 + `恢复 AI`）/ `任务已完成`（绿星，无按钮、不可点，2.5 s 后自动收起）；主按钮宽度取三个文案最大值，任务条宽度恒定不跳位；Busy 时 80 ms 计时器推进旋转相位，非 Busy 停表。
+  - **驱动源改「任务」**（`shell/src/main.rs`）：状态由 `task_active`（MCP `browser_task start/end`，控制口 `POST /control/task?op=start|end`）与 `completed_until_ms` 驱动，10 s `busy` 租约只做安全网——长任务不再因 10 s 无新活动导致任务条消失、图标静止；`GET /control/state` 增 `taskActive` / `completed` / `task`；`/control/takeover` 仅在 busy 或任务进行中生效；`/control/resume` 任务进行中回 Busy 并保留标题；`/control/activity` 在已接管时不再刷新租约；任务 `end` 时若有标题置 2.5 s 完成闪示并清标题。
+  - **页面输入屏蔽（`shell/src/shield.rs` 新）**：仅 Busy（任务进行中且未接管/未终止/未完成）时 armed——`WH_MOUSE_LL` 低级钩子吞掉落在页面区（`ScreenToClient` 落 page rect 且 `WindowFromPoint` 类名为 CEF 渲染/顶层窗口）的按键与滚轮，任务条、地址栏、标签栏、其它进程窗口照常可点；鼠标停在被锁页面时气泡提示 `Agent 正在控制 · 点「接管」可自己操作`；键盘在 `on_pre_key_event` 末尾同样按 `control_input_locked()` 吞键（保留 Esc 关总览、Ctrl 快捷键、F11）。点「接管」后鼠标键盘立即可用；点「交还给 Agent」/「恢复 AI」再交回。注：透明 `WS_EX_LAYERED` 子窗遮罩在本机 CEF 顶层窗下创建失败（`CreateWindowExW` 返回 NULL、`GetLastError=0`），故改用低级钩子。
+  - **空间图标与总览徽标**：顶栏 `▦` 空间图标按控制态上色（停止红 `#F28B82` / 接管灰 / 控制中 `#1A73E8`↔`#8AB4F8` 320 ms 脉冲 / 完成绿 `#81C995`；新增 4 张 `shell/src/icons/e8a9_*.png`）；空间总览页（`overview_page.rs` `render_with_status`）按 `overview_ai_status()` 显示顶部状态徽标 `.ai-state.{busy|taken|stopped|completed}`（含脉冲动画，暗色同步）。
+  - **终止不关窗**：`/control/space?op=close` 在 `stopped` / `taken_over` / `busy||task_active` 时返回 `409 {"ok":false,"closed":false,"error":…}`；MCP `finish_task` 改为先 `POST /control/task?op=end` 再关空间；`remove_tab` 删掉无条件 `window.close()` 兜底，改为 `next_active → next_space → fallback_space`（都没有且仅剩单空间才关窗）；`switch_space_now` 目标空间 `active_id` 为空但有标签时取首标签；`close_space_now` 不再补开新标签页（修复关空空间双开 New Tab）。
+  - **文档**：`docs/task-semantics.md` 新增「AI 任务控制态（0.7.23）」补章；本 README「用户接手（P5）」「AI 控制可视化」段已同步。
+  - **实测**：壳单测 **68 passed**；`tests/task_semantics.py` → `TASK SEMANTICS OK`（新增 A2 段：busy 关空间 409、`taskActive`、接管后 `takenOver+taskActive`、resume 标题保留、stop 后 CDP 标签不变/空间仍在/关空间 409/`browser_task end` 与 `browser_snapshot` 报 `task_stopped`）；隔离实例 UI 探针 `tools/_tmp/ui_check_0723.py` → `UI CHECK OK`（任务条帧差 30 px、Busy 时真实点击页面标题仍 `LockPage`、接管后点击变 `CLICKED`、交还/终止/恢复/完成/到期后状态与窗口逐项核对，9 张截图 `tools/_tmp/ui-check/`）。
+  - **版本与产物**：版本五处 + 根 `Cargo.toml` / `Cargo.lock` / `shell/Cargo.lock` 同步 `0.7.23`；`rmb-shell.exe` 3,183,616 B sha256 `627fa5d2f25324b83df127cb36cf3e420278c27cf61dc000607701861fb6a324`；`rust-mcp-browser.exe` 11,778,048 B（`--version` → `rust-mcp-browser 0.7.23`）；`RMB-Browser-Setup-0.7.23.exe` **152,734,398 B**，sha256 `00e28cf6fc5e88bd322ddc8646d458d8799debd85edefd4dc907cab4fa929b30`；本机 `/S` 覆盖安装 rc=0，安装版 `rmb-shell.exe` / `rust-mcp-browser.exe` 哈希一致、FileVersion/ProductVersion 0.7.23，CDP 9222 / 控制口 9223 正常。
+
+- **窗口拖拽修复（0.7.22）**：
   - **现象**：无边框主窗口在顶栏标签空白处按住拖不动、双击不能最大化/还原、最大化后拖出不能还原（0.7.2 / 0.7.4 曾修过一次，0.7.21 后又出现）。根因不是拖拽逻辑坏了：悬停/拖拽轮询用 `GetCursorPos` 拿到的**物理屏幕像素**，却除以任务条初始化时缓存的 `pill::dpi_scale()`（`GetDpiForWindow/96`，可为 1.5）当作 CEF 逻辑坐标；而 CEF Views 的 `bounds_in_screen()` 随窗口实际缩放（运行中实例 DPI=96、渲染进程 `--device-scale-factor=1`，窗口 1280×800 时 CEF 宽也是 1280）。两者比例一旦不一致（系统缩放变化 / 重连 / 分辨率切换 / 强制缩放），光标换算后的坐标整体偏移，`drag_strip_contains()` 判定永远落空，所有点击都落在标签栏空白无控件处。
   - **修法**：不再用缓存 DPI 做换算。UI 线程在每次处理时用实时几何换算：`ClientToScreen(hwnd)` 取客户区原点、`GetClientRect(hwnd)` 取客户区宽、`tab_bar.bounds_in_screen()` 取 CEF 逻辑原点与宽，按 `scale = cef_width / client_width` 把物理屏幕点映射到位：`cef_origin + round((p - client_origin) * scale)`；悬停判定、`LAST_CURSOR`、`apply_hover`、`cursor_dip()`（历史面板外点关闭）统一走该映射；最大化拖出还原的 `strip_off` 改用 `GetDpiForWindow(hwnd)/96`（0 时回退 `pill::dpi_scale`）。新增单测 `screen_point_maps_to_live_cef_space`（1.0 恒等与 0.853 比率两种）。
   - **实测**：单测 **67 passed**；`tests/task_semantics.py` 输出 `TASK SEMANTICS OK`；强制 `--force-device-scale-factor=1.5`（窗口 1920×1041、drag_strip=(296,5,808×28)）与 0.7.22 本机安装实例（1280×800、DPI 96）真实鼠标拖拽 `(0,0)→(60,80)` / `(0,0)→(40,48)`、双击最大化 `IsZoomed=true`、最大化拖出还原 `(346,109,1280×800)` 全部通过。
@@ -60,8 +70,8 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 - **自动升级修复（0.7.3）**：旧版（0.7.1 及更早）应用内点「是」升级时，安装器开头用 `taskkill /F /IM rmb-shell.exe /T` 清旧进程；由于安装器是旧浏览器启动的子进程，`/T` 把安装器自己一起杀掉，导致升级没有「安装完成」页、不重启。安装器改为只按进程名结束旧浏览器（不再 `/T`，CEF 子进程与主进程同名会一并结束）并二次确认，升级会完整走完，完成页「立即运行 RMB Browser」默认勾选，点完成即打开新版本，书签/空间/历史/密码保留。
 - **窗口与界面打磨（0.7.2）**：无边框主窗口顶栏空白处按住即可拖动（交给系统原生移窗，支持贴边停靠；最大化时拖动会先还原并跟随鼠标）；双击顶栏在最大化/还原间切换；顶栏/工具栏图标全部重绘为统一线宽的矢量图标（前进/后退/刷新、收藏星标、密码钥匙、下载、空间四宫格、最小化/最大化/关闭等）；窗口按钮悬停/按下配色重做；空间总览页重做为 HTML 卡片页（彩色预览卡 + 当前空间徽章 + 标签数 + 空空间提示 + 新建空间卡，支持 Esc 返回、刷新与点击切换空间）。
 - **Ego 风格界面（0.7.0）**：内嵌 PNG 图标；顶栏圆角卡片、打开的页面无边框；空间按钮（四宫格）悬停弹出圆角预览卡、点击进入 `#F5F5F6` 画布的全边框空间总览页（新建空间卡 + 居中 `N Space ⟳`）；收藏栏行在空间按钮左侧加「藏」按钮，一键收起/展开收藏栏。
-- **AI 控制可视化（0.7.0）**：AI 通过 MCP 操作页面时，窗口底部居中显示深色任务条（星形图标 + 任务名 + 状态 + 按钮），不抢鼠标（CDP 输入不移动系统光标）：
-  - `Agent 正在控制`（蓝）→ `[接管]` `[终止任务]`；点 `[接管]` → `你已接管 · AI 已暂停` + `[交还 AI]`；点 `[终止任务]` → `任务已终止 · AI 已暂停` + `[恢复 AI]`。
+- **AI 控制可视化（0.7.0 初版；0.7.23 已重做，现行文案/行为以上方「AI 任务控制态」为准）**：AI 通过 MCP 操作页面时，窗口底部居中显示深色任务条（星形图标 + 任务名 + 状态 + 按钮），不抢鼠标（CDP 输入不移动系统光标）：
+  - ~~`Agent 正在控制`（蓝）→ `[接管]` `[终止任务]`；点 `[接管]` → `你已接管 · AI 已暂停` + `[交还 AI]`；点 `[终止任务]` → `任务已终止 · AI 已暂停` + `[恢复 AI]`。~~（0.7.23 起：`Agent 正在控制` / `你正在控制` / `任务已终止` / `任务已完成`，按钮 `接管` / `交还给 Agent` / `恢复 AI` / `终止任务`）
   - MCP 侧守卫：接管后任何工具调用返回 `-32600 user_takeover`；终止后返回 `-32600 task_stopped`（进行中的 `browser_act` 在下一步前停下并注明「已在第 N 步前停止」），直到用户点 `[恢复 AI]`。
   - 动作气泡：`click` / `fill` 时在目标元素旁显示带鼠标箭头的白色圆角气泡 `Clicking element` / `Typing text`，1.8 秒自动消失；气泡点击穿透（`WM_NCHITTEST=HTTRANSPARENT`），不挡页面、不抢鼠标。
   - `browser_task`：AI 用 `action: start` + `title` 命名任务（任务条显示该名称），结束时 `action: end`。
@@ -72,7 +82,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 - **自动填充修复（0.5.1）**：登录表单嵌在 iframe 的站点（如阿里云 `account.aliyun.com` 页里的 `passport.aliyun.com` 登录框）现在也会匹配并填入；SPA 晚渲染的输入框最多等待约 12 秒再填；密码库 `填入` 同样会填进同站登录 iframe。
 - **内置导入（0.3.0）**：启动时自动、也可在按钮或 `browser_import` 工具里手动触发，在本机导入 Edge / Chrome / 360 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹与已保存密码；`v20` 系统加密密码用浏览器导出的 CSV 补导。
 - **账号备份（0.4.0，0.4.1 加固）**：把收藏夹网址对应的已存账号密码导出成同一份 CSV，可发到已验证邮箱（`rmb-mail` 中继，6 位验证码 / 30 天有效）或一键导出到本地；会员方案 ¥1 / 年、¥9.9 / 终身（推荐）为一次性、不自动续费的占位记录（不扣款、不限功能）。
-- **MCP 工具**：`browser_open/snapshot/act/eval/screenshot/tabs/key/cookies/dialog/downloads/upload/network/import/ocr/task`；AI 驱动时窗口底部显示任务条（接管 / 终止任务 / 交还 AI / 恢复 AI）与动作气泡（本机控制口 `127.0.0.1:9223`，`RMB_CONTROL_PORT` 可改，`0` 关闭）。
+- **MCP 工具**：`browser_open/snapshot/act/eval/screenshot/tabs/key/cookies/dialog/downloads/upload/network/import/ocr/task`；AI 驱动时窗口底部显示任务条（接管 / 终止任务 / 交还给 Agent / 恢复 AI）与动作气泡（本机控制口 `127.0.0.1:9223`，`RMB_CONTROL_PORT` 可改，`0` 关闭）。
 - **更新与下载页（0.5.0）**：启动自动检查，工具栏最右「检查更新」文字按钮、标签栏 `+` 右侧 `▾` 菜单里的 `⟳ 检查更新…`（同菜单底部还有 `⚙ 设置…`）、空间总览页顶栏「检查更新」、设置窗口里的「检查更新」 都可手动检查；清单可带 `page`（下载页）、`sha256`、`size`，安装包下载后校验 SHA-256；没有直链或升级失败时打开下载引导页（`site/index.html`，占位地址 `http://10.126.126.2/rmb/`）。
 - **分发**：GUI 子系统无黑框、自绘图标、NSIS 安装包（每用户安装，免管理员）；安装目录带 `CREDITS.html`、`LICENSE`、`COMMERCIAL-LICENSE.md`、`CLA.md`、`THIRD_PARTY_NOTICES.txt`。
 - **已知限制**：CEF 不支持 Chrome 扩展；更新渠道与安装包还没有签名校验；备份发信仍走内网 HTTP 占位，真实发信 / 收费前必须补 HTTPS 与合规前置。
@@ -104,7 +114,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 | `browser_act` | 按顺序执行步骤：`click`、`fill`、`scroll`、`wait`；`target` 用本次快照的 `ref` 或 CSS 选择器；返回逐步结果与 `state` |
 | `browser_eval` | 在页面上下文执行 JS 表达式并返回 JSON 值；执行后此前快照的 ref 全部作废 |
 | `browser_screenshot` | 截 PNG 存本地文件（可全页） |
-| `browser_task` | **AI 任务条 + 任务空间**：`action: "start"` + `title` 开始一个命名任务（窗口底部任务条显示任务名与 `Agent 正在控制`，并新建同名空间），`action: "end"` 结束任务并可选 `keep: [下标…]` 留标签给用户（省略 = 关任务标签并移除任务空间）；返回 `state`。任务被用户「终止」后返回 `-32600 task_stopped`，被「接管」后返回 `-32600 user_takeover`；用户点「恢复 AI」/「交还 AI」后恢复可用 |
+| `browser_task` | **AI 任务条 + 任务空间**：`action: "start"` + `title` 开始一个命名任务（窗口底部任务条显示任务名与 `Agent 正在控制`，并新建同名空间），`action: "end"` 结束任务并可选 `keep: [下标…]` 留标签给用户（省略 = 关任务标签并移除任务空间）；返回 `state`。任务被用户「终止」后返回 `-32600 task_stopped`，被「接管」后返回 `-32600 user_takeover`；用户点「交还给 Agent」/「恢复 AI」后恢复可用 |
 | `browser_ocr` | **离线取字**（0.7.0 起）：内置 RapidOCR 识别图片文字，不联网。`image`（本地图片路径）/ `image_base64`（可带 `data:` 前缀）/ 都不给则对当前标签截图识字（`full_page: true` 整页）；返回 `{ok, source, engine, count, text, lines?}`，`include_boxes: true` 时带每行 `text/score/box` |
 | `browser_tabs` | 标签页管理：`list` / `new` / `switch` / `close`；`list` 会自动纳入页面自己弹出的 `window.open` / `target=_blank` 新标签 |
 | `browser_key` | 发送键盘按键或直接输入文本：`key`（如 `Enter` / `Control+A` / `Shift+B` / `ArrowLeft` / `Backspace`，或单字符）、`text`（逐字符键入，支持换行/制表）、`repeat`、`delay_ms` |
@@ -142,9 +152,10 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 ### 用户接手（P5）
 
-- **胶囊**：`rmb-shell` 主窗口右下角有一枚原生 Win32 子窗口胶囊（`shell/src/pill.rs`，GDI 绘制，不再用 CEF overlay——overlay 会挡住地址栏等页面上的鼠标事件）：AI 正在驱动浏览器时显示 `AI 正在控制浏览器 [接手]`；用户点「接手」后变为 `你已接手 · AI 已暂停 [交还 AI]`，保持显示直到用户点「交还 AI」。空闲（10 秒无 AI 活动）后自动隐藏。
-- **控制端点**：`rmb-shell` 在 `127.0.0.1:9223` 起一个本地 HTTP 控制口（`RMB_CONTROL_PORT` 可改，设 `0` 关闭）：`GET /control/state` → `{busy,takenOver,tool}`、`POST /control/activity?tool=<name>`（AI 活跃租约 10s）、`POST /control/takeover`、`POST /control/resume`、`POST /control/import?what=all|bookmarks|passwords` → `{ok, report}`（20 秒内未完成返回 504）。
-- **MCP 侧**：每次工具调用先向控制口 `POST /control/activity` 续租并取回 `takenOver`；若为 `true`，工具直接返回 JSON-RPC 错误 `-32600 user_takeover: 用户已手动接手浏览器…`（不执行、不重试）。`browser_act` 在每一步执行前还会再 `GET /control/state` 检查一次，中途被接手会停在下一步之前。
+- **任务条（0.7.23 起，`shell/src/pill.rs`）**：`rmb-shell` 主窗口底部居中的原生 Win32 子窗口 `RmbControlPill`（GDI 绘制，不再用 CEF overlay——overlay 会挡住地址栏等页面上的鼠标事件）：任务进行中常驻显示 `任务名` + `Agent 正在控制`（蓝，旋转点环）｜`接管`｜`终止任务`；点「接管」→ `你正在控制`（灰静止环）｜`交还给 Agent`｜`终止任务`；点「终止任务」→ `任务已终止`（红静止环）｜`恢复 AI`；任务 `end` → `任务已完成`（绿星、无按钮）停留 2.5 s 后自动收起。
+- **控制端点**：`rmb-shell` 在 `127.0.0.1:9223` 起一个本地 HTTP 控制口（`RMB_CONTROL_PORT` 可改，设 `0` 关闭）：`GET /control/state` → `{busy,takenOver,stopped,taskActive,completed,task,tool}`；`POST /control/activity?tool=<name>`（AI 活跃租约 10 s，已接管时不续租）；`POST /control/task?op=start|end`（任务生命周期，驱动任务条常驻与完成闪示）；`POST /control/takeover`（仅 busy/任务进行中生效）、`POST /control/stop`（仅置 stopped，不动页面/空间/窗口）、`POST /control/resume`（任务进行中回 Busy 并保留标题）；`POST /control/space?op=close` 在 stopped/takenOver/busy/taskActive 时返回 `409 {"ok":false,"closed":false,"error":…}`；`POST /control/import?what=all|bookmarks|passwords` → `{ok, report}`（20 秒内未完成返回 504）。
+- **输入屏蔽（`shell/src/shield.rs`）**：仅 Busy 时 armed——`WH_MOUSE_LL` 钩子吞掉落在页面区的鼠标按键/滚轮（任务条、地址栏、标签栏、其它进程照常可点），悬停页面时气泡提示 `Agent 正在控制 · 点「接管」可自己操作`；`on_pre_key_event` 末尾同步吞键（保留 Esc 关总览、Ctrl 快捷键、F11）。接管/交还/终止/恢复即时切换。
+- **MCP 侧**：每次工具调用先向控制口 `POST /control/activity` 续租并取回 `takenOver`；若为 `true`，工具直接返回 JSON-RPC 错误 `-32600 user_takeover: 用户已手动接手浏览器…`（不执行、不重试）。`browser_act` 在每一步执行前还会再 `GET /control/state` 检查一次，中途被接手会停在下一步之前。`browser_task action=end` 先 `POST /control/task?op=end` 再关任务空间（否则被 409 守卫拒绝）。
 - **作用域**：仅附着模式（`RMB_CDP_PORT`/`RMB_CDP_WS` 指向 `rmb-shell`）有浮层；launch 模式（MCP 自己拉起 Edge/Chrome）没有控制口，调用直接放行。旧版壳没有控制口时同样放行（连接失败即忽略）。
 
 ### 内置导入：从其它浏览器迁移书签与密码（0.3.0）

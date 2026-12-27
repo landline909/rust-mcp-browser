@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -66,8 +67,12 @@ def main() -> int:
             method=method,
             data=b"" if method == "POST" else None,
         )
-        with urllib.request.urlopen(req, timeout=10) as r:
-            body = r.read().decode("utf-8", "replace")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                body = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            # 409 refusals (e.g. space close while the task is running) still carry JSON.
+            body = e.read().decode("utf-8", "replace")
         return json.loads(body)
 
     def cdp_targets():
@@ -254,16 +259,46 @@ def main() -> int:
         expect_err("browser_act", {"steps": [{"op": "click", "target": a_ref}]}, "stale_ref", "browser_snapshot")
         print("[B] ref lifecycle ok")
 
-        # ---------- A2. user takeover / stop states ----------
+        # ---------- A2. user takeover / stop states (0.7.23: task bar stays for the task) ----------
+        # While the task runs, closing its Space is refused (an AI task is still in flight).
+        cl_busy = ctl("POST", f"/control/space?op=close&id={sid_a}")
+        assert cl_busy.get("closed") is not True and "running" in cl_busy.get("error", ""), cl_busy
+
+        st_run = ctl("GET", "/control/state")
+        assert st_run["taskActive"] is True and st_run["task"] == "sem-task-a", st_run
+
+        # 接管 → "你正在控制": AI calls refused, task still active (bar not dismissed)
         ctl("POST", "/control/takeover")
+        st_taken = ctl("GET", "/control/state")
+        assert st_taken["takenOver"] is True and st_taken["taskActive"] is True, st_taken
         expect_err("browser_snapshot", {}, "user_takeover")
+
+        # 交还给 Agent → back to Busy on the SAME task (title kept, not cleared)
         ctl("POST", "/control/resume")
+        st_back = ctl("GET", "/control/state")
+        assert st_back["takenOver"] is False and st_back["stopped"] is False, st_back
+        assert st_back["taskActive"] is True and st_back["task"] == "sem-task-a", st_back
         after_resume = call("browser_snapshot", {})
         assert " ready; " in after_resume["state"] or after_resume["state"].endswith(" ready]"), after_resume["state"]
 
+        # 终止任务 = pause only: no tab / Space / page is torn down, AI calls refused
+        targets_before = sorted(u.get("url", "") for u in cdp_targets())
         ctl("POST", "/control/stop")
+        st_stop = ctl("GET", "/control/state")
+        assert st_stop["stopped"] is True and st_stop["taskActive"] is True, st_stop
         expect_err("browser_task", {"action": "end"}, "task_stopped")
+        expect_err("browser_snapshot", {}, "task_stopped")
+        targets_after = sorted(u.get("url", "") for u in cdp_targets())
+        assert targets_after == targets_before, (targets_before, targets_after)
+        assert "sem-task-a" in saved_space_names(), saved_space_names()
+        cl_stop = ctl("POST", f"/control/space?op=close&id={sid_a}")
+        assert cl_stop.get("closed") is not True and "refused" in cl_stop.get("error", ""), cl_stop
+
+        # 恢复 AI → the same task resumes (Busy), nothing was closed
         ctl("POST", "/control/resume")
+        st_resumed = ctl("GET", "/control/state")
+        assert st_resumed["stopped"] is False and st_resumed["taskActive"] is True, st_resumed
+        assert st_resumed["task"] == "sem-task-a", st_resumed
         print("[A] takeover/stop states ok")
 
         # ---------- C. finish(keep) ----------

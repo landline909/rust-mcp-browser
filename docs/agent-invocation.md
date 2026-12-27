@@ -16,7 +16,7 @@
    - `browser_task action=start title=<任务名>`：确保一个可见的 `rmb-shell`（复用已运行的，或 `--show` 拉起新实例），随后 `POST /control/space?op=new&title=<任务名>` 新建同名空间并激活，返回 `{ok, action:"start", task, space:{id, name}, state}`；`action=end` 结束任务条并清理任务空间（见下条）。
    - 之后 `browser_open` 走的控制口请求自动带 `space=<id>`，新标签开在该任务空间；若跳过 `browser_task start`，首个 AI 标签也会自动建一个默认「Agent 任务」空间。
    - 附着 rmb-shell 时**不再把用户已有标签吸进来**（AI 只看到自己在任务空间里开的标签）。
-   - `browser_task action=end [keep:[下标…]]`（ego `finish({keep})` 语义）：`keep` 为 0 起标签下标（同 `browser_tabs`）；省略或 `[]` → 调壳 `POST /control/space?op=close&id=N` 关闭任务标签并移除任务空间（永不删最后一个空间）；`keep` 非空 → 只关其余任务标签，保留标签与空间交给用户（`space.closed=false`）；越界报 `keep index N out of range` 且不关任何东西；用户接管/终止时 `end` 被 `-32600` 拒绝。返回 `{ok, action:"end", task, space:{id,closed}, kept, closed_tabs, state}`。
+   - `browser_task action=end [keep:[下标…]]`（ego `finish({keep})` 语义）：`keep` 为 0 起标签下标（同 `browser_tabs`）；省略或 `[]` → 调壳 `POST /control/space?op=close&id=N` 关闭任务标签并移除任务空间（永不删最后一个空间）；`keep` 非空 → 只关其余任务标签，保留标签与空间交给用户（`space.closed=false`）；越界报 `keep index N out of range` 且不关任何东西；用户接管/终止时 `end` 被 `-32600` 拒绝。返回 `{ok, action:"end", task, space:{id,closed}, kept, closed_tabs, state}`。MCP 先 `POST /control/task?op=end` 再 `POST /control/space?op=close`：壳在 `stopped` / 用户已接管 / `busy||taskActive` 时对 close 返回 `409`（`{"ok":false,"closed":false,"error":"…"}`），不会在用户手里或 AI 运行中关任务空间。
    - **状态行 `state`**：`browser_task` / `browser_open` / `browser_snapshot` / `browser_act` / `browser_tabs` 的返回对象带 `state`，形如 `[space 2 "任务名" ready; tabs 1 active 0]`；状态词 `ready` / `user_control` / `stopped` / `finished`，任务结束或未建空间时 `space none` 且不带 `tabs` 段。
    - **快照作用域 ref**：`browser_snapshot` 每次发新的单调号 `eN`，上一批立即作废；`browser_eval` 后同样作废；`browser_act` / `browser_upload` 用旧 ref 会返回 `stale_ref`（元素已脱离文档 / 来自旧快照）或 `unknown_ref`（从未发过号 / 页面已导航），照提示重新 `browser_snapshot`。细则见 [`task-semantics.md`](task-semantics.md)。
    - 找不到壳时回退可见的 Edge/Chrome（`RMB_HEADLESS=1` 才无头）。
@@ -80,7 +80,7 @@ Python 3.8+ 标准库单文件，无第三方依赖。Windows 用 `python tools\
 
 | 命令 | 作用 |
 |---|---|
-| `status [--json]` | 报告本 CLI 管理的实例（状态文件端口 + 配置的 `RMB_CDP_PROBE_PORTS`；CDP `/json/version` + 控制口 `/control/state` 的 `{busy,takenOver,stopped}` 指纹），输出 `{"running","cdp_port","control_port","exe","pid"}`；默认不探测用户 9222 实例 |
+| `status [--json]` | 报告本 CLI 管理的实例（状态文件端口 + 配置的 `RMB_CDP_PROBE_PORTS`；CDP `/json/version` + 控制口 `/control/state` 的 `{busy,takenOver,stopped}` 指纹；0.7.23 起另有 `taskActive` / `completed` / `task`），输出 `{"running","cdp_port","control_port","exe","pid"}`；默认不探测用户 9222 实例 |
 | `ensure [--title NAME] [--exe PATH] [--cdp-port N] [--json]` | 复用状态文件里的实例（或 `RMB_CDP_PROBE_PORTS` / `--cdp-port` 指定的端口上的 rmb-shell，不新起窗口）；否则从 9222 起找空闲端口对（CDP / CDP+1，避开主实例占用的 9222/9223）、以 `--show` 拉起可见常驻实例，等 CDP + 控制口就绪（≤25 s）并 `POST /control/space?op=new&title=<任务名>` 新建任务空间，状态写入 `agent-cli-state.json` |
 | `open URL [--title NAME] [--new-window] [--exe PATH] [--json]` | 先 `ensure`，再 `POST /control/open?url=...&space=<任务空间 id>` 在实例窗口的任务空间里开新标签 |
 | `stop [--json]` | 只结束本 CLI 起的实例：状态文件的 pid 仍存活且端口指纹匹配才结束，否则拒绝 |

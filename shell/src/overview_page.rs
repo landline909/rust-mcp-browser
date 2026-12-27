@@ -196,6 +196,22 @@ kbd{
 .add-title{font-size:14px;font-weight:600;color:#1d2939;}
 .add-hint{font-size:11.5px;color:var(--ink-4);letter-spacing:.02em;}
 
+.ai-state{
+  display:inline-flex;align-items:center;gap:7px;font-size:12px;font-weight:600;
+  letter-spacing:.01em;padding:4px 11px 4px 9px;border-radius:999px;white-space:nowrap;
+  background:#fff;border:1px solid var(--line);color:var(--ink-2);
+  box-shadow:0 1px 2px rgba(16,24,40,.05);
+}
+.ai-state i{display:block;flex:0 0 auto;width:7px;height:7px;border-radius:50%;background:currentColor;}
+.ai-state.busy{color:#1a73e8;}
+.ai-state.busy i{animation:aiPulse 1.1s ease-in-out infinite;}
+.ai-state.taken{color:#667085;}
+.ai-state.stopped{color:#d93025;}
+.ai-state.completed{color:#188038;}
+@keyframes aiPulse{
+  0%,100%{opacity:1;transform:scale(1);}
+  50%{opacity:.35;transform:scale(.72);}
+}
 @keyframes rise{
   from{opacity:0;transform:translateY(10px) scale(.985);}
   to{opacity:1;transform:none;}
@@ -242,14 +258,37 @@ html.dark .card.add:hover{background:#28292c;border-color:#8ab4f8}
 html.dark .add-ico{color:#bdc1c6;background:#303134;border-color:rgba(232,234,237,.12);box-shadow:0 6px 16px -8px rgba(0,0,0,.60)}
 html.dark .card.add:hover .add-ico{background:#1a73e8;color:#fff}
 html.dark .add-title{color:#e8eaed}
-html.dark .add-hint{color:#80868b}
+html.dark .add-hint{color:#86868b}
+html.dark .ai-state{background:#28292c;border-color:rgba(232,234,237,.12)}
+html.dark .ai-state.busy{color:#8ab4f8}
+html.dark .ai-state.taken{color:#bdc1c6}
+html.dark .ai-state.stopped{color:#f28b82}
+html.dark .ai-state.completed{color:#81c995}
 "#;
 
 const LOCK_SVG: &str = r#"<svg width="9" height="9" viewBox="0 0 10 10" fill="none" aria-hidden="true"><rect x="2" y="4.4" width="6" height="4.6" rx="1.2" stroke="currentColor" stroke-width="1.1"/><path d="M3.4 4.4V3.2a1.6 1.6 0 0 1 3.2 0v1.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>"#;
 const ARROW_SVG: &str = r#"<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.6 6h6.6M6.4 3.2 9.2 6l-2.8 2.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const PLUS_SVG: &str = r#"<svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 4.4v11.2M4.4 10h11.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>"#;
 
+/// Header status chip for the AI control state ("" | busy | taken | stopped | completed).
+fn status_chip(status: &str) -> String {
+    let (cls, label) = match status {
+        "busy" => ("busy", "Agent 正在控制"),
+        "taken" => ("taken", "你正在控制"),
+        "stopped" => ("stopped", "任务已终止"),
+        "completed" => ("completed", "任务已完成"),
+        _ => return String::new(),
+    };
+    format!(r#"<span class="ai-state {cls}"><i></i>{label}</span>"#)
+}
+
 pub fn render(spaces: &[OverviewSpace]) -> String {
+    render_with_status(spaces, "")
+}
+
+/// Like `render`, plus a header status chip for the live AI control state (ego-aligned).
+pub fn render_with_status(spaces: &[OverviewSpace], ai_status: &str) -> String {
+    let status_html = status_chip(ai_status);
     let total_tabs: usize = spaces.iter().map(|s| s.tabs).sum();
     let mut cards = String::new();
     for (i, s) in spaces.iter().enumerate() {
@@ -310,7 +349,7 @@ pub fn render(spaces: &[OverviewSpace]) -> String {
     let scheme = if dark { "dark" } else { "light" };
     let dark_style = if dark { DARK_STYLE } else { "" };
     format!(
-        r#"<!doctype html><html lang="zh-CN"{html_class}><head><meta charset="utf-8"><meta name="color-scheme" content="{scheme}"><title>空间总览</title><style>{style}{dark_style}</style></head><body><main class="page"><header class="top"><div><h1>我的空间</h1><p class="sub">{n} 个空间 · 共 {total} 个标签</p></div><div class="esc"><kbd>Esc</kbd><span>返回当前页面</span></div></header><section class="grid">{cards}</section></main></body></html>"#,
+        r#"<!doctype html><html lang="zh-CN"{html_class}><head><meta charset="utf-8"><meta name="color-scheme" content="{scheme}"><title>空间总览</title><style>{style}{dark_style}</style></head><body><main class="page"><header class="top"><div><h1>我的空间</h1><p class="sub">{n} 个空间 · 共 {total} 个标签</p></div><div class="esc">{status_html}<kbd>Esc</kbd><span>返回当前页面</span></div></header><section class="grid">{cards}</section></main></body></html>"#,
         style = STYLE,
         dark_style = dark_style,
         html_class = html_class,
@@ -318,6 +357,7 @@ pub fn render(spaces: &[OverviewSpace]) -> String {
         n = spaces.len(),
         total = total_tabs,
         cards = cards,
+        status_html = status_html,
     )
 }
 
@@ -359,6 +399,17 @@ mod tests {
         assert!(html.contains("空空间"));
         assert!(html.contains("当前"));
         assert!(!html.contains("class=\"badge\">1 个标签"));
+    }
+
+    #[test]
+    fn status_chip_only_for_known_states() {
+        assert_eq!(status_chip(""), "");
+        assert_eq!(status_chip("bogus"), "");
+        let busy = render_with_status(&sample(), "busy");
+        assert!(busy.contains(r#"<span class="ai-state busy"><i></i>Agent 正在控制</span>"#));
+        let stopped = render_with_status(&sample(), "stopped");
+        assert!(stopped.contains("任务已终止"));
+        assert!(!render(&sample()).contains("class=\"ai-state"));
     }
 
     #[test]
