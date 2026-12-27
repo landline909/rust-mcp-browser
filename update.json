@@ -1,9 +1,9 @@
 {
-  "version": "0.7.21",
-  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.21.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.21.exe",
-  "sha256": "5d551b13a6c2b6d3f3ef9416793b77b372378a0a19f96a82e0b6cdcdd2d3ff8d",
-  "size": 152678677,
+  "version": "0.7.22",
+  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.22.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.22.exe",
+  "sha256": "e51194acd802a92841e22d9bf0e13f7cda84e5427e00fa7622b65ad82883da6c",
+  "size": 152711991,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 修复严重缺口：安装包首次真正包含 AI 连接器（MCP 服务端）rust-mcp-browser.exe，与 rmb-shell.exe 同级；干净电脑只装本安装包即可用 AI 连接器，不再依赖开发机仓库产物。\n- 安装时自动写入 WorkBuddy 连接器配置：把 rmb-browser 合并进 %USERPROFILE%\\.workbuddy\\mcp.json（保留其它连接器；改前自动备份；坏 JSON 不覆盖）；也可手动运行安装目录 rmb-shell.exe --write-mcp-config。\n- 完成页给出真实步骤：完全退出并重开 WorkBuddy 等 AI 工具 → 连接器 → 自定义连接器 → rmb-browser 点信任；若没看到可手动运行 --write-mcp-config。\n- MCP 服务端优先使用与自己同目录的 rmb-shell.exe（安装目录布局），并新增 rust-mcp-browser.exe --version。\n- 含 0.7.20 全部更新（可见窗口 AI 调用、ego 式任务空间 /control/space、清理崩溃恢复气泡与 no-sandbox 提示）。"
+  "notes": "更新内容：\n- 修复窗口拖不动：系统缩放/DPI 变化后，顶栏拖拽用的光标坐标与窗口实际位置错位，导致在标签栏空白处按住拖拽、双击最大化、从最大化拖出还原都点不中；现在用实时窗口几何换算，各种缩放/分辨率下都能正常拖动。\n- 含 0.7.21+ 任务语义：状态行 state（ready/user_control/stopped/finished）、快照作用域 ref（stale_ref / unknown_ref）、browser_task end 支持 keep:[...] 保留指定标签、结束任务空间绝不留空窗。\n- 含 0.7.21：安装包内置 MCP 服务端 rust-mcp-browser.exe 与离线 ocr/，安装时自动写入 WorkBuddy 连接器（mcp.json 合并/备份/幂等）、完成页 3 步引导（完全退出并重开 AI 工具 → 连接器 → 自定义连接器 → rmb-browser 点信任）、MCP 优先同目录壳、新增 --version。\n- 含 0.7.20：取消 hidden 模式（AI 调用为可见窗口）、ego 式任务空间（/control/space）、清掉崩溃恢复气泡与 no-sandbox 提示。"
 }

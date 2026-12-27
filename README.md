@@ -2,11 +2,17 @@
 
 用 Rust 写的本地浏览器 MCP 服务器：把 Edge / Chrome / Chromium 通过 CDP 变成一组标准 MCP 工具，任何 MCP 客户端（Claude Code、Codex、WorkBuddy 等）都能直接驱动它。
 
-## 当前状态（0.7.21：安装包终于包含 MCP 服务端 `rust-mcp-browser.exe` + 离线 `ocr/`，安装时一键写入 WorkBuddy `mcp.json`，壳与 MCP 同目录优先；含 0.7.20 取消 hidden 模式 + 任务空间 + 完成页引导、0.7.19 密码库中文化、0.7.18 右键菜单中文等）
+## 当前状态（0.7.22：修复窗口拖不动——DPI/缩放变化后顶栏拖拽坐标错位；含 0.7.21+ 任务语义、0.7.21 安装包内置 MCP 服务端 + 一键写 WorkBuddy 连接器 + 离线 `ocr/`、0.7.20 可见窗口与任务空间、0.7.19 密码库中文化等）
 
 RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-browser`**，定位「无广告 · 无捆绑推荐 · 默认本地」。
 
-- **任务语义对齐 ego（工作区新增，未改版本号 / 未重打安装包）**：
+- **窗口拖拽修复（0.7.22，本轮）**：
+  - **现象**：无边框主窗口在顶栏标签空白处按住拖不动、双击不能最大化/还原、最大化后拖出不能还原（0.7.2 / 0.7.4 曾修过一次，0.7.21 后又出现）。根因不是拖拽逻辑坏了：悬停/拖拽轮询用 `GetCursorPos` 拿到的**物理屏幕像素**，却除以任务条初始化时缓存的 `pill::dpi_scale()`（`GetDpiForWindow/96`，可为 1.5）当作 CEF 逻辑坐标；而 CEF Views 的 `bounds_in_screen()` 随窗口实际缩放（运行中实例 DPI=96、渲染进程 `--device-scale-factor=1`，窗口 1280×800 时 CEF 宽也是 1280）。两者比例一旦不一致（系统缩放变化 / 重连 / 分辨率切换 / 强制缩放），光标换算后的坐标整体偏移，`drag_strip_contains()` 判定永远落空，所有点击都落在标签栏空白无控件处。
+  - **修法**：不再用缓存 DPI 做换算。UI 线程在每次处理时用实时几何换算：`ClientToScreen(hwnd)` 取客户区原点、`GetClientRect(hwnd)` 取客户区宽、`tab_bar.bounds_in_screen()` 取 CEF 逻辑原点与宽，按 `scale = cef_width / client_width` 把物理屏幕点映射到位：`cef_origin + round((p - client_origin) * scale)`；悬停判定、`LAST_CURSOR`、`apply_hover`、`cursor_dip()`（历史面板外点关闭）统一走该映射；最大化拖出还原的 `strip_off` 改用 `GetDpiForWindow(hwnd)/96`（0 时回退 `pill::dpi_scale`）。新增单测 `screen_point_maps_to_live_cef_space`（1.0 恒等与 0.853 比率两种）。
+  - **实测**：单测 **67 passed**；`tests/task_semantics.py` 输出 `TASK SEMANTICS OK`；强制 `--force-device-scale-factor=1.5`（窗口 1920×1041、drag_strip=(296,5,808×28)）与 0.7.22 本机安装实例（1280×800、DPI 96）真实鼠标拖拽 `(0,0)→(60,80)` / `(0,0)→(40,48)`、双击最大化 `IsZoomed=true`、最大化拖出还原 `(346,109,1280×800)` 全部通过。
+  - **版本与产物**：版本五处 + 根 `Cargo.toml` / `Cargo.lock` 同步 `0.7.22`；`rmb-shell.exe` 3,147,264 B sha256 `ab1cffe54c190fa162033cbc78d3733972c57e8d1d4264cbf63f1cf3d70d1322`；`rust-mcp-browser.exe` 11,776,000 B（`--version` → `rust-mcp-browser 0.7.22`）；`RMB-Browser-Setup-0.7.22.exe` **152,711,991 B**，sha256 `e51194acd802a92841e22d9bf0e13f7cda84e5427e00fa7622b65ad82883da6c`；本机 `/S` 覆盖安装并实测可见窗口拖拽正常。
+
+- **任务语义对齐 ego（0.7.21+，本地提交 `d8e725c`，随 0.7.22 一并发布）**：
   - **状态行 `state`**：`browser_task` / `browser_open` / `browser_snapshot` / `browser_act` / `browser_tabs` 的返回对象多一个 `state` 字段，形如 `[space 2 "任务名" ready; tabs 1 active 0]`；状态词 `ready` / `user_control`（用户点了接管）/ `stopped`（用户点了终止）/ `finished`（本次任务已 `end`），任务结束或未建空间时 `space none`、且不带 `tabs` 段。只是观测字段，拒绝仍走原守卫。
   - **快照作用域 ref**：每批 `eN` 只属于产出它的那次 `browser_snapshot`（`N` 单调递增不重号）；再拍快照、或 `browser_eval` 之后，上一批一律作废。`browser_act` / `browser_upload` 用到旧 ref 时按情况拒绝：元素被页面移除 → `stale_ref: eN 元素已脱离文档…`；上一批 / eval 之后 → `stale_ref: eN 来自旧快照…`；从未发过号或页面已导航 → `unknown_ref: eN…`。不再出现旧 ref 撞上新号、静默点到别处元素的情况（比 ego 的「跨快照保号、仅 cdp/脱离后失效」更严，理由见契约文档）。
   - **`finish({ keep })`**：`browser_task action=end` 新增 `keep?: number[]`（0 起标签下标，同 `browser_tabs`）。省略或 `[]` → 壳执行 `POST /control/space?op=close&id=N`：关闭任务空间里的标签并把该空间从 `spaces.json` 移除（**永不删最后一个空间**，别的空间没标签时先补开新标签页保窗）；`keep` 非空 → 只关不在 `keep` 里的任务标签，保留的标签和空间留在浏览器交给用户（`space.closed=false`）；下标越界直接报 `keep index N out of range`，标签与空间都不动、任务仍进行中；用户接管 / 终止时 `end` 仍被守卫拒绝（不会在用户手里关标签）。只动本任务自己开的标签，不碰用户空间。
@@ -81,7 +87,7 @@ RMB 浏览器 = **CEF 158 外壳 `rmb-shell`** + **MCP 驱动层 `rust-mcp-brows
 
 > **无广告 · 无捆绑推荐 · 默认本地**：没有广告位、没有捆绑推荐、没有账号绑定；书签、空间、历史记录、密码库默认只存在你自己的电脑上。**唯一会把数据发到本机之外的出口**是你在「账号备份」里主动点击「发送到我的邮箱」时——备份 CSV 会经自建邮件中继 `rmb-mail` 发到你已验证的邮箱；「一键导出到本地」、导入、浏览都不经过它。
 
-1. **安装**：打开下载页 `https://rmb.supay.tech/rmb/`，或直接双击 `RMB-Browser-Setup-0.7.21.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。安装包已包含外壳 `rmb-shell.exe`、MCP 服务端 `rust-mcp-browser.exe`（与外壳同目录）和离线 `ocr/`，安装时自动运行 `rmb-shell.exe --write-mcp-config` 尝试把 `rmb-browser` 写入 `%USERPROFILE%\.workbuddy\mcp.json`（检测到 WorkBuddy 时）。旧版本在应用内点「是」升级（或点工具栏最右「检查更新」/ 标签栏 `▾` 菜单 → `⟳ 检查更新…`），书签 / 空间 / 历史 / 密码都保留；**升级前请先完全退出 WorkBuddy 等 AI 工具**（MCP 进程由 AI 工具拉起）。首次双击若弹出「Windows 已保护你的电脑」（SmartScreen 拦截未签名程序），点「更多信息」→「仍要运行」即可；从浏览器下载若提示不常见，在下载列表里选「保留」。
+1. **安装**：打开下载页 `https://rmb.supay.tech/rmb/`，或直接双击 `RMB-Browser-Setup-0.7.22.exe`，下一步 → 完成。每用户安装、不需要管理员权限；桌面和开始菜单会出现 RMB Browser。安装包已包含外壳 `rmb-shell.exe`、MCP 服务端 `rust-mcp-browser.exe`（与外壳同目录）和离线 `ocr/`，安装时自动运行 `rmb-shell.exe --write-mcp-config` 尝试把 `rmb-browser` 写入 `%USERPROFILE%\.workbuddy\mcp.json`（检测到 WorkBuddy 时）。旧版本在应用内点「是」升级（或点工具栏最右「检查更新」/ 标签栏 `▾` 菜单 → `⟳ 检查更新…`），书签 / 空间 / 历史 / 密码都保留；**升级前请先完全退出 WorkBuddy 等 AI 工具**（MCP 进程由 AI 工具拉起）。首次双击若弹出「Windows 已保护你的电脑」（SmartScreen 拦截未签名程序），点「更多信息」→「仍要运行」即可；从浏览器下载若提示不常见，在下载列表里选「保留」。
 2. **接入 WorkBuddy**：完全退出并重新启动 WorkBuddy → 打开「连接器」→「自定义连接器」→ 在 `rmb-browser` 旁点「信任」即可。安装器通常已写好 `%USERPROFILE%\.workbuddy\mcp.json` 里的 `"rmb-browser": {"command": "…\\rust-mcp-browser.exe"}`；若列表里没有 `rmb-browser`，在安装目录（`%LOCALAPPDATA%\Programs\RMB Browser`）运行 `rmb-shell.exe --write-mcp-config` 后重启 AI 工具（见下方「接入 MCP 客户端」）。
 3. **自动导入收藏和账号密码（内置，0.3.0 起）**：装好第一次打开 RMB 浏览器时，会自动在本机读取 Edge / Chrome / 360 极速 / 360 安全 / 夸克 / QQ / Brave / Vivaldi / Chromium / Opera 的收藏夹和已保存密码：收藏夹按来源浏览器名归到独立文件夹（如 `360极速浏览器`）出现在书签栏（Edge 的仍按原目录结构同步为 `360收藏夹` / `观客来` 等），密码进加密密码库。也可以手动触发：① 点书签栏 `✎ 管理收藏夹` → 窗口顶部 `⇣ 导入其它浏览器`；② 点工具栏 `🔑` 打开密码库 → 顶部 `导入`；③ 在 WorkBuddy 里直接让 AI 调 `browser_import`。全程只在本机完成、不上传。Edge / Chrome 的 `v20`（App-Bound）加密密码第三方无法离线解密，导入报告会提示数量——在浏览器「设置 → 密码 → 导出密码」存成 CSV 放进下载目录（`%USERPROFILE%\Downloads`）后再点一次导入即可自动读入。
 4. **账号备份（0.4.0 起，邮箱验证 + 一键导出本地）**：点工具栏 `🔑` 打开密码库 → 表头 `Backup`（或点书签栏 `✎ 管理收藏夹` → 表头 `备份账号`）打开「账号备份 · 邮箱 / 本地导出」窗口。窗口顶部列出可备份条目（`文件夹 · 标题 · 账号 · ••••••`，不显示明文密码）。① **验证邮箱**：填邮箱 → `发送验证码` → 填 6 位验证码 → `验证邮箱`（验证后 30 天内有效；未验证不能发邮件）；② **导出**：`发送到我的邮箱` 把备份 CSV 作为附件发到已验证邮箱；`一键导出到本地` 把同一份 CSV 写进下载文件夹（同名不覆盖，自动加 `-2`、`-3`…），可直接用 Excel / WPS 打开；③ **会员方案**：`¥1 / 年`、`¥9.9 / 终身（推荐）` 均为一次性付费、不自动续费；内测期间免费，点一下只记下选择，不扣款，全部功能照常可用。
@@ -276,7 +282,7 @@ cargo build --release
 
 服务走 stdio（`rmcp`，MCP 协议 2025-11-25），stdout 只输出 JSON-RPC，日志全部走 stderr。回退的 Edge/Chrome 可设 `RMB_HEADLESS=1` 走无头（`rmb-shell` 始终可见）。
 
-**WorkBuddy 的入口**是「连接器 → 自定义连接器」：0.7.21 安装器会自动在 `%USERPROFILE%\.workbuddy\mcp.json` 的 `mcpServers` 里写入 `"rmb-browser": { "command": "C:\\…\\Programs\\RMB Browser\\rust-mcp-browser.exe" }`（保留其它条目；没有 `.workbuddy` 时跳过并打印 `WorkBuddy not found; skip`）。手动/修复可在安装目录运行 `rmb-shell.exe --write-mcp-config`（加 `--force` 可在没有 `.workbuddy` 时创建目录）；坏 JSON 不会覆盖，会报错退出非 0。重启 WorkBuddy 后在「连接器 → 自定义连接器」里给 `rmb-browser` 点「信任」，接下来就可以直接让 AI 操作 RMB 浏览器（导入书签 / 密码、填表、截图等）。
+**WorkBuddy 的入口**是「连接器 → 自定义连接器」：0.7.21 起安装器会自动在 `%USERPROFILE%\.workbuddy\mcp.json` 的 `mcpServers` 里写入 `"rmb-browser": { "command": "C:\\…\\Programs\\RMB Browser\\rust-mcp-browser.exe" }`（保留其它条目；没有 `.workbuddy` 时跳过并打印 `WorkBuddy not found; skip`）。手动/修复可在安装目录运行 `rmb-shell.exe --write-mcp-config`（加 `--force` 可在没有 `.workbuddy` 时创建目录）；坏 JSON 不会覆盖，会报错退出非 0。重启 WorkBuddy 后在「连接器 → 自定义连接器」里给 `rmb-browser` 点「信任」，接下来就可以直接让 AI 操作 RMB 浏览器（导入书签 / 密码、填表、截图等）。
 
 ## 冒烟测试
 

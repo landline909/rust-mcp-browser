@@ -151,6 +151,5 @@ python tests/task_semantics.py \
 
 ## 6. 未做 / 后续
 
-- 生产安装目录（`%LOCALAPPDATA%\Programs\RMB Browser`）的 0.7.20/0.7.21 二进制**未替换**；本次只在仓库构建产物上验证（`target/x86_64-pc-windows-msvc/release/rust-mcp-browser.exe`、`tools/cef-probe/target/x86_64-pc-windows-msvc/release/rmb-shell.exe`）。
-- 版本号、`update.json`、安装包未动；改动未 push。
+- 已随 `0.7.22` 发布（2026-12-27）：生产安装目录（`%LOCALAPPDATA%\Programs\RMB Browser`）已覆盖安装 0.7.22，0.7.22 包含 `0.7.21+` 任务语义代码；版本号、`update.json`、安装包随 0.7.22 同步，仓库提交与推送见交接说明。
 - 未覆盖：多任务并行（同时跟踪两个任务空间）；无 `start` 直接 `end` 的专门用例；`state` 在 `browser_screenshot` / `browser_ocr` 等其余工具上的附加以外的统一化（本次只加在任务/标签/页面读写这 5 个高频工具）。

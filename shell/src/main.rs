@@ -62,11 +62,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTT
 #[cfg(windows)]
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
-use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, SetWindowRgn};
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowLongPtrW, GetCursorPos, GetWindowPlacement, GetWindowRect,
-    IsZoomed, MessageBoxW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetCursorPos,
+    GetWindowPlacement, GetWindowRect, IsZoomed, MessageBoxW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow,
     GWL_EXSTYLE, HWND_TOPMOST, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
     MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPLACEMENT,
@@ -561,7 +562,9 @@ fn restore_and_drag() {
             let max_w = (rc.right - rc.left).max(1);
             let ratio = ((pt.x - rc.left) as f32 / max_w as f32).clamp(0.0, 1.0);
             let new_x = pt.x - (nw as f32 * ratio).round() as i32;
-            let strip_off = (16.0 * pill::dpi_scale()).round() as i32;
+            let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+            let dpi_scale = if dpi > 0 { dpi as f32 / 96.0 } else { pill::dpi_scale() };
+            let strip_off = (16.0 * dpi_scale).round() as i32;
             let new_y = (pt.y - strip_off).max(rc.top + 4);
             ShowWindow(hwnd, SW_RESTORE);
             SetWindowPos(
@@ -986,16 +989,86 @@ fn refresh_hover_now() {
     apply_hover(x, y, pressed, true);
 }
 
-/// Cursor position in DIP screen coordinates (matches CEF View::bounds_in_screen()).
+/// Pure part of the physical-screen -> CEF screen mapping (kept separate so it can be tested
+/// without a live window).
+///
+/// `cef_origin` / `cef_width` come from CEF's own layout (`View::bounds_in_screen()` of the
+/// full-width tab bar); `client_origin` / `client_width` are the real Win32 client rect in
+/// physical pixels. When the monitor DPI changes after launch (RDP reconnect, resolution /
+/// scale switch) the cached task-bar DPI can disagree with CEF's logical layout (e.g. 1.5x vs
+/// 1.0x): dividing by the stale scale shifted every hit test and made the tab-bar drag strip
+/// unreachable. Measuring the live width ratio keeps both spaces aligned.
+fn map_screen_point_to_cef(
+    cef_origin: (i32, i32),
+    cef_width: i32,
+    client_origin: (i32, i32),
+    client_width: i32,
+    px: i32,
+    py: i32,
+) -> Option<(i32, i32)> {
+    if cef_width <= 0 || client_width <= 0 {
+        return None;
+    }
+    let scale = cef_width as f32 / client_width as f32;
+    Some((
+        cef_origin.0 + ((px - client_origin.0) as f32 * scale).round() as i32,
+        cef_origin.1 + ((py - client_origin.1) as f32 * scale).round() as i32,
+    ))
+}
+
+/// Convert a physical `GetCursorPos` screen point into CEF's screen coordinate space
+/// (`View::bounds_in_screen()` / `ConvertPointFromScreen`). Falls back to the cached DPI scale
+/// outside the UI thread or before the UI exists.
+#[cfg(windows)]
+fn physical_screen_to_cef(px: i32, py: i32) -> (i32, i32) {
+    let mapped = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let hwnd = MAIN_WINDOW_HWND.load(Ordering::Relaxed);
+        if hwnd == 0 {
+            return None;
+        }
+        let mut origin = POINT::default();
+        let mut rc = RECT::default();
+        unsafe {
+            if ClientToScreen(hwnd as _, &mut origin) == 0 {
+                return None;
+            }
+            if GetClientRect(hwnd as _, &mut rc) == 0 {
+                return None;
+            }
+        }
+        let tb = View::from(&ui.tab_bar).bounds_in_screen();
+        map_screen_point_to_cef(
+            (tb.x, tb.y),
+            tb.width,
+            (origin.x, origin.y),
+            rc.right - rc.left,
+            px,
+            py,
+        )
+    });
+    mapped.unwrap_or_else(|| {
+        let scale = pill::dpi_scale();
+        (
+            (px as f32 / scale).round() as i32,
+            (py as f32 / scale).round() as i32,
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn physical_screen_to_cef(px: i32, py: i32) -> (i32, i32) {
+    let scale = pill::dpi_scale();
+    ((px as f32 / scale).round() as i32, (py as f32 / scale).round() as i32)
+}
+
+/// Cursor position in CEF screen coordinates (matches CEF View::bounds_in_screen()).
 fn cursor_dip() -> (i32, i32) {
     let mut pt = POINT::default();
     unsafe {
         if GetCursorPos(&mut pt) != 0 {
-            let scale = pill::dpi_scale();
-            return (
-                (pt.x as f32 / scale).round() as i32,
-                (pt.y as f32 / scale).round() as i32,
-            );
+            return physical_screen_to_cef(pt.x, pt.y);
         }
     }
     (-100_000, -100_000)
@@ -1013,8 +1086,11 @@ wrap_task! {
     }
     impl Task {
         fn execute(&self) {
+            // `self.x/self.y` are physical screen pixels from GetCursorPos; CEF views and
+            // `bounds_in_screen()` live in the window's logical space, so translate here on the
+            // UI thread against the live layout (never the cached task-bar DPI).
             let (x, y) = if self.inside != 0 {
-                (self.x, self.y)
+                physical_screen_to_cef(self.x, self.y)
             } else {
                 (-100_000, -100_000)
             };
@@ -1077,11 +1153,10 @@ fn start_hover_poller() {
                     if fg_match {
                         let mut pt = POINT::default();
                         if GetCursorPos(&mut pt) != 0 {
-                            let scale = pill::dpi_scale();
-                            let x = (pt.x as f32 / scale).round() as i32;
-                            let y = (pt.y as f32 / scale).round() as i32;
+                            // Physical pixels: RmbHoverTask::execute maps them into CEF's
+                            // logical screen space on the UI thread against the live layout.
                             let pressed = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
-                            cur = (1, x, y, pressed, force, main_fg);
+                            cur = (1, pt.x, pt.y, pressed, force, main_fg);
                         }
                     }
                 }
@@ -12969,6 +13044,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_point_maps_to_live_cef_space() {
+        // Same scale on both sides (normal 96 DPI): identity apart from the window origin.
+        assert_eq!(
+            map_screen_point_to_cef((120, 100), 1280, (120, 100), 1280, 1100, 118),
+            Some((1100, 118))
+        );
+        // Stale cached DPI 1.5x vs CEF layout 1.0x: cursor physical 1000 must stay 1000 in CEF
+        // space (not be divided to 667 and miss the drag strip 914..1104).
+        assert_eq!(
+            map_screen_point_to_cef((0, 0), 1280, (0, 0), 1280, 1000, 20),
+            Some((1000, 20))
+        );
+        // CEF logical layout narrower than the physical client (853 logical over 1280 px).
+        let (x, y) = map_screen_point_to_cef((0, 0), 853, (0, 0), 1280, 1000, 20).unwrap();
+        assert!((x - 667).abs() <= 1 && y == 13);
+        assert_eq!(map_screen_point_to_cef((0, 0), 0, (0, 0), 1280, 1, 1), None);
+        assert_eq!(map_screen_point_to_cef((0, 0), 1280, (0, 0), 0, 1, 1), None);
+    }
 
     #[test]
     fn local_addresses_stay_on_http() {
