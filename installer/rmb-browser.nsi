@@ -1,10 +1,10 @@
 ; ---------------------------------------------------------------------------
-; RMB Browser installer (NSIS 3.x, Unicode, per-user, no admin required)
+; RMBrowser installer (NSIS 3.x, Unicode, per-user, no admin required)
 ;
 ; Build:
 ;   makensis.exe /DPAYLOAD_DIR=<staged payload dir> /DOUT_FILE=<setup.exe> rmb-browser.nsi
 ;
-; Installs to %LOCALAPPDATA%\Programs\RMB Browser (writable, so the browser
+; Installs to %LOCALAPPDATA%\Programs\RMBrowser (writable, so the browser
 ; profile lives in <install dir>\rmb-shell-data without elevation).
 ; Creates Desktop + Start Menu shortcuts and a per-user uninstall entry.
 ; ---------------------------------------------------------------------------
@@ -16,11 +16,11 @@ RequestExecutionLevel user
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 
-!define APP_NAME      "RMB Browser"
+!define APP_NAME      "RMBrowser"
 !define APP_ID        "RMBBrowser"
 !define APP_EXE       "rmb-shell.exe"
 !define MCP_EXE       "rust-mcp-browser.exe"
-!define APP_VER       "0.7.25"
+!define APP_VER       "0.7.26"
 !define APP_PUBLISHER "RMB"
 !define APP_URL       "https://www.bing.com/"
 !define APP_ARGS      "--url=${APP_URL} --disable-gpu"
@@ -29,7 +29,7 @@ RequestExecutionLevel user
   !define PAYLOAD_DIR "payload"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "RMB-Browser-Setup-${APP_VER}.exe"
+  !define OUT_FILE "RMBrowser-Setup-${APP_VER}.exe"
 !endif
 
 !define ICON_FILE "..\shell\icon\rmb.ico"
@@ -37,7 +37,7 @@ RequestExecutionLevel user
 Name "${APP_NAME} ${APP_VER}"
 Caption "${APP_NAME} 安装程序"
 OutFile "${OUT_FILE}"
-InstallDir "$LOCALAPPDATA\Programs\RMB Browser"
+InstallDir "$LOCALAPPDATA\Programs\RMBrowser"
 InstallDirRegKey HKCU "Software\${APP_ID}" "InstallDir"
 BrandingText "${APP_NAME} ${APP_VER}"
 
@@ -45,7 +45,7 @@ BrandingText "${APP_NAME} ${APP_VER}"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
-VIProductVersion "0.7.25.0"
+VIProductVersion "0.7.26.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VER}"
@@ -57,7 +57,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "${APP_PUBLISHER}"
 !define MUI_UNICON "${ICON_FILE}"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "安装 ${APP_NAME} ${APP_VER}"
-!define MUI_WELCOMEPAGE_TEXT "这是一个自带 Chromium 内核的桌面浏览器：$\r$\n$\r$\n· 左上角按钮一键切换 正常 / 无痕浏览$\r$\n· 历史记录 + 搜索面板（Ctrl+Shift+A）$\r$\n· 多空间（Space）+ 360 风格收藏夹$\r$\n$\r$\n装到当前用户目录，不需要管理员权限。$\r$\n点击「下一步」继续。"
+!define MUI_WELCOMEPAGE_TEXT "这是一个自带 Chromium 内核的桌面浏览器：$\r$\n$\r$\n· 接上你的 AI（WorkBuddy / Claude Code / Codex 等 MCP 客户端）操作网页，底部任务条随时接管 / 终止$\r$\n· 无广告、无捆绑推荐、默认本地：不注册、不登录、不统计$\r$\n· 多空间（每个 AI 任务独立空间）+ 收藏夹 + 加密密码库 + 离线 OCR$\r$\n$\r$\n装到当前用户目录，不需要管理员权限。$\r$\n点击「下一步」继续。"
 !define MUI_FINISHPAGE_TITLE "${APP_NAME} 已安装完成"
 !define MUI_FINISHPAGE_TEXT "${APP_NAME} 已装好，桌面和开始菜单都有快捷方式。$\r$\n本安装包已包含 AI 连接器 rmb-browser（含 ${MCP_EXE} 与离线 OCR），并已尝试写入 WorkBuddy 配置（检测到 WorkBuddy 时）。$\r$\n要让 AI 用上它，请按顺序做 3 步：$\r$\n1. 完全退出并重新打开 WorkBuddy、Claude Code、Cursor、Codex、Windsurf、Cline、Cherry Studio 等（升级前也请先完全退出这些 AI 工具）$\r$\n2. 打开「连接器」→ 右上角「自定义连接器」$\r$\n3. 找到 rmb-browser，点「信任」$\r$\n若没看到 rmb-browser：在安装目录运行 rmb-shell.exe --write-mcp-config 后重启 AI 工具。"
 !define MUI_FINISHPAGE_LINK "访问 Bing"
@@ -81,9 +81,16 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "${APP_PUBLISHER}"
 
 Function .onInit
   ; Default UI language follows the system; SimpChinese is first in the table.
+  ; Brand unification (0.7.26): older builds installed to "...\Programs\RMB Browser".
+  ; If the saved InstallDir still points at that legacy folder, ignore it and install
+  ; into the unified "...\Programs\RMBrowser" directory so the old name disappears.
+  ReadRegStr $0 HKCU "Software\${APP_ID}" "InstallDir"
+  StrCmp $0 "$LOCALAPPDATA\Programs\RMB Browser" 0 legacy_dir_done
+    StrCpy $INSTDIR "$LOCALAPPDATA\Programs\RMBrowser"
+  legacy_dir_done:
 FunctionEnd
 
-Section "RMB Browser（必需）" SEC_MAIN
+Section "RMBrowser（必需）" SEC_MAIN
   SectionIn RO
   ; Upgrade in place: stop a running copy first, otherwise rmb-shell.exe / libcef.dll are locked.
   ; IMPORTANT: never pass /T here. When the running browser launched this installer (in-app
@@ -151,7 +158,7 @@ Section "RMB Browser（必需）" SEC_MAIN
 
   ; Default-browser registration (same layout as Edge/Chrome): Capabilities + RegisteredApplications
   ; + a ProgID for http/https/.htm/.html. Windows 10/11 does not allow silent default changes, so
-  ; the user confirms once in Settings > Default apps (设置 → 默认应用 → RMB Browser).
+  ; the user confirms once in Settings > Default apps (设置 → 默认应用 → RMBrowser).
   WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}" "" "${APP_NAME}"
   WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}\Capabilities" "ApplicationName" "${APP_NAME}"
   WriteRegStr HKCU "Software\Clients\StartMenuInternet\${APP_ID}\Capabilities" "ApplicationDescription" "内置 Chromium 内核的轻量桌面浏览器"
@@ -173,6 +180,33 @@ Section "RMB Browser（必需）" SEC_MAIN
   ; finish page tells the user how to re-run rmb-shell.exe --write-mcp-config manually.
   nsExec::ExecToLog `"$INSTDIR\${APP_EXE}" --write-mcp-config`
   Pop $0
+
+  ; Brand unification cleanup (0.7.26): drop legacy "RMB Browser" shortcuts and migrate the
+  ; old install folder to the unified name. The user profile lives inside the install dir
+  ; (<install>\rmb-shell-data: bookmarks, spaces, history, password vault), so it is MOVED
+  ; into the new folder first; if that is not possible the old folder is left untouched.
+  Delete "$DESKTOP\RMB Browser.lnk"
+  Delete "$SMPROGRAMS\RMB Browser.lnk"
+  Delete "$SMPROGRAMS\RMB Browser\RMB Browser.lnk"
+  Delete "$SMPROGRAMS\RMB Browser\卸载 RMB Browser.lnk"
+  RMDir "$SMPROGRAMS\RMB Browser"
+  IfFileExists "$LOCALAPPDATA\Programs\RMB Browser\*.*" 0 legacy_dir_clean
+  StrCmp "$LOCALAPPDATA\Programs\RMB Browser" "$INSTDIR" legacy_dir_clean
+  ; If the installer itself runs from the legacy folder, leave it alone.
+  StrCmp "$EXEDIR" "$LOCALAPPDATA\Programs\RMB Browser" legacy_dir_clean
+  IfFileExists "$LOCALAPPDATA\Programs\RMB Browser\rmb-shell-data\*.*" 0 legacy_no_profile
+    IfFileExists "$INSTDIR\rmb-shell-data\*.*" legacy_keep_old
+    Rename "$LOCALAPPDATA\Programs\RMB Browser\rmb-shell-data" "$INSTDIR\rmb-shell-data"
+    IfFileExists "$LOCALAPPDATA\Programs\RMB Browser\rmb-shell-data\*.*" legacy_keep_old
+  legacy_no_profile:
+  ; Move a possibly-running legacy MCP exe out of the way so the rest of the folder can go.
+  Delete "$LOCALAPPDATA\Programs\RMB Browser\${MCP_EXE}.old"
+  Rename "$LOCALAPPDATA\Programs\RMB Browser\${MCP_EXE}" "$LOCALAPPDATA\Programs\RMB Browser\${MCP_EXE}.old"
+  RMDir /r "$LOCALAPPDATA\Programs\RMB Browser"
+  Goto legacy_dir_clean
+  legacy_keep_old:
+  DetailPrint "旧安装目录仍保留（内有用户数据或文件被占用）：$LOCALAPPDATA\Programs\RMB Browser"
+  legacy_dir_clean:
 SectionEnd
 
 Section "桌面快捷方式" SEC_DESKTOP
@@ -181,9 +215,13 @@ SectionEnd
 
 Section "Uninstall"
   Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$DESKTOP\RMB Browser.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
+  Delete "$SMPROGRAMS\RMB Browser\RMB Browser.lnk"
+  Delete "$SMPROGRAMS\RMB Browser\卸载 RMB Browser.lnk"
+  RMDir "$SMPROGRAMS\RMB Browser"
 
   ; Remove program files but keep nothing in the user profile.
   ; RMDir /r also removes rust-mcp-browser.exe, ocr/ and the CEF runtime.

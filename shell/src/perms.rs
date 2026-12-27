@@ -101,7 +101,7 @@ pub fn allow_permission(dir: &Path, origin: &str, mask: u32) -> bool {
     }
     let labels: Vec<&str> = unknown.iter().map(|b| perm_label(*b)).collect();
     let allow = crate::update_confirm(
-        "RMB Browser 网站权限",
+        "RMBrowser 网站权限",
         &format!(
             "{host} 想使用{}。\n\n允许吗？\n（选择会被记住）",
             labels.join("、")
@@ -148,7 +148,7 @@ pub fn allow_media(dir: &Path, origin: &str, requested: u32) -> u32 {
     }
     let labels: Vec<&str> = unknown.iter().map(|b| media_label(*b)).collect();
     let ok = crate::update_confirm(
-        "RMB Browser 网站权限",
+        "RMBrowser 网站权限",
         &format!("{host} 想使用{}。\n\n允许吗？\n（选择会被记住）", labels.join("、")),
     );
     {

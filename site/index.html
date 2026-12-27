@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RMB 浏览器 · 下载</title>
+<title>RM浏览器 · 下载</title>
 <link rel="icon" type="image/png" href="rmb-256.png">
-<meta name="description" content="RMB 浏览器：无广告、无捆绑推荐、默认本地的 Windows 桌面浏览器。支持多空间、收藏夹、密码库，可自动导入其它浏览器的收藏和密码。">
+<meta name="description" content="RM浏览器：无广告、无捆绑推荐、默认本地的 Windows 桌面浏览器。支持多空间、收藏夹、密码库，可自动导入其它浏览器的收藏和密码。">
 <style>
   :root {
     --ink: #1d2129;
@@ -136,7 +136,7 @@
 <div class="wrap">
   <header class="top">
     <img class="logo" src="rmb-256.png" width="34" height="34" alt="">
-    <div class="brand">RMB 浏览器</div>
+    <div class="brand">RM浏览器</div>
     <div class="spacer"></div>
     <a class="kf-link" href="#kf">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-8.5 8.4 8.7 8.7 0 0 1-3.7-.8L3 21l1.9-5.4a8.2 8.2 0 0 1-.9-3.7A8.4 8.4 0 0 1 12.5 3 8.4 8.4 0 0 1 21 11.5z"/></svg>
@@ -146,9 +146,9 @@
   </header>
 
   <div class="hero">
-    <h1><span>RMB 浏览器</span></h1>
-    <p class="lead">带独立内核的 Windows 桌面浏览器。没有广告位，没有捆绑推荐，书签、空间、历史、密码默认只存在你自己的电脑上。</p>
-    <p class="points"><b>多空间</b><span class="dot">·</span><b>收藏夹管理</b><span class="dot">·</span><b>加密密码库与自动填充</b><span class="dot">·</span><b>从其它浏览器导入收藏和密码</b></p>
+    <h1><span>RM浏览器</span></h1>
+    <p class="lead">能交给 AI 干活、但方向盘一直在你手里的 Windows 桌面浏览器。无广告、无捆绑推荐、默认本地：不注册、不登录、不统计，书签、空间、历史、密码只存在你自己的电脑上。</p>
+    <p class="points"><b>AI 接管与终止</b><span class="dot">·</span><b>接你已有的 AI</b><span class="dot">·</span><b>每个任务独立空间</b><span class="dot">·</span><b>离线 OCR</b><span class="dot">·</span><b>开源可查</b></p>
 
     <div class="dl">
       <a class="btn" id="dl-btn" aria-disabled="true" href="#">
@@ -161,17 +161,48 @@
   </div>
 
   <section>
+    <h2>几个重点</h2>
+    <div class="grid">
+      <div class="card">
+        <div class="n">A</div>
+        <h3>叫得停：方向盘在你手里</h3>
+        <p>底部任务条常驻四态——接管、终止、交还、恢复。AI 在页面上操作时点「接管」，页面立刻回到你手里，AI 后续指令一律被拒绝；点「终止任务」随时叫停。</p>
+      </div>
+      <div class="card">
+        <div class="n">B</div>
+        <h3>接你已有的 AI，不卖会员</h3>
+        <p>不自带大模型、不收模型费：WorkBuddy、Claude Code、Codex 等任何 MCP 客户端接上就能用，15 个工具负责打开、快照、点击、填表、截图、取字。</p>
+      </div>
+      <div class="card">
+        <div class="n">C</div>
+        <h3>不注册、不统计、默认本地</h3>
+        <p>没有账号体系、没有埋点遥测，启动不自动导入其它浏览器数据、不自动联网检查更新；书签、空间、历史、密码只写本机，免管理员权限、不装服务、不开机自启。</p>
+      </div>
+      <div class="card">
+        <div class="n">D</div>
+        <h3>每个 AI 任务一个独立空间</h3>
+        <p>独立 Cookie 与缓存，AI 的活在自己的空间里跑，不碰你正在用的空间；离线 OCR 随包带，断网也能从图片里取字。</p>
+      </div>
+      <div class="card">
+        <div class="n">E</div>
+        <h3>开放可查，数据说得清</h3>
+        <p>AGPL-3.0 源码公开；调试口、控制口只绑 127.0.0.1，AI 走本地 stdio 接入；账号备份在本机加密后再经中转转发，服务器只转发、不保存不备份。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
     <h2>装好之后</h2>
     <div class="grid">
       <div class="card">
         <div class="n">1</div>
         <h3>运行安装包</h3>
-        <p>双击下载好的 <code>RMB-Browser-Setup</code> 安装包，下一步 → 完成。桌面和开始菜单会出现 RMB Browser。</p>
+        <p>双击下载好的 <code>RMBrowser-Setup</code> 安装包，下一步 → 完成。桌面和开始菜单会出现 RMBrowser。</p>
       </div>
       <div class="card">
         <div class="n">2</div>
         <h3>第一次打开</h3>
-        <p>浏览器会在本机读取 Edge / Chrome / 360 / 夸克等浏览器的收藏夹和已保存密码，归到单独的文件夹里，不上传。</p>
+        <p>不会自动导入其它浏览器的数据：需要时在书签管理里点「导入其它浏览器」、在密码库里点「导入」，只在本机读取 Edge / Chrome / 360 / 夸克等浏览器的收藏与密码，不上传。</p>
       </div>
       <div class="card">
         <div class="n">3</div>
@@ -184,10 +215,10 @@
   <section>
     <h2>升级</h2>
     <div class="wide">
-      <p>浏览器每次启动后会自动检查新版本，有更新时弹窗提示。点「是」就下载安装包并打开安装程序，覆盖安装到原目录，书签、空间、历史、密码都会保留。</p>
+      <p>点工具栏最右端的 <code>检查更新</code> 按钮，或点标签栏 <code>+</code> 右侧的 <code>▾</code> → <code>⟳ 检查更新…</code>（空间总览页顶栏和设置窗口里也有 <code>检查更新</code>），有新版时按提示下载安装包并打开安装程序，覆盖安装即可，书签、空间、历史、密码都会保留。</p>
       <ul>
-        <li>想手动检查：点工具栏最右端的 <code>检查更新</code> 按钮，或点标签栏 <code>+</code> 右侧的 <code>▾</code> → <code>⟳ 检查更新…</code>（空间总览页顶栏和设置窗口里也有 <code>检查更新</code>）</li>
-        <li>已装旧版可以直接装新版覆盖，不用先卸载</li>
+        <li>已装旧版可以直接装新版覆盖，不用先卸载；升级时 AI 工具开着也不用先退出</li>
+        <li>账号备份默认在本机加密后再发送，服务器只做加密转发，不保存、不备份账号密码</li>
       </ul>
     </div>
   </section>
@@ -205,7 +236,7 @@
     </div>
   </section>
 
-  <footer>RMB 浏览器 · 无广告 · 无捆绑推荐 · 默认本地 · <a href="kf.html">在线客服</a></footer>
+  <footer>RM浏览器 · 无广告 · 无捆绑推荐 · 默认本地 · <a href="kf.html">在线客服</a></footer>
 </div>
 
 <script>

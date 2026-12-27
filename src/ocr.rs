@@ -36,7 +36,7 @@ fn exe_in_ocr_dir(dir: &Path) -> Option<PathBuf> {
 /// Where is the offline OCR engine? Checked in order:
 /// 1. `RMB_OCR_ENGINE` (full path to RapidOCR-json.exe, or the folder holding it)
 /// 2. `ocr/` next to the MCP executable, or in one of its parent folders (dev tree)
-/// 3. `%LOCALAPPDATA%\Programs\RMB Browser\ocr` (the installed RMB Browser)
+/// 3. `%LOCALAPPDATA%\Programs\RMBrowser\ocr` (the installed RMBrowser)
 /// 4. `ocr/` in the current working directory or the build-time repo folder
 pub fn engine_path() -> Option<PathBuf> {
     if let Ok(v) = std::env::var("RMB_OCR_ENGINE") {
@@ -66,7 +66,7 @@ pub fn engine_path() -> Option<PathBuf> {
         }
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        roots.push(PathBuf::from(local).join("Programs").join("RMB Browser"));
+        roots.push(PathBuf::from(local).join("Programs").join("RMBrowser"));
     }
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd);
@@ -102,8 +102,8 @@ pub fn recognize(image: &[u8], timeout: Duration) -> Result<Value> {
     let exe = engine_path().ok_or_else(|| {
         anyhow!(
             "offline OCR engine not found (looked for ocr/RapidOCR-json.exe next to the app, in \
-             %LOCALAPPDATA%\\Programs\\RMB Browser and via RMB_OCR_ENGINE). Install or repair \
-             RMB Browser to restore the OCR files."
+             %LOCALAPPDATA%\\Programs\\RMBrowser and via RMB_OCR_ENGINE). Install or repair \
+             RMBrowser to restore the OCR files."
         )
     })?;
     let exe_dir = exe.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();

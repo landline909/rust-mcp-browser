@@ -2,7 +2,7 @@
 
 > 草案，正式合并外部贡献前由维护者确认；**不构成法律意见**。
 
-本项目（rust-mcp-browser / RMB Browser）采用 AGPL-3.0-or-later 与商业许可并行的双许可模式（见 [`COMMERCIAL-LICENSE.md`](COMMERCIAL-LICENSE.md)）。为保证项目持续能够双轨发布，外部贡献者须先签署本协议。
+本项目（rust-mcp-browser / RMBrowser）采用 AGPL-3.0-or-later 与商业许可并行的双许可模式（见 [`COMMERCIAL-LICENSE.md`](COMMERCIAL-LICENSE.md)）。为保证项目持续能够双轨发布，外部贡献者须先签署本协议。
 
 提交 Pull Request 即表示你同意：
 

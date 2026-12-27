@@ -2,7 +2,7 @@
 //!
 //! Manifest (`update.json`, served from the repo / CDN):
 //! ```json
-//! { "version": "0.5.0", "url": "https://…/RMB-Browser-Setup-0.5.0.exe", "notes": "…",
+//! { "version": "0.5.0", "url": "https://…/RMBrowser-Setup-0.5.0.exe", "notes": "…",
 //!   "page": "https://…/rmb/", "sha256": "…", "size": 132726830 }
 //! ```
 //! `page` (download guide), `sha256` and `size` are optional; older clients and manifests
@@ -181,7 +181,7 @@ pub fn fetch(url: &str) -> Result<String, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!("unsupported url: {url}"));
     }
-    let agent = wide("RMB Browser update check");
+    let agent = wide("RMBrowser update check");
     let target = wide(url);
     unsafe {
         let session = InternetOpenW(agent.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0);
@@ -263,7 +263,7 @@ pub fn download(url: &str, dest: &std::path::Path) -> Result<u64, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!("unsupported url: {url}"));
     }
-    let agent = wide("RMB Browser update download");
+    let agent = wide("RMBrowser update download");
     let target = wide(url);
     unsafe {
         let session = InternetOpenW(agent.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0);
@@ -364,9 +364,9 @@ mod tests {
         assert_eq!(m.sha256, "");
         assert_eq!(m.size, 0);
         let with_file =
-            parse_manifest(r#"{"version":"0.2.0","file":"Z:/AI工具推荐/RMB-Browser-Setup-0.2.0.exe"}"#)
+            parse_manifest(r#"{"version":"0.2.0","file":"Z:/AI工具推荐/RMBrowser-Setup-0.2.0.exe"}"#)
                 .unwrap();
-        assert_eq!(with_file.file, "Z:/AI工具推荐/RMB-Browser-Setup-0.2.0.exe");
+        assert_eq!(with_file.file, "Z:/AI工具推荐/RMBrowser-Setup-0.2.0.exe");
         let full = parse_manifest(
             r##"{"version":"0.5.0","url":"http://x/setup.exe","page":"http://x/rmb/",
                "sha256":"5D04CEAA7B6F270D94CF9F60FBEEDC2A7033C337F35A2D14BBF967EFB966ED52",

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Application icon for RMB Browser.
+"""Application icon for RMBrowser.
 
 Source of truth: `rmb-source.png` (1024x1024 RGBA, opaque rounded tile with
 transparent corners): blue tile, white bull, faint "RMB" lettering behind.

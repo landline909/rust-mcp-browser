@@ -313,11 +313,11 @@ pub fn control_block(step: Option<usize>) -> Option<anyhow::Error> {
 pub fn control_import(what: &str) -> Result<Value, String> {
     use std::io::{Read, Write};
     let Some(port) = control_port() else {
-        return Err("RMB browser control port is disabled (RMB_CONTROL_PORT=0)".to_string());
+        return Err("RMBrowser control port is disabled (RMB_CONTROL_PORT=0)".to_string());
     };
     let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500))
-        .map_err(|_| format!("RMB browser control port 127.0.0.1:{port} is not reachable — start RMB Browser first"))?;
+        .map_err(|_| format!("RMBrowser control port 127.0.0.1:{port} is not reachable — start RMBrowser first"))?;
     stream.set_read_timeout(Some(Duration::from_secs(25))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
     let req = format!(
@@ -1431,7 +1431,7 @@ fn is_rmb_shell_name(p: &Path) -> bool {
 
 /// Locate `rmb-shell.exe`: explicit `RMB_SHELL_PATH`, `RMB_BROWSER_PATH` when it names
 /// rmb-shell, the installed sibling (same folder as this MCP exe), then Cargo/dev build
-/// outputs and the installed RMB Browser. The sibling wins whenever it exists so an
+/// outputs and the installed RMBrowser. The sibling wins whenever it exists so an
 /// installed pair is never hijacked by a newer/older build elsewhere (0.7.21); fallback
 /// candidates still pick the newest file.
 fn find_rmb_shell() -> Option<PathBuf> {
@@ -1481,13 +1481,13 @@ fn resolve_rmb_shell(
             candidates.push(
                 PathBuf::from(&local)
                     .join("Programs")
-                    .join("RMB Browser")
+                    .join("RMBrowser")
                     .join("rmb-shell.exe"),
             );
         }
         for var in ["ProgramFiles", "ProgramFiles(x86)"] {
             if let Ok(pf) = std::env::var(var) {
-                candidates.push(PathBuf::from(&pf).join("RMB Browser").join("rmb-shell.exe"));
+                candidates.push(PathBuf::from(&pf).join("RMBrowser").join("rmb-shell.exe"));
             }
         }
     }

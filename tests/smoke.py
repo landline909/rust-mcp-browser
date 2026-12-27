@@ -2,7 +2,7 @@
 
 Usage: python tests/smoke.py [path-to-binary]
 Runs with an isolated temporary profile and never probes the user's default CDP port, so the
-user's running RMB Browser (9222/9223) is never touched. Cleans up the whole process tree
+user's running RMBrowser (9222/9223) is never touched. Cleans up the whole process tree
 (MCP server -> rmb-shell -> CEF helpers) and the temporary profile on both success and failure.
 """
 import json

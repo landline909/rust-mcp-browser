@@ -38,10 +38,10 @@ def banner():
     d = ImageDraw.Draw(im)
     f_title = ImageFont.truetype(F_BOLD, 20)
     f_sub = ImageFont.truetype(F_CN, 10)
-    d.text((w / 2, 172), "RMB Browser", font=f_title, fill=(255, 255, 255, 255), anchor="mm")
+    d.text((w / 2, 172), "RMBrowser", font=f_title, fill=(255, 255, 255, 255), anchor="mm")
     d.text((w / 2, 199), "无广告 · 无痕 · 多空间", font=f_sub, fill=(206, 208, 216, 255), anchor="mm")
     d.rectangle([w / 2 - 26, 222, w / 2 + 26, 224], fill=(255, 255, 255, 230))
-    d.text((w / 2, 246), "自研内核 · 默认本地", font=f_sub, fill=(158, 160, 170, 255), anchor="mm")
+    d.text((w / 2, 246), "无捆绑推荐 · 默认本地", font=f_sub, fill=(158, 160, 170, 255), anchor="mm")
     im.convert("RGB").save(os.path.join(HERE, "wizard-banner.bmp"))
 
 
@@ -51,10 +51,10 @@ def header():
     mark = Image.open(MARK).convert("RGBA").resize((40, 40), Image.LANCZOS)
     im.alpha_composite(mark, (7, (h - 40) // 2))
     d = ImageDraw.Draw(im)
-    f1 = ImageFont.truetype(F_BOLD, 15)
-    f2 = ImageFont.truetype(F_SEMI, 12)
-    d.text((54, 20), "RMB", font=f1, fill=(255, 255, 255, 255), anchor="lm")
-    d.text((54, 38), "Browser", font=f2, fill=(206, 208, 216, 255), anchor="lm")
+    f1 = ImageFont.truetype(F_BOLD, 14)
+    f2 = ImageFont.truetype(F_CN, 11)
+    d.text((54, 19), "RMBrowser", font=f1, fill=(255, 255, 255, 255), anchor="lm")
+    d.text((54, 38), "RM浏览器", font=f2, fill=(206, 208, 216, 255), anchor="lm")
     im.convert("RGB").save(os.path.join(HERE, "wizard-header.bmp"))
 
 

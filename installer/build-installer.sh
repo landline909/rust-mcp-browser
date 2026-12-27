@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the RMB Browser NSIS installer from a release build.
+# Build the RMBrowser NSIS installer from a release build.
 #
 # Prerequisites:
 #   - `cargo xwin build --release --target x86_64-pc-windows-msvc` output in $REL_DIR
@@ -18,7 +18,7 @@ REL_DIR="${REL_DIR:-D:/AI/workbuddy/tools/cef-probe/target/x86_64-pc-windows-msv
 MCP_REL_DIR="${MCP_REL_DIR:-$REL_DIR}"
 OUT_DIR="${OUT_DIR:-D:/AI/workbuddy/tools/rmb-setup}"
 PAYLOAD="${PAYLOAD_DIR:-D:/AI/workbuddy/tools/rmb-payload}"
-VER="0.7.25"
+VER="0.7.26"
 
 rm -rf "$PAYLOAD"; mkdir -p "$PAYLOAD/locales" "$OUT_DIR"
 for f in rmb-shell.exe libcef.dll chrome_elf.dll d3dcompiler_47.dll dxcompiler.dll \
@@ -61,6 +61,6 @@ export PATH="/d/AI/workbuddy/tools/msys64/mingw64/bin:$PATH"
 cd "$HERE"
 MSYS_NO_PATHCONV=1 makensis.exe -INPUTCHARSET UTF8 \
   "/DPAYLOAD_DIR=$(cygpath -w "$PAYLOAD")" \
-  "/DOUT_FILE=$(cygpath -w "$OUT_DIR/RMB-Browser-Setup-$VER.exe")" \
+  "/DOUT_FILE=$(cygpath -w "$OUT_DIR/RMBrowser-Setup-$VER.exe")" \
   rmb-browser.nsi
-ls -la "$OUT_DIR/RMB-Browser-Setup-$VER.exe"
+ls -la "$OUT_DIR/RMBrowser-Setup-$VER.exe"

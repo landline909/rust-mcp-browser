@@ -255,8 +255,8 @@ button.go svg{{width:16px;height:16px}}
 </style></head>
 <body>
 <div class="brand">
-  <img src="data:image/png;base64,{logo}" alt="RMB 浏览器">
-  <div class="name">RMB 浏览器</div>
+  <img src="data:image/png;base64,{logo}" alt="RM浏览器">
+  <div class="name">RM浏览器</div>
   <div class="sub">无广告 · 无捆绑推荐 · 默认本地</div>
 </div>
 <div class="searchwrap">
@@ -267,7 +267,7 @@ button.go svg{{width:16px;height:16px}}
   </form>
 </div>
 {cards_block}
-<div class="foot">RMB 浏览器 · 本地新标签页</div>
+<div class="foot">RM浏览器 · 本地新标签页</div>
 <script>
 (function(){{
   var PREFIX='{prefix}', ENGINE='{engine}';

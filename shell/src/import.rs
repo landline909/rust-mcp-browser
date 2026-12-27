@@ -401,7 +401,7 @@ fn scan_csv_dir(
         // Account-backup exports (0.4.0) live in Downloads too; never auto-merge them back into
         // the vault (would re-create deleted entries and duplicate keys when `site` != bookmark
         // host). To restore from one on purpose, rename it (e.g. `restore.csv`) first.
-        if name.starts_with("RMB账号密码备份-") {
+        if name.starts_with("RM浏览器账号密码备份-") {
             continue;
         }
         if !(lower.contains("password") || lower.contains("密码") || lower.contains("passwd")) {

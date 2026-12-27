@@ -8761,7 +8761,7 @@ fn handle_title_change(browser: &mut Browser, title: &str) -> bool {
             if ew.browser_id == browser_id {
                 if let Some(w) = ew.window.as_ref() {
                     let t = title.trim();
-                    let label = if t.is_empty() { "RMB Browser".to_string() } else { format!("{t} - RMB Browser") };
+                    let label = if t.is_empty() { "RMBrowser".to_string() } else { format!("{t} - RMBrowser") };
                     w.set_title(Some(&CefString::from(label.as_str())));
                 }
             }
@@ -9409,7 +9409,7 @@ fn vault_refresh_list() {
         ui.status.set_text(Some(&CefString::from(status.as_str())));
         if let Some(w) = ui.window.as_ref() {
             w.set_title(Some(&CefString::from(
-                format!("RMB 密码库 — {}", logins_label(total)).as_str(),
+                format!("RM浏览器 密码库 — {}", logins_label(total)).as_str(),
             )));
         }
     });
@@ -10200,7 +10200,7 @@ fn prompt_save_password(browser_id: i32, source: &str, username: &str, password:
             "保存 {host} 的登录密码？\n\n用户名：{user_shown}\n\n「是」保存\n「否」这次不保存\n「取消」从不保存此站"
         )
     };
-    let answer = update_confirm3("RMB Browser 保存密码", &text);
+    let answer = update_confirm3("RMBrowser 保存密码", &text);
     if answer == IDNO {
         return;
     }
@@ -10501,7 +10501,7 @@ wrap_window_delegate! {
                 }
             }
             crate::apply_window_icon(window);
-            window.set_title(Some(&CefString::from("RMB 密码库")));
+            window.set_title(Some(&CefString::from("RM浏览器 密码库")));
             ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             VAULT_UI.with(|cell| {
@@ -12485,7 +12485,7 @@ wrap_browser_process_handler! {
 }
 
 /// Chromium features that silently rewrite an `http://` navigation to `https://`
-/// (HTTPS-First Mode / HTTPS-Upgrades). RMB 浏览器 keeps the scheme the user (or the
+/// (HTTPS-First Mode / HTTPS-Upgrades). RM浏览器 keeps the scheme the user (or the
 /// site) asked for: intranet panels, NAS boxes, routers and plain-IP download entries
 /// often have no HTTPS listener at all, and upgrading them turns a working page into
 /// a 404 / certificate error. Disabled unconditionally, not only for local hosts.
@@ -12825,7 +12825,7 @@ wrap_task! {
             if self.latest.is_empty() {
                 let guide = download_guide_url("");
                 if update_confirm(
-                    "RMB Browser 更新",
+                    "RMBrowser 更新",
                     &format!("检查更新失败，连不上更新服务。\n\n打开下载页手动下载？\n{guide}"),
                 ) {
                     if open_new_tab(&guide).is_none() {
@@ -12834,7 +12834,7 @@ wrap_task! {
                 }
             } else {
                 update_message(
-                    "RMB Browser 更新",
+                    "RMBrowser 更新",
                     &format!("当前已是最新版本 v{APP_VERSION}（线上 v{}）。", self.latest),
                 );
                 rmb_log!("[rmb-update] manual check: up to date (latest={})", self.latest);
@@ -12943,7 +12943,7 @@ fn update_installer_name(version: &str, url: &str) -> String {
     if from_url.to_ascii_lowercase().ends_with(".exe") && from_url.len() < 80 {
         from_url.to_string()
     } else {
-        format!("RMB-Browser-Setup-{version}.exe")
+        format!("RMBrowser-Setup-{version}.exe")
     }
 }
 
@@ -12974,7 +12974,7 @@ fn update_apply(version: &str, file: &str, url: &str, page: &str, sha256: &str) 
                 let name = src
                     .file_name()
                     .map(|n| n.to_os_string())
-                    .unwrap_or_else(|| std::ffi::OsString::from(format!("RMB-Browser-Setup-{version}.exe")));
+                    .unwrap_or_else(|| std::ffi::OsString::from(format!("RMBrowser-Setup-{version}.exe")));
                 let dest = tmp_dir.join(name);
                 let copied = std::fs::copy(&src, &dest).is_ok();
                 if copied && !sha.is_empty() {
@@ -12982,7 +12982,7 @@ fn update_apply(version: &str, file: &str, url: &str, page: &str, sha256: &str) 
                         let _ = std::fs::remove_file(&dest);
                         rmb_log!("[rmb-update] sha256 mismatch (file): {e}");
                         update_message(
-                            "RMB Browser 更新",
+                            "RMBrowser 更新",
                             &format!("安装包校验没通过，已删除：{e}\n\n请从下载页重新下载：\n{guide_t}"),
                         );
                         post_open_guide(guide_t);
@@ -12993,7 +12993,7 @@ fn update_apply(version: &str, file: &str, url: &str, page: &str, sha256: &str) 
                 rmb_log!("[rmb-update] launch installer ok={ok} src={file_owned}");
                 if !ok {
                     update_message(
-                        "RMB Browser 更新",
+                        "RMBrowser 更新",
                         &format!("打不开安装程序。\n\n请从下载页重新下载：\n{guide_t}"),
                     );
                     post_open_guide(guide_t);
@@ -13021,7 +13021,7 @@ fn update_apply(version: &str, file: &str, url: &str, page: &str, sha256: &str) 
                             let _ = std::fs::remove_file(&dest);
                             rmb_log!("[rmb-update] sha256 mismatch: {e}");
                             update_message(
-                                "RMB Browser 更新",
+                                "RMBrowser 更新",
                                 &format!("安装包校验没通过，已删除：{e}\n\n请从下载页重新下载：\n{guide_t}"),
                             );
                             post_open_guide(guide_t);
@@ -13035,7 +13035,7 @@ fn update_apply(version: &str, file: &str, url: &str, page: &str, sha256: &str) 
                     );
                     if !ok {
                         update_message(
-                            "RMB Browser 更新",
+                            "RMBrowser 更新",
                             &format!(
                                 "安装包已下载，但打不开安装程序：\n{}\n\n请手动双击运行，或从下载页重新下载：\n{guide_t}",
                                 dest.display()
@@ -13047,7 +13047,7 @@ fn update_apply(version: &str, file: &str, url: &str, page: &str, sha256: &str) 
                 Err(e) => {
                     rmb_log!("[rmb-update] download failed: {e} url={url_owned}");
                     update_message(
-                        "RMB Browser 更新",
+                        "RMBrowser 更新",
                         &format!("下载安装包失败：{e}\n\n已给你打开下载页，也可以稍后重试：\n{guide_t}"),
                     );
                     post_open_guide(guide_t);
@@ -13055,7 +13055,7 @@ fn update_apply(version: &str, file: &str, url: &str, page: &str, sha256: &str) 
             }
         });
         update_message(
-            "RMB Browser 更新",
+            "RMBrowser 更新",
             &format!(
                 "正在下载 v{version} 安装包…\n\n下载完成后会自动打开安装程序，书签、空间、历史、密码都会保留。"
             ),
@@ -13093,7 +13093,7 @@ fn show_update_prompt(version: &str, notes: &str, url: &str, file: &str, page: &
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
     let wtext = wide(&text);
-    let wcap = wide("RMB Browser 更新");
+    let wcap = wide("RMBrowser 更新");
     let hwnd: windows_sys::Win32::Foundation::HWND = MAIN_WINDOW_HWND.load(Ordering::Relaxed) as _;
     let answer = unsafe {
         MessageBoxW(
@@ -13126,7 +13126,7 @@ fn spawn_update_check(manual: bool) {
     let urls = update_manifest_urls();
     if urls.is_empty() {
         if manual {
-            update_message("RMB Browser 更新", "没有配置更新地址，无法检查更新。");
+            update_message("RMBrowser 更新", "没有配置更新地址，无法检查更新。");
         }
         return;
     }
@@ -13715,15 +13715,15 @@ mod tests {
 
     #[test]
     fn installer_urls_are_recognized() {
-        assert!(is_installer_url("https://rmb.supay.tech/RMB-Browser-Setup-0.2.0.exe"));
+        assert!(is_installer_url("https://rmb.supay.tech/RMBrowser-Setup-0.2.0.exe"));
         assert!(is_installer_url("https://example.com/a/setup.EXE?x=1"));
         assert!(!is_installer_url("https://github.com/landline909/rust-mcp-browser/releases"));
         assert!(!is_installer_url("https://example.com/download?file=setup.exe"));
         assert_eq!(
-            update_installer_name("0.3.0", "https://rmb.supay.tech/RMB-Browser-Setup-0.3.0.exe"),
-            "RMB-Browser-Setup-0.3.0.exe"
+            update_installer_name("0.3.0", "https://rmb.supay.tech/RMBrowser-Setup-0.3.0.exe"),
+            "RMBrowser-Setup-0.3.0.exe"
         );
-        assert_eq!(update_installer_name("0.3.0", ""), "RMB-Browser-Setup-0.3.0.exe");
+        assert_eq!(update_installer_name("0.3.0", ""), "RMBrowser-Setup-0.3.0.exe");
     }
 
     #[test]

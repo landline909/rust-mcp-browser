@@ -439,7 +439,7 @@ fn settings_action(action: i32) {
         SA_DEFAULT_OPEN => {
             let ok = platform::open_default_apps_settings();
             settings_status(if ok {
-                "已打开 Windows「默认应用」：找到 RMB Browser 点「设为默认值」，回来点「刷新状态」"
+                "已打开 Windows「默认应用」：找到 RMBrowser 点「设为默认值」，回来点「刷新状态」"
             } else {
                 "打不开系统设置，请手动打开 设置 → 应用 → 默认应用"
             });
@@ -453,7 +453,7 @@ fn settings_action(action: i32) {
             });
         }
         SA_CLEAR_HISTORY => {
-            if !update_confirm("RMB Browser 设置", "清除全部浏览记录？\n\n此操作不能撤销。") {
+            if !update_confirm("RMBrowser 设置", "清除全部浏览记录？\n\n此操作不能撤销。") {
                 return;
             }
             clear_history_all();
@@ -461,7 +461,7 @@ fn settings_action(action: i32) {
         }
         SA_CLEAR_COOKIES => {
             if !update_confirm(
-                "RMB Browser 设置",
+                "RMBrowser 设置",
                 "清除所有空间的 Cookie 和网站数据？\n\n已登录的网站需要重新登录。",
             ) {
                 return;
@@ -471,7 +471,7 @@ fn settings_action(action: i32) {
         }
         SA_CLEAR_CACHE => {
             if !update_confirm(
-                "RMB Browser 设置",
+                "RMBrowser 设置",
                 "清除网页缓存？\n\n不影响书签、历史、密码和登录状态。",
             ) {
                 return;
@@ -481,7 +481,7 @@ fn settings_action(action: i32) {
         }
         SA_CLEAR_ALL => {
             if !update_confirm(
-                "RMB Browser 设置",
+                "RMBrowser 设置",
                 "清除全部浏览数据：历史记录、Cookie、网站数据、网页缓存？\n\n书签和密码库不受影响；已登录的网站需要重新登录。",
             ) {
                 return;
@@ -617,7 +617,7 @@ wrap_window_delegate! {
                 }
             }
             crate::apply_window_icon(window);
-            window.set_title(Some(&CefString::from("RMB Browser 设置")));
+            window.set_title(Some(&CefString::from("RMBrowser 设置")));
             // DWM only takes the dark caption attribute before the window is first shown
             // (measured on Windows 10 19044), so apply it ahead of `show`.
             ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
@@ -695,7 +695,7 @@ pub fn open_settings_window() {
     let clear_all_btn = action_btn("清除全部", SA_CLEAR_ALL, 96).expect("clear all");
     let clear_perms_btn = action_btn("清除网站权限记录", SA_CLEAR_PERMS, 140).expect("clear perms");
     let about_label = muted_label(
-        &format!("RMB Browser v{APP_VERSION} · CEF 158 · 数据默认只存在本机"),
+        &format!("RMBrowser v{APP_VERSION} · CEF 158 · 数据默认只存在本机"),
         360,
         32,
     )
@@ -1023,7 +1023,7 @@ wrap_window_delegate! {
                 }
             }
             crate::apply_window_icon(window);
-            window.set_title(Some(&CefString::from("RMB Browser 下载内容")));
+            window.set_title(Some(&CefString::from("RMBrowser 下载内容")));
             ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             ui_kit::settle_surfaces();
@@ -1354,7 +1354,7 @@ wrap_window_delegate! {
                 }
             }
             crate::apply_window_icon(window);
-            window.set_title(Some(&CefString::from("RMB Browser 历史记录")));
+            window.set_title(Some(&CefString::from("RMBrowser 历史记录")));
             ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
             window.show();
             ui_kit::settle_surfaces();
@@ -1475,7 +1475,7 @@ fn window_action(action: i32) {
         }
         102 => close_downloads_window_now(),
         111 => {
-            if update_confirm("RMB Browser 历史记录", "清除全部浏览记录？\n\n此操作不能撤销。") {
+            if update_confirm("RMBrowser 历史记录", "清除全部浏览记录？\n\n此操作不能撤销。") {
                 clear_history_all();
             }
         }

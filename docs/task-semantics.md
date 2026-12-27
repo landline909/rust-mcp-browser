@@ -151,8 +151,9 @@ python tests/task_semantics.py \
 
 ## 6. 未做 / 后续
 
-- 已随 `0.7.22` 发布（2026-12-27）：生产安装目录（`%LOCALAPPDATA%\Programs\RMB Browser`）已覆盖安装 0.7.22，0.7.22 包含 `0.7.21+` 任务语义代码；版本号、`update.json`、安装包随 0.7.22 同步，仓库提交与推送见交接说明。
+- 已随 `0.7.22` 发布（2026-12-27）：生产安装目录（`%LOCALAPPDATA%\Programs\RMBrowser`）已覆盖安装 0.7.22，0.7.22 包含 `0.7.21+` 任务语义代码；版本号、`update.json`、安装包随 0.7.22 同步，仓库提交与推送见交接说明。
 - 已随 `0.7.23` 发布（2026-12-27）：§7 AI 任务控制态（任务条常驻/四态/输入屏蔽/空间图标与总览徽标/关空间 409 守卫）随 0.7.23 安装包发布，本机已 `/S` 覆盖安装 0.7.23（哈希一致）。
+- 已随 `0.7.26` 发布（2026-12-27）：账号备份改为本机加密转发（服务器只转发、不保存不备份）、品牌统一「RM浏览器 / RMBrowser」、安装目录迁移 `Programs\RMBrowser`；任务语义无变化。
 - 已随 `0.7.25` 发布（2026-12-27）：安装升级修复（运行中的旧 `rust-mcp-browser.exe` 改名让位再写新版，AI 工具开着也能升级且不打断会话；改名被拒才结束旧进程），任务语义无变化。
 - 已随 `0.7.24` 发布（2026-12-27）：§8 四位专家验收项修复（标签隔离 `/control/tabs`、快照 role/name/截断标记、不静默导入/更新、无痕 NTP、地址栏同步、空间 ownership、任务条重做与「结束任务」、完成闪示 4 s）。
 - 未覆盖：多任务并行（同时跟踪两个任务空间）；无 `start` 直接 `end` 的专门用例；`state` 在 `browser_screenshot` / `browser_ocr` 等其余工具上的附加以外的统一化（本次只加在任务/标签/页面读写这 5 个高频工具）。
@@ -161,7 +162,7 @@ python tests/task_semantics.py \
 
 ## 7. 补章（0.7.23，2026-12-27）：AI 任务控制态（任务条 / 输入屏蔽 / 空间图标 / 关空间守卫）
 
-> 依据：RMB 浏览器「AI 任务控制态」吃透（`D:/AI/workbuddy/电脑/rmb浏览器吃透-20261227/`、`ego运行态实测-20261227/`）+ 隔离实例实测 `tools/_tmp/ui_check_0723.py`（`UI CHECK OK`）。
+> 依据：RM浏览器「AI 任务控制态」吃透（`D:/AI/workbuddy/电脑/rmb浏览器吃透-20261227/`、`ego运行态实测-20261227/`）+ 隔离实例实测 `tools/_tmp/ui_check_0723.py`（`UI CHECK OK`）。
 
 ### 7.1 状态模型（驱动源：任务，不是租约）
 
@@ -218,7 +219,7 @@ python tests/task_semantics.py \
 
 ## 8. 补章（0.7.24，2026-12-27）：四位专家验收项修复
 
-> 依据：交付验收官 / 测灵 / 露娜 / 验真真四份验收报告 + 《任务书 · RMB 浏览器缺陷与债（2026-12-27）》T1–T8；隔离实测 `tests/task_semantics.py`（`TASK SEMANTICS OK`）、`tests/smoke.py`（`SMOKE OK`）、`tools/_tmp/ui_check_0723.py`（`UI CHECK OK`）、壳单测 68 passed。
+> 依据：交付验收官 / 测灵 / 露娜 / 验真真四份验收报告 + 《任务书 · RM浏览器缺陷与债（2026-12-27）》T1–T8；隔离实测 `tests/task_semantics.py`（`TASK SEMANTICS OK`）、`tests/smoke.py`（`SMOKE OK`）、`tools/_tmp/ui_check_0723.py`（`UI CHECK OK`）、壳单测 68 passed。
 
 ### 8.1 T1 / D-01：标签隔离（`/control/tabs` 白名单 + 唯一匹配）
 

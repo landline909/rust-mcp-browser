@@ -1,9 +1,9 @@
 {
-  "version": "0.7.25",
-  "url": "https://rmb.supay.tech/RMB-Browser-Setup-0.7.25.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMB-Browser-Setup-0.7.25.exe",
-  "sha256": "bd50d2adc8b9d778b8886d02267c217be112e730417c6cae562ca483621433b0",
-  "size": 152757554,
+  "version": "0.7.26",
+  "url": "https://rmb.supay.tech/RMBrowser-Setup-0.7.26.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMBrowser-Setup-0.7.26.exe",
+  "sha256": "395bd0a74a7575eb81493174e9174a93351f25c16adfc28aa8b232bd7c2e7a5c",
+  "size": 152773782,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 安装升级修复：AI 工具（WorkBuddy、Cursor 等）开着时升级，不再弹出「无法打开要写入的文件 …rust-mcp-browser.exe」。安装器会先把正在使用的旧版连接器改名让位再写入新版，当前 AI 会话不被打断；重启 AI 工具后即用新版。仅当改名也被拒绝时才结束旧进程，仍失败会提示先退出 AI 工具。\n- 其余同 0.7.24：标签隔离、启动不自动导入/不自动联网、地址栏修正、AI 快照 role/name、空间归属徽标、任务条重做。"
+  "notes": "更新内容：\n- 账号备份改为本机加密转发：发送前先用你设置的备份密码在本机把账号密码加密（AES-256-GCM + PBKDF2-HMAC-SHA256，.rmbenc 文件），服务器只做加密转发、不保存不备份；中转服务端同步升级为只收密文、不落盘、不留历史文件。备份窗口顶部写明隐私承诺，并可「从加密备份恢复」导入密码库。\n- 品牌与文案统一：中文名 RM浏览器，英文名 RMBrowser（安装目录随之改为 Programs\\RMBrowser，旧目录的收藏、空间、历史、密码库自动迁移保留）。\n- 其余同 0.7.25：AI 工具开着也能升级、标签隔离、任务条重做等。"
 }

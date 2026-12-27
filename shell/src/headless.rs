@@ -41,7 +41,7 @@ const EXIT_TIMEOUT: i32 = 3;
 const SETTLE_MS: u64 = 150;
 
 const HELP: &str = "\
-RMB Browser headless screenshot mode
+RMBrowser headless screenshot mode
 
 Usage:
   rmb-shell.exe --headless [--headless=new] --screenshot=<out.png> [options] <url>

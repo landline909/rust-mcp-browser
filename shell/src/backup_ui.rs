@@ -1,10 +1,14 @@
-//! Account-backup window: "收藏夹网址的账号密码 → 邮箱 / 本地导出".
+//! Account-backup window: "收藏夹网址的账号密码 → 加密转发邮箱 / 本地导出 / 加密恢复".
 //!
 //! UI layer for [`crate::backup`]. One window with a grouped preview list plus three cards:
-//!   ① 邮箱验证 — send a 6-digit code through the RMB Mail relay, verify it, remember the
+//!   ① 邮箱验证 — send a 6-digit code through the RMBrowser Mail relay, verify it, remember the
 //!      address + token in `<profile>/backup-account.json` (30 days);
-//!   ② 导出 — "发送到我的邮箱" (same CSV as email attachment) and "一键导出到本地"
-//!      (write that exact file into the download folder without overwriting older backups);
+//!   ② 导出 — with the user's backup password the CSV is sealed locally (AES-256-GCM) and
+//!      "发送到我的邮箱" uploads only that ciphertext to the relay (encrypted forwarding: the
+//!      server keeps no copy and never sees the passwords); "一键导出到本地" still writes the
+//!      plain CSV locally; "从加密备份恢复" picks a `.rmbenc` attachment, decrypts it with the
+//!      same password and merges the accounts into the vault. The window states the promise
+//!      in a visible strip;
 //!   ③ 会员方案 — ¥1 / 年 · ¥9.9 / 终身. While the checkout is a placeholder it only records
 //!      `license.json`; nothing is charged and nothing is locked ("付不付费都不影响使用").
 //!
@@ -23,11 +27,13 @@ struct BackupUi {
     window: Option<Window>,
     email: Textfield,
     code: Textfield,
+    password: Textfield,
     // Button handles kept for the geometry log (`[rmb-bhit]`).
     send_code_button: LabelButton,
     verify_button: LabelButton,
     email_button: LabelButton,
     local_button: LabelButton,
+    restore_button: LabelButton,
     plan_year_button: LabelButton,
     plan_life_button: LabelButton,
     // Labels mutated after creation.
@@ -248,6 +254,51 @@ fn backup_snapshot() -> Option<(PathBuf, backup::Collection)> {
 
 fn backup_loaded_count() -> usize {
     VAULT_DATA.with(|d| d.borrow().as_ref().map(|v| v.entries.len()).unwrap_or(0))
+}
+
+fn backup_password_value() -> String {
+    BACKUP_UI.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|ui| CefString::from(&ui.password.text()).to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// Native "open file" picker for a `.rmbenc` attachment (Windows common dialog).
+#[cfg(windows)]
+fn pick_rmbenc_file() -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut buf: Vec<u16> = vec![0; 1024];
+    let filter: Vec<u16> = "RM浏览器加密备份 (*.rmbenc)\0*.rmbenc\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "选择加密备份文件（.rmbenc）\0".encode_utf16().collect();
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = std::ptr::null_mut();
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if end == 0 {
+        None
+    } else {
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+    }
+}
+
+#[cfg(not(windows))]
+fn pick_rmbenc_file() -> Option<PathBuf> {
+    None
 }
 
 // ------------------------------------------------------------------ preview
@@ -527,14 +578,21 @@ wrap_task! {
 }
 
 fn backup_stem(filename: &str) -> String {
-    filename.strip_suffix(".csv").unwrap_or(filename).to_string()
+    filename
+        .strip_suffix(".rmbenc")
+        .or_else(|| filename.strip_suffix(".csv"))
+        .unwrap_or(filename)
+        .to_string()
 }
 
 fn backup_send_to_email() {
-    let Some(email_raw) = BACKUP_UI.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map(|ui| CefString::from(&ui.email.text()).to_string())
+    let Some((email_raw, password)) = BACKUP_UI.with(|c| {
+        c.borrow().as_ref().map(|ui| {
+            (
+                CefString::from(&ui.email.text()).to_string(),
+                CefString::from(&ui.password.text()).to_string(),
+            )
+        })
     }) else {
         return;
     };
@@ -560,6 +618,10 @@ fn backup_send_to_email() {
         set_backup_action_status("验证已过期，请重新验证邮箱");
         return;
     }
+    if let Err(e) = backup::validate_backup_password(&password) {
+        set_backup_action_status(&e);
+        return;
+    }
     let Some((_, col)) = backup_snapshot() else {
         return;
     };
@@ -572,26 +634,35 @@ fn backup_send_to_email() {
     }
     let rows_n = col.rows.len();
     let csv = backup::build_csv(&col.rows);
-    let filename = backup::filename_now();
-    let b64 = backup::b64_encode(csv.as_bytes());
-    set_backup_action_status("正在把备份发送到邮箱…");
+    let filename = backup::encrypted_filename(&backup::filename_now());
+    set_backup_action_status("正在本机加密并发送到邮箱…");
     let email_t = email.clone();
     let token = v.token.clone();
     let filename_t = filename.clone();
     std::thread::spawn(move || {
-        let base = backup::api_base();
-        let payload = serde_json::json!({
-            "email": email_t,
-            "token": token,
-            "filename": filename_t,
-            "content_b64": b64,
-            "count": rows_n,
-        });
-        let res = backup::post_json(&base, "/api/backup/send", &payload);
-        let result = backup_api_json(res);
+        // Encrypt BEFORE anything leaves the process: the relay only ever receives ciphertext.
+        let result = match backup::encrypt_backup(&csv, &password) {
+            Ok(container) => {
+                let base = backup::api_base();
+                let payload = serde_json::json!({
+                    "email": email_t,
+                    "token": token,
+                    "filename": filename_t,
+                    "content_b64": backup::b64_encode(&container),
+                    "count": rows_n,
+                    "enc": "rmb-aes-256-gcm-v1",
+                });
+                let res = backup::post_json(&base, "/api/backup/send", &payload);
+                backup_api_json(res)
+            }
+            Err(e) => serde_json::json!({"ok": false, "code": "encrypt_failed", "error": e}).to_string(),
+        };
         let ok = backup_parse_result(&result)["ok"].as_bool().unwrap_or(false);
-        rmb_log!("[rmb-backup] send-email email={} rows={rows_n} ok={ok}", backup::mask_email(&email_t));
-        let mut task = RmbBackupEmailDoneTask::new(email_t, filename_t, csv, result);
+        rmb_log!(
+            "[rmb-backup] send-email email={} rows={rows_n} enc=1 ok={ok}",
+            backup::mask_email(&email_t)
+        );
+        let mut task = RmbBackupEmailDoneTask::new(email_t, filename_t, csv, password, result);
         post_task(ThreadId::UI, Some(&mut task));
     });
 }
@@ -601,6 +672,7 @@ wrap_task! {
         email: String,
         filename: String,
         csv: String,
+        password: String,
         result: String,
     }
     impl Task {
@@ -617,12 +689,12 @@ wrap_task! {
                 let count = v["count"].as_i64().unwrap_or(0);
                 if v["delivered"].as_bool() == Some(true) {
                     set_backup_action_status(&format!(
-                        "✓ 已发送到 {}（{} 条账号）",
+                        "✓ 已加密发送到 {}（{} 条账号）",
                         self.email, count
                     ));
                     return;
                 }
-                // Placeholder transport (no SMTP configured): keep the whole message locally.
+                // Placeholder transport (no SMTP configured): keep the encrypted message locally.
                 let eml_name = format!("{}.eml", backup_stem(&self.filename));
                 match v["eml_b64"]
                     .as_str()
@@ -634,7 +706,7 @@ wrap_task! {
                         let actual = written_name(&path, &eml_name);
                         dbg_ui!("[rmb-backup-ui] outbox eml saved {}", path.display());
                         set_backup_action_status(&format!(
-                            "内测模式：邮件未真发，已存到下载文件夹（{actual}）"
+                            "内测模式：邮件未真发，加密备份邮件已存到下载文件夹（{actual}）"
                         ));
                     }
                     Err(e) => {
@@ -651,16 +723,118 @@ wrap_task! {
                 set_backup_email_status("验证已失效，请重新验证邮箱");
             }
             let msg = v["error"].as_str().unwrap_or("发送失败，请稍后再试");
-            // Never lose the export: keep a local copy even when the mail hop failed.
-            match backup::write_unique(&dir, &self.filename, self.csv.as_bytes()) {
+            // Never lose the export: keep an ENCRYPTED local copy (never plaintext) when the
+            // mail hop failed, so the user can still restore it with the same backup password.
+            match backup::encrypt_backup(&self.csv, &self.password)
+                .and_then(|enc| backup::write_unique(&dir, &self.filename, &enc))
+            {
                 Ok(path) => {
                     let actual = written_name(&path, &self.filename);
-                    dbg_ui!("[rmb-backup-ui] fallback csv saved {}", path.display());
+                    dbg_ui!("[rmb-backup-ui] fallback enc saved {}", path.display());
                     set_backup_action_status(&format!(
-                        "发送失败：{msg}；CSV 已另存到下载文件夹（{actual}）"
+                        "发送失败：{msg}；加密备份已存到下载文件夹（{actual}），可用备份密码恢复"
                     ));
                 }
                 Err(_) => set_backup_action_status(&format!("发送失败：{msg}")),
+            }
+        }
+    }
+}
+
+fn backup_restore_from_encrypted() {
+    let password = backup_password_value();
+    if let Err(e) = backup::validate_backup_password(&password) {
+        set_backup_action_status(&format!("{e}（恢复需要输入当初设置的备份密码）"));
+        return;
+    }
+    let Some(path) = pick_rmbenc_file() else {
+        return;
+    };
+    if !backup_try_begin() {
+        return;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "备份文件".to_string());
+    set_backup_action_status(&format!("正在解密并导入 {name}…"));
+    std::thread::spawn(move || {
+        let res: Result<String, String> = (|| {
+            let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取备份文件：{e}"))?;
+            if meta.len() > 4 * 1024 * 1024 {
+                return Err("备份文件过大（超过 4 MB）".to_string());
+            }
+            let bytes = std::fs::read(&path).map_err(|e| format!("无法读取备份文件：{e}"))?;
+            if !backup::is_encrypted_container(&bytes) {
+                return Err("这不是 RM浏览器加密备份文件（.rmbenc）".to_string());
+            }
+            backup::decrypt_backup(&bytes, &password)
+        })();
+        let result = match res {
+            Ok(csv) => serde_json::json!({"ok": true, "csv": csv}).to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+        };
+        let mut task = RmbBackupRestoreDoneTask::new(name, result);
+        post_task(ThreadId::UI, Some(&mut task));
+    });
+}
+
+wrap_task! {
+    struct RmbBackupRestoreDoneTask {
+        name: String,
+        result: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            backup_finish();
+            let v = backup_parse_result(&self.result);
+            if v["ok"].as_bool() != Some(true) {
+                let msg = v["error"].as_str().unwrap_or("解密失败，请检查备份文件和备份密码");
+                set_backup_action_status(msg);
+                return;
+            }
+            let csv = v["csv"].as_str().unwrap_or("");
+            if !ensure_vault_data() {
+                set_backup_action_status("密码库尚未加载，无法导入");
+                return;
+            }
+            let mut added = 0usize;
+            let mut existing = 0usize;
+            let mut changed = false;
+            VAULT_DATA.with(|d| {
+                let mut borrow = d.borrow_mut();
+                if let Some(v) = borrow.as_mut() {
+                    let r = backup::restore_credentials(csv, &v.entries);
+                    added = r.added.len();
+                    existing = r.existing;
+                    if !r.added.is_empty() {
+                        v.entries.extend(r.added);
+                        changed = true;
+                    }
+                }
+            });
+            if changed && !persist_vault() {
+                set_backup_action_status("解密成功，但写入密码库失败");
+                return;
+            }
+            if changed {
+                let vault_open = VAULT_UI.with(|c| c.borrow().is_some());
+                if vault_open {
+                    vault_refresh_list();
+                }
+                rmb_log!(
+                    "[rmb-backup] restore file={} added={added} existing={existing}",
+                    self.name
+                );
+                set_backup_action_status(&format!(
+                    "✓ 已解密并导入 {added} 个账号（{existing} 个已存在）"
+                ));
+            } else if existing > 0 {
+                set_backup_action_status(&format!(
+                    "备份已解密：{existing} 个账号都已在密码库中，无需重复导入"
+                ));
+            } else {
+                set_backup_action_status("备份已解密，但没有可导入的账号行");
             }
         }
     }
@@ -760,6 +934,20 @@ wrap_button_delegate! {
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             backup_export_local();
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbBackupRestoreButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 150, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            backup_restore_from_encrypted();
         }
     }
 }
@@ -890,6 +1078,16 @@ wrap_textfield_delegate! {
     }
 }
 
+wrap_textfield_delegate! {
+    struct RmbBackupPasswordFieldDelegate {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 300, height: 32 }
+        }
+    }
+    impl TextfieldDelegate {}
+}
+
 // ------------------------------------------------------------------ geometry log (UI tests)
 
 wrap_task! {
@@ -924,13 +1122,15 @@ fn log_backup_hits() {
         };
         let fmt = |r: Rect| format!("({},{},{}x{})", r.x, r.y, r.width, r.height);
         dbg_ui!(
-            "[rmb-bhit] email={} code={} sendcode={} verify={} emailbtn={} localbtn={} year={} life={} list={}",
+            "[rmb-bhit] email={} code={} pw={} sendcode={} verify={} emailbtn={} localbtn={} restore={} year={} life={} list={}",
             fmt(ui.email.bounds()),
             fmt(ui.code.bounds()),
+            fmt(ui.password.bounds()),
             fmt(ui.send_code_button.bounds()),
             fmt(ui.verify_button.bounds()),
             fmt(ui.email_button.bounds()),
             fmt(ui.local_button.bounds()),
+            fmt(ui.restore_button.bounds()),
             fmt(ui.plan_year_button.bounds()),
             fmt(ui.plan_life_button.bounds()),
             fmt(ui.list.bounds())
@@ -980,7 +1180,7 @@ pub(crate) fn open_backup_window() {
     let title = kit_label("账号备份", 600, 26, UI_FONT_TITLE, c.text_active, bg, true)
         .expect("backup title");
     let subtitle = kit_label(
-        "收藏夹里网址对应的账号密码，可发到邮箱，也可一键导出本地 CSV",
+        "收藏夹里网址对应的账号密码，加密发送到邮箱，也可一键导出本地 CSV",
         740,
         20,
         UI_FONT_SMALL,
@@ -989,6 +1189,16 @@ pub(crate) fn open_backup_window() {
         true,
     )
     .expect("backup subtitle");
+    let promise = kit_label(
+        "🔒 隐私承诺：备份先用你的备份密码在本机加密；服务器只做加密转发，不保存、不备份你的账号密码。",
+        740,
+        20,
+        UI_FONT_SMALL,
+        c.accent,
+        bg,
+        true,
+    )
+    .expect("backup promise");
     let summary = kit_label("", 740, 20, UI_FONT_SMALL, c.text_muted, bg, true)
         .expect("backup summary");
 
@@ -1090,7 +1300,7 @@ pub(crate) fn open_backup_window() {
         let cap2 = kit_label("② 导出备份", 90, 22, UI_FONT_SECTION, c.text_active, card, true)
             .expect("cap2");
         let cap2_hint = kit_label(
-            "邮箱附件和本地导出是同一份 CSV",
+            "邮箱发送为加密附件；本地导出为明文 CSV",
             300,
             22,
             UI_FONT_SMALL,
@@ -1103,12 +1313,39 @@ pub(crate) fn open_backup_window() {
         add_view(&cap_row, Some(&cap_layout), View::from(&cap2_hint), 1);
         add_view(&card2, Some(&card2_layout), View::from(&cap_row), 0);
     }
+    let password = textfield_create(Some(&mut RmbBackupPasswordFieldDelegate::new()))
+        .expect("backup password field");
+    ui_kit::text_field(&password, "至少 8 位；只在本机加解密用，不会上传");
+    password.set_password_input(1);
+    {
+        let (row_pw, row_pw_layout) = hrow(card, 8).expect("row password");
+        let lp = kit_label("备份密码", 64, 32, UI_FONT, c.text_active, card, true)
+            .expect("password label");
+        let pw_hint = kit_label(
+            "至少 8 位；邮件里不含密码，忘了无法解密",
+            330,
+            32,
+            UI_FONT_SMALL,
+            c.text_muted,
+            card,
+            true,
+        )
+        .expect("password hint");
+        add_view(&row_pw, Some(&row_pw_layout), View::from(&lp), 0);
+        add_view(&row_pw, Some(&row_pw_layout), View::from(&password), 0);
+        add_view(&row_pw, Some(&row_pw_layout), View::from(&pw_hint), 1);
+        add_view(&card2, Some(&card2_layout), View::from(&row_pw), 0);
+    }
     let email_button = label_button_create(
         Some(&mut RmbBackupEmailButton::new()),
         Some(&CefString::from("发送到我的邮箱")),
     )
     .expect("backup email button");
-    email_button.set_tooltip_text(Some(&CefString::from("把 CSV 发到已验证的邮箱（需先完成 ①）")));
+    let email_tip = format!(
+        "用备份密码在本机加密（{}）后发到已验证的邮箱（需先完成 ① 并填备份密码）",
+        backup::ENC_LABEL
+    );
+    email_button.set_tooltip_text(Some(&CefString::from(email_tip.as_str())));
     let email_button_view = plate_view(&email_button, ui_kit::primary_button(&email_button));
     let local_button = label_button_create(
         Some(&mut RmbBackupLocalButton::new()),
@@ -1120,8 +1357,8 @@ pub(crate) fn open_backup_window() {
     {
         let (row3, row3_layout) = hrow(card, 10).expect("row3");
         let hint = kit_label(
-            "备份文件含明文密码，请妥善保管",
-            280,
+            "邮箱为密文附件；本地导出为明文 CSV，请妥善保管",
+            330,
             32,
             UI_FONT_SMALL,
             c.text_muted,
@@ -1133,6 +1370,31 @@ pub(crate) fn open_backup_window() {
         add_view(&row3, Some(&row3_layout), local_button_view, 0);
         add_view(&row3, Some(&row3_layout), View::from(&hint), 1);
         add_view(&card2, Some(&card2_layout), View::from(&row3), 0);
+    }
+    let restore_button = label_button_create(
+        Some(&mut RmbBackupRestoreButton::new()),
+        Some(&CefString::from("从加密备份恢复")),
+    )
+    .expect("backup restore button");
+    restore_button.set_tooltip_text(Some(&CefString::from(
+        "选择邮件里的 .rmbenc 加密附件，用上面的备份密码解密并导入密码库",
+    )));
+    let restore_button_view = plate_view(&restore_button, ui_kit::secondary_button(&restore_button));
+    {
+        let (row_restore, row_restore_layout) = hrow(card, 10).expect("row restore");
+        let rhint = kit_label(
+            "选择邮件附件（.rmbenc），用上面的备份密码解密并导入密码库",
+            430,
+            32,
+            UI_FONT_SMALL,
+            c.text_muted,
+            card,
+            true,
+        )
+        .expect("restore hint");
+        add_view(&row_restore, Some(&row_restore_layout), restore_button_view, 0);
+        add_view(&row_restore, Some(&row_restore_layout), View::from(&rhint), 1);
+        add_view(&card2, Some(&card2_layout), View::from(&row_restore), 0);
     }
     let action_status = kit_label("", 760, 24, UI_FONT_SMALL, c.text_muted, card, true)
         .expect("action status");
@@ -1192,6 +1454,7 @@ pub(crate) fn open_backup_window() {
     let (root, root_layout) = vpanel(bg, 8, 16, 12).expect("backup root");
     add_view(&root, Some(&root_layout), View::from(&title), 0);
     add_view(&root, Some(&root_layout), View::from(&subtitle), 0);
+    add_view(&root, Some(&root_layout), View::from(&promise), 0);
     add_view(&root, Some(&root_layout), View::from(&summary), 0);
     add_view(&root, Some(&root_layout), View::from(&scroll), 1);
     add_view(&root, Some(&root_layout), View::from(&card1), 0);
@@ -1203,10 +1466,12 @@ pub(crate) fn open_backup_window() {
             window: None,
             email: email.clone(),
             code: code.clone(),
+            password: password.clone(),
             send_code_button: send_code_button.clone(),
             verify_button: verify_button.clone(),
             email_button: email_button.clone(),
             local_button: local_button.clone(),
+            restore_button: restore_button.clone(),
             plan_year_button: plan_year_button.clone(),
             plan_life_button: plan_life_button.clone(),
             summary: summary.clone(),

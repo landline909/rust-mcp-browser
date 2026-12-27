@@ -42,7 +42,7 @@ pub enum WriteOutcome {
 }
 
 const HELP: &str = "\
-RMB Browser shell (rmb-shell)
+RMBrowser shell (rmb-shell)
 
 Usage:
   rmb-shell.exe [--url=https://example.com/] [browser options]
@@ -388,7 +388,7 @@ mod tests {
     }
 
     fn shell_dir(home: &TempHome) -> PathBuf {
-        let dir = home.path.join("Programs").join("RMB Browser");
+        let dir = home.path.join("Programs").join("RMBrowser");
         fs::create_dir_all(&dir).unwrap();
         dir
     }

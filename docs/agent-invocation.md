@@ -1,10 +1,10 @@
-# Agent 调用规范（rmb-browser / rmb-shell · 0.7.25）
+# Agent 调用规范（rmb-browser / rmb-shell · 0.7.26）
 
-给 agent、自动化脚本和视觉走查用的调用约定。0.7.20 起**取消 hidden 模式**：AI 调用和用户一样在可见窗口里工作，仿 ego-browser 的 TaskSpace——**每个任务新建一个独立空间**（按任务命名）并激活，AI 打开的标签全部落在这个空间里，不混进用户当前空间、不碰用户主 profile。0.7.24 起标签列表由壳的 `/control/tabs?space=` 白名单 + CDP page target 唯一匹配双重过滤，AI 只能看到自己任务空间里的标签；启动不再自动导入其它浏览器数据、不再自动联网检查更新。0.7.25 起安装器升级时会把运行中的旧 `rust-mcp-browser.exe` 改名让位，AI 工具开着也能升级。
+给 agent、自动化脚本和视觉走查用的调用约定。0.7.20 起**取消 hidden 模式**：AI 调用和用户一样在可见窗口里工作，仿 ego-browser 的 TaskSpace——**每个任务新建一个独立空间**（按任务命名）并激活，AI 打开的标签全部落在这个空间里，不混进用户当前空间、不碰用户主 profile。0.7.24 起标签列表由壳的 `/control/tabs?space=` 白名单 + CDP page target 唯一匹配双重过滤，AI 只能看到自己任务空间里的标签；启动不再自动导入其它浏览器数据、不再自动联网检查更新。0.7.25 起安装器升级时会把运行中的旧 `rust-mcp-browser.exe` 改名让位，AI 工具开着也能升级。0.7.26 起品牌统一为 RM浏览器 / RMBrowser，安装目录改为 `%LOCALAPPDATA%\Programs\RMBrowser`（旧 `Programs\RMB Browser` 的用户资料自动迁移后清理旧目录）。
 
 ## 安装目录与连接器配置（0.7.21 起，现行 0.7.25）
 
-- 安装包（`RMB-Browser-Setup-0.7.25.exe`）把 **`rmb-shell.exe` + `rust-mcp-browser.exe`（MCP 服务端）+ `ocr/`（离线取字）+ CEF runtime** 装在同一个目录：`%LOCALAPPDATA%\Programs\RMB Browser`。
+- 安装包（`RMBrowser-Setup-0.7.26.exe`）把 **`rmb-shell.exe` + `rust-mcp-browser.exe`（MCP 服务端）+ `ocr/`（离线取字）+ CEF runtime** 装在同一个目录：`%LOCALAPPDATA%\Programs\RMBrowser`。
 - 安装器主段末尾自动执行 `rmb-shell.exe --write-mcp-config`：往 `%USERPROFILE%\.workbuddy\mcp.json` 合并 `"rmb-browser": {"command":"<安装目录>\\rust-mcp-browser.exe"}`（保留其它 server / 顶层字段 / 条目其它字段；改前备份 `mcp.json.bak-rmb-<YYYYMMDD-HHMMSS>`、原子写、重跑幂等；没有 `.workbuddy` 目录时打印 `WorkBuddy not found; skip` 并跳过；坏 JSON 不覆盖并报错退出非 0）。
 - 手工重跑（在安装目录或任意位置）：`rmb-shell.exe --write-mcp-config`（`--force` 才在缺失时创建 `.workbuddy` 目录）；`rmb-shell.exe --version` / `--help` 同样在 CEF 启动前处理，不开窗口。
 - MCP 找壳：显式 `RMB_SHELL_PATH` / `RMB_BROWSER_PATH` 之后，**优先取与 `rust-mcp-browser.exe` 同目录的 `rmb-shell.exe`**，同目录没有才回退开发构建候选（取最新修改的）；`browser_ocr` 从 MCP 同目录的 `ocr/` 或 `RMB_OCR_ENGINE` 定位。
@@ -77,7 +77,7 @@
 | `RMB_TASK_TITLE` | 任务空间默认名称（CLI `--title` 未给时用，缺省「Agent 任务」） |
 | `RMB_CDP_PROBE_PORTS` | 显式指定要探测 / 复用的 CDP 端口（逗号分隔，控制口必须是 `CDP+1`）；不设时 CLI 不探测任何外部端口（只复用状态文件里的实例），仅用 `9222` 作新实例端口选择的起点 |
 | `RMB_SHELL_EXE` / `RMB_SHELL_PATH` | 指定 `rmb-shell(.exe)` 路径（`rmb-browser.py` 找不到时优先用它） |
-| `RMB_AGENT_DATA_DIR` | agent 专用数据目录（默认 Windows `%LOCALAPPDATA%\RMB Browser\agent-data`，其它 `~/.local/share/rmb-browser/agent-data`）；与用户主 profile 隔离 |
+| `RMB_AGENT_DATA_DIR` | agent 专用数据目录（默认 Windows `%LOCALAPPDATA%\RMBrowser\agent-data`，其它 `~/.local/share/rmb-browser/agent-data`）；与用户主 profile 隔离 |
 
 ## `tools/rmb-browser.py`
 
@@ -103,13 +103,13 @@ python tools/rmb-browser.py ensure --title 查天气
 # pid: 42440
 # exe: C:\Users\...\rmb-shell.exe
 # task space: 查天气 (id 3)
-# user-data: C:\Users\...\AppData\Local\RMB Browser\agent-data
+# user-data: C:\Users\...\AppData\Local\RMBrowser\agent-data
 
 python tools/rmb-browser.py open https://example.com/ --title 查天气
 # opened: https://example.com/
 ```
 
-- exe 查找顺序：`--exe` → `RMB_SHELL_EXE` → `RMB_SHELL_PATH` → 安装目录（`%LOCALAPPDATA%\Programs\RMB Browser`，同时放着 `rust-mcp-browser.exe` 与 `ocr/`）→ 脚本同目录 / 仓库构建产物；全找不到时列出试过的每个路径。连接器没出现在 WorkBuddy 时，在安装目录运行 `rmb-shell.exe --write-mcp-config` 后重启 AI 工具。
+- exe 查找顺序：`--exe` → `RMB_SHELL_EXE` → `RMB_SHELL_PATH` → 安装目录（`%LOCALAPPDATA%\Programs\RMBrowser`，同时放着 `rust-mcp-browser.exe` 与 `ocr/`）→ 脚本同目录 / 仓库构建产物；全找不到时列出试过的每个路径。连接器没出现在 WorkBuddy 时，在安装目录运行 `rmb-shell.exe --write-mcp-config` 后重启 AI 工具。
 - 拉起参数：`--show --url=about:blank`；环境变量 `RMB_USER_DATA_DIR`（agent 专用目录）、`RMB_REMOTE_DEBUG_PORT`、`RMB_CONTROL_PORT`、`RMB_UPDATE_URL=""`、`RMB_SHOW_WINDOW=1`；Windows `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`，stdio 全 DEVNULL。
 - 已有实例一律复用，不改变其可见性；`--title` 只在**新起实例**时用于新建任务空间（复用已有实例时沿用状态文件里记录的空间）。
 - `--new-window` 为兼容保留：壳的控制口只有 `/control/open`（在自有窗口里开新标签），不会另弹 CEF 默认窗口。

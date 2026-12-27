@@ -1,6 +1,6 @@
 # ocr/ — 离线取字引擎（RapidOCR-json）
 
-随 RMB Browser 安装包分发的离线 OCR 运行时，供 MCP 工具 `browser_ocr`（以及后续界面「提取文字」）使用。
+随 RMBrowser 安装包分发的离线 OCR 运行时，供 MCP 工具 `browser_ocr`（以及后续界面「提取文字」）使用。
 
 - `RapidOCR-json.exe` v1.1.0（Windows x64，内置 ONNX Runtime）— MIT，Copyright (c) 2023 hiroi-sora
   https://github.com/hiroi-sora/RapidOCR-json （许可全文 `LICENSE-RapidOCR-json.txt`）

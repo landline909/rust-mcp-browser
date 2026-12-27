@@ -1,7 +1,7 @@
-RMB Browser — Third-Party Notices
+RMBrowser — Third-Party Notices
 =================================
 
-RMB Browser（rmb-shell）本身以 GNU AGPL-3.0-or-later 发布，完整文本见安装目录 LICENSE；闭源商业授权见 COMMERCIAL-LICENSE.md。
+RMBrowser（rmb-shell）本身以 GNU AGPL-3.0-or-later 发布，完整文本见安装目录 LICENSE；闭源商业授权见 COMMERCIAL-LICENSE.md。
 
 本软件在 Windows 安装包中随附以下第三方组件。各组件版权归其各自作者所有，按下列许可证使用。
 

@@ -13,15 +13,25 @@
 //! * Membership (`license.json`): placeholder pricing ¥1 / year and ¥9.9 lifetime (see [`PLANS`]). Collection is
 //!   **not** gated while `placeholder` is true ("付不付费都不影响使用"); the struct already
 //!   carries the fields (plan / price / expires_at / placeholder) a real payment backend needs.
-//! * Verified mailbox (`backup-account.json`): the address + token issued by the RMB Mail relay
+//! * Verified mailbox (`backup-account.json`): the address + token issued by the RMBrowser Mail relay
 //!   (`mail-relay/server.py` on OEC, `RMB_MAIL_API` overrides the base URL).
 //! * `post_json` — tiny blocking HTTP/1.1 client used from worker threads for the relay API.
+//! * Encrypted forwarding (0.7.26): before anything leaves the PC the CSV is sealed with
+//!   AES-256-GCM under a key derived from the user's backup password (PBKDF2-HMAC-SHA256,
+//!   210 000 iterations) in the self-describing `RMBENC1` container. The relay only receives
+//!   the ciphertext and is expected to forward it without storing it; the backup password
+//!   never leaves this machine. [`restore_credentials`] turns a decrypted CSV back into vault
+//!   entries for the "从加密备份恢复" flow.
 
 use crate::bookmarks::Bookmark;
 use crate::vault::Credential;
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -199,7 +209,7 @@ fn csv_display_field(field: &str) -> String {
 }
 
 /// UTF-8 BOM + header + CRLF rows. `导入` in `import.rs` understands the `网址/账号/密码` columns;
-/// `scan_csv_dir` deliberately skips `RMB账号密码备份-*` files so a backup sitting in Downloads is
+/// `scan_csv_dir` deliberately skips `RM浏览器账号密码备份-*` files so a backup sitting in Downloads is
 /// never auto-merged back into the vault (rename it, e.g. `restore.csv`, to restore on purpose).
 pub fn build_csv(rows: &[Row]) -> String {
     let mut out = String::from("\u{feff}");
@@ -296,10 +306,10 @@ fn local_now() -> LocalTime {
     }
 }
 
-/// `RMB账号密码备份-YYYYMMDD-HHMM.csv` (the name contains 密码 so `import.rs` will pick it up).
+/// `RM浏览器账号密码备份-YYYYMMDD-HHMM.csv` (the name contains 密码 so `import.rs` will pick it up).
 pub fn filename_for(t: LocalTime) -> String {
     format!(
-        "RMB账号密码备份-{:04}{:02}{:02}-{:02}{:02}.csv",
+        "RM浏览器账号密码备份-{:04}{:02}{:02}-{:02}{:02}.csv",
         t.year, t.month, t.day, t.hour, t.minute
     )
 }
@@ -312,7 +322,7 @@ pub fn filename_now() -> String {
 pub fn write_unique(dir: &Path, filename: &str, data: &[u8]) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建目录 {}：{e}", dir.display()))?;
     let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
-    let name = if name.is_empty() { "RMB账号密码备份.csv" } else { name };
+    let name = if name.is_empty() { "RM浏览器账号密码备份.csv" } else { name };
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
@@ -538,6 +548,217 @@ pub fn is_valid_email(raw: &str) -> bool {
             && !l.ends_with('-')
             && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
+}
+
+
+// ------------------------------------------------------------------ encrypted backup container (RMBENC1)
+
+/// Container magic: `RMBENC1\0`. The relay enforces it so only ciphertext is ever forwarded.
+pub const ENC_MAGIC: [u8; 8] = *b"RMBENC1\0";
+/// KDF id: PBKDF2-HMAC-SHA256.
+pub const ENC_KDF_PBKDF2_SHA256: u8 = 1;
+/// Cipher id: AES-256-GCM (12-byte nonce, 16-byte tag).
+pub const ENC_CIPHER_AES256GCM: u8 = 1;
+/// Iterations used for new backups. Decryption honours the count stored in the header.
+pub const ENC_ITERATIONS: u32 = 210_000;
+/// Minimum password strength for backups ("至少 8 位，只在本机加解密用").
+pub const ENC_MIN_PASSWORD_CHARS: usize = 8;
+const ENC_MIN_ITERATIONS: u32 = 1_000;
+const ENC_MAX_ITERATIONS: u32 = 2_000_000;
+const ENC_HEADER_LEN: usize = 8 + 1 + 1 + 4 + 16 + 12; // magic, kdf, cipher, iter, salt, nonce
+const ENC_TAG_LEN: usize = 16;
+/// Smallest valid container (header + GCM tag, empty plaintext).
+pub const ENC_MIN_BYTES: usize = ENC_HEADER_LEN + ENC_TAG_LEN;
+/// Label shown in the window next to the password field.
+pub const ENC_LABEL: &str = "AES-256-GCM";
+
+pub fn validate_backup_password(password: &str) -> Result<(), String> {
+    if password.trim().chars().count() < ENC_MIN_PASSWORD_CHARS {
+        return Err(format!(
+            "备份密码至少 {} 位（只在本机加解密用，不会上传）",
+            ENC_MIN_PASSWORD_CHARS
+        ));
+    }
+    if password.len() > 128 {
+        return Err("备份密码最多 128 个字节".to_string());
+    }
+    Ok(())
+}
+
+/// True when `data` carries the RMBENC1 magic and is long enough to be a container.
+pub fn is_encrypted_container(data: &[u8]) -> bool {
+    data.len() >= ENC_MIN_BYTES && data.starts_with(&ENC_MAGIC)
+}
+
+/// PBKDF2-HMAC-SHA256 with a single 32-byte output block (`dkLen = 32`).
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Result<[u8; 32], String> {
+    if iterations == 0 {
+        return Err("加密参数无效".to_string());
+    }
+    let bad = || "备份密码无效".to_string();
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(password).map_err(|_| bad())?;
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u = [0u8; 32];
+    u.copy_from_slice(&mac.finalize().into_bytes());
+    let mut out = u;
+    for _ in 1..iterations {
+        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(password).map_err(|_| bad())?;
+        m.update(&u);
+        u.copy_from_slice(&m.finalize().into_bytes());
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= *b;
+        }
+    }
+    Ok(out)
+}
+
+fn build_enc_header(iterations: u32, salt: &[u8; 16], nonce: &[u8; 12]) -> Vec<u8> {
+    let mut h = Vec::with_capacity(ENC_HEADER_LEN);
+    h.extend_from_slice(&ENC_MAGIC);
+    h.push(ENC_KDF_PBKDF2_SHA256);
+    h.push(ENC_CIPHER_AES256GCM);
+    h.extend_from_slice(&iterations.to_be_bytes());
+    h.extend_from_slice(salt);
+    h.extend_from_slice(nonce);
+    h
+}
+
+/// Encrypt `csv` with `password` using explicit PBKDF2 iterations (tests use a smaller count).
+pub fn encrypt_backup_with(csv: &str, password: &str, iterations: u32) -> Result<Vec<u8>, String> {
+    validate_backup_password(password)?;
+    if !(ENC_MIN_ITERATIONS..=ENC_MAX_ITERATIONS).contains(&iterations) {
+        return Err("加密参数不受支持".to_string());
+    }
+    use rand::RngCore;
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    // OS CSPRNG (same source the vault uses for its file encryption).
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let key = pbkdf2_sha256(password.as_bytes(), &salt, iterations)?;
+    let header = build_enc_header(iterations, &salt, &nonce);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "加密初始化失败".to_string())?;
+    // The whole header (magic/kdf/iterations/salt/nonce) is authenticated as AAD, so tampering
+    // with the KDF parameters breaks the tag instead of silently weakening decryption.
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload { msg: csv.as_bytes(), aad: &header },
+        )
+        .map_err(|_| "加密失败".to_string())?;
+    let mut out = header;
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Encrypt a backup CSV with the production iteration count.
+pub fn encrypt_backup(csv: &str, password: &str) -> Result<Vec<u8>, String> {
+    encrypt_backup_with(csv, password, ENC_ITERATIONS)
+}
+
+/// Decrypt an `RMBENC1` container. Wrong password / tampered bytes / broken header all fail
+/// with a user-facing message.
+pub fn decrypt_backup(data: &[u8], password: &str) -> Result<String, String> {
+    if data.len() < ENC_MIN_BYTES || !data.starts_with(&ENC_MAGIC) {
+        return Err("这不是 RM浏览器加密备份文件（.rmbenc）".to_string());
+    }
+    if data[8] != ENC_KDF_PBKDF2_SHA256 || data[9] != ENC_CIPHER_AES256GCM {
+        return Err("备份文件的加密格式不受支持，请升级 RM浏览器".to_string());
+    }
+    let mut ib = [0u8; 4];
+    ib.copy_from_slice(&data[10..14]);
+    let iterations = u32::from_be_bytes(ib);
+    if !(ENC_MIN_ITERATIONS..=ENC_MAX_ITERATIONS).contains(&iterations) {
+        return Err("备份文件的加密参数异常".to_string());
+    }
+    let salt = &data[14..30];
+    let nonce = &data[30..42];
+    let header = &data[..ENC_HEADER_LEN];
+    let key = pbkdf2_sha256(password.as_bytes(), salt, iterations)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "解密初始化失败".to_string())?;
+    let pt = cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload { msg: &data[ENC_HEADER_LEN..], aad: header },
+        )
+        .map_err(|_| "备份密码不正确，或备份文件已损坏".to_string())?;
+    String::from_utf8(pt).map_err(|_| "解密后的备份内容不是有效的文本".to_string())
+}
+
+/// `RM浏览器账号密码备份-YYYYMMDD-HHMM.csv` → `RM浏览器账号密码备份-YYYYMMDD-HHMM.rmbenc`.
+pub fn encrypted_filename(filename: &str) -> String {
+    let stem = filename
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(filename);
+    format!("{stem}.rmbenc")
+}
+
+/// Outcome of turning a decrypted backup CSV back into vault entries.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RestoreResult {
+    pub added: Vec<Credential>,
+    pub existing: usize,
+    pub skipped: usize,
+}
+
+/// Parse a decrypted backup CSV (same 7 columns as [`build_csv`]) and return the credentials
+/// that are not already in `existing` (dedupe key: lowercased host + lowercased username —
+/// identical to the "import saved passwords" path).
+pub fn restore_credentials(csv_text: &str, existing: &[Credential]) -> RestoreResult {
+    use std::collections::HashSet;
+    let mut res = RestoreResult::default();
+    let rows = crate::import::parse_csv(csv_text.trim_start_matches('\u{feff}'));
+    if rows.len() < 2 {
+        return res;
+    }
+    let header: Vec<String> = rows[0].iter().map(|h| h.trim().to_lowercase()).collect();
+    let find = |names: &[&str]| header.iter().position(|h| names.iter().any(|n| h.contains(n)));
+    let url_i = find(&["url", "网址", "链接"]);
+    let user_i = find(&["username", "user", "用户名", "账号", "login"]);
+    let pw_i = find(&["password", "密码", "pwd"]);
+    let note_i = find(&["备注", "note"]);
+    let (Some(url_i), Some(pw_i)) = (url_i, pw_i) else {
+        return res;
+    };
+    let mut have: HashSet<String> = existing
+        .iter()
+        .map(|c| format!("{}|{}", c.site.to_ascii_lowercase(), c.username.trim().to_ascii_lowercase()))
+        .collect();
+    for r in &rows[1..] {
+        let url = r.get(url_i).map(|s| s.trim()).unwrap_or("");
+        let pw = r.get(pw_i).map(|s| s.as_str()).unwrap_or("");
+        if url.is_empty() || pw.is_empty() {
+            res.skipped += 1;
+            continue;
+        }
+        let Some(host) = crate::vault::host_of(url) else {
+            res.skipped += 1;
+            continue;
+        };
+        let username = user_i
+            .and_then(|i| r.get(i))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let key = format!("{}|{}", host.to_ascii_lowercase(), username.to_ascii_lowercase());
+        if !have.insert(key) {
+            res.existing += 1;
+            continue;
+        }
+        let note = note_i
+            .and_then(|i| r.get(i))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        res.added.push(Credential {
+            site: host,
+            url: url.to_string(),
+            username,
+            password: pw.to_string(),
+            note,
+        });
+    }
+    res
 }
 
 // ------------------------------------------------------------------ relay HTTP client
@@ -792,14 +1013,14 @@ mod tests {
     #[test]
     fn filename_and_write_unique() {
         let name = filename_for(LocalTime { year: 2026, month: 12, day: 22, hour: 22, minute: 45 });
-        assert_eq!(name, "RMB账号密码备份-20261222-2245.csv");
+        assert_eq!(name, "RM浏览器账号密码备份-20261222-2245.csv");
         let dir = std::env::temp_dir().join(format!("rmb-backup-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let p1 = write_unique(&dir, &name, b"one").unwrap();
         let p2 = write_unique(&dir, &name, b"two").unwrap();
         let p3 = write_unique(&dir, "mail.eml", b"eml").unwrap();
         assert_eq!(p1.file_name().unwrap().to_string_lossy(), name);
-        assert_eq!(p2.file_name().unwrap().to_string_lossy(), "RMB账号密码备份-20261222-2245-2.csv");
+        assert_eq!(p2.file_name().unwrap().to_string_lossy(), "RM浏览器账号密码备份-20261222-2245-2.csv");
         assert_eq!(p3.file_name().unwrap().to_string_lossy(), "mail.eml");
         assert_eq!(std::fs::read(&p1).unwrap(), b"one");
         assert_eq!(std::fs::read(&p2).unwrap(), b"two");
@@ -868,6 +1089,107 @@ mod tests {
         clear_verified(&dir);
         assert!(load_verified(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn pbkdf2_sha256_known_vectors() {
+        // RFC 6070-style vectors for PBKDF2-HMAC-SHA256 (verified with Python hashlib).
+        let one = pbkdf2_sha256(b"password", b"salt", 1).unwrap();
+        assert_eq!(
+            one.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        let two = pbkdf2_sha256(b"password", b"salt", 2).unwrap();
+        assert_eq!(
+            two.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+        assert!(pbkdf2_sha256(b"password", b"salt", 0).is_err());
+    }
+
+    #[test]
+    fn encrypted_backup_roundtrip_and_tamper() {
+        // Small iteration count keeps debug-build tests fast; production uses 210 000.
+        let csv = build_csv(&[Row {
+            folder: "工作".into(),
+            title: "示例".into(),
+            url: "https://a.example/".into(),
+            username: "alice".into(),
+            password: "p@ss, \"quoted\"\nline".into(),
+            note: "n".into(),
+            site: "a.example".into(),
+        }]);
+        assert!(validate_backup_password("short").is_err());
+        assert!(validate_backup_password("        ").is_err());
+        assert!(validate_backup_password("12345678").is_ok());
+        let c1 = encrypt_backup_with(&csv, "correct horse", 1_000).unwrap();
+        let c2 = encrypt_backup_with(&csv, "correct horse", 1_000).unwrap();
+        assert_ne!(c1, c2, "fresh salt + nonce per call");
+        assert!(is_encrypted_container(&c1));
+        assert!(!is_encrypted_container(csv.as_bytes()));
+        assert_eq!(decrypt_backup(&c1, "correct horse").unwrap(), csv);
+        // Wrong password must fail, not return garbage.
+        assert!(decrypt_backup(&c1, "wrong horse").is_err());
+        // Tampered ciphertext / header / truncated container must fail too.
+        let mut t = c1.clone();
+        let last = t.len() - 1;
+        t[last] ^= 1;
+        assert!(decrypt_backup(&t, "correct horse").is_err());
+        let mut h = c1.clone();
+        h[10] ^= 1; // iterations field is authenticated as AAD
+        assert!(decrypt_backup(&h, "correct horse").is_err());
+        assert!(decrypt_backup(&c1[..c1.len() - 1], "correct horse").is_err());
+        assert!(decrypt_backup(csv.as_bytes(), "correct horse").is_err());
+        // Small-iteration container parses; below the supported floor is rejected.
+        let weak = encrypt_backup_with(&csv, "correct horse", 1_000).unwrap();
+        assert!(decrypt_backup(&weak, "correct horse").is_ok());
+        assert_eq!(encrypted_filename("RM浏览器账号密码备份-20261227-1500.csv"), "RM浏览器账号密码备份-20261227-1500.rmbenc");
+        assert_eq!(encrypted_filename("RM浏览器账号密码备份-20261227-1500"), "RM浏览器账号密码备份-20261227-1500.rmbenc");
+    }
+
+    #[test]
+    fn restore_from_decrypted_backup_dedupes() {
+        let rows = vec![
+            Row {
+                folder: "工作".into(),
+                title: "A".into(),
+                url: "https://a.example/login".into(),
+                username: "alice".into(),
+                password: "pw-a".into(),
+                note: "n1".into(),
+                site: "a.example".into(),
+            },
+            Row {
+                folder: "工作".into(),
+                title: "B".into(),
+                url: "https://b.example/".into(),
+                username: "bob".into(),
+                password: "pw-b".into(),
+                note: String::new(),
+                site: "b.example".into(),
+            },
+        ];
+        let csv = build_csv(&rows);
+        let existing = vec![Credential {
+            site: "a.example".into(),
+            url: "https://a.example/".into(),
+            username: "Alice".into(),
+            password: "old".into(),
+            note: String::new(),
+        }];
+        let r = restore_credentials(&csv, &existing);
+        assert_eq!(r.added.len(), 1);
+        assert_eq!(r.added[0].site, "b.example");
+        assert_eq!(r.added[0].password, "pw-b");
+        assert_eq!(r.existing, 1);
+        assert_eq!(r.skipped, 0);
+        // Roundtrip through the encrypted container and back into credentials.
+        let sealed = encrypt_backup_with(&csv, "my pass 123", 1_000).unwrap();
+        let opened = decrypt_backup(&sealed, "my pass 123").unwrap();
+        let r2 = restore_credentials(&opened, &[]);
+        assert_eq!(r2.added.len(), 2);
+        assert_eq!(r2.added[0].password, "pw-a");
     }
 
     #[test]

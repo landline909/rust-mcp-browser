@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""RMB Mail relay — email verification codes and account-backup delivery for RMB Browser.
+"""RMBrowser Mail relay — email verification codes and encrypted account-backup forwarding for RMBrowser.
 
 Stdlib only (http.server + sqlite3 + smtplib + email).  Endpoints (JSON, POST unless noted):
 
-  GET  /health                -> {ok, service, version, mode, smtp_configured}
+  GET  /health                -> {ok, service, version, mode, smtp_configured,
+                                  backup_encrypted_only, backup_retention}
   POST /api/verify/send       {email}
        -> {ok, mode, ttl_min, interval_sec, dev_code?}   (dev_code only when mode=="outbox")
   POST /api/verify/check      {email, code}
        -> {ok, token, email, expires_in_days}
   POST /api/backup/send       {email, token, filename, content_b64, count}
-       -> {ok, id, mode, delivered, count, eml_b64?}     (eml_b64 only when mode=="outbox")
+       -> {ok, id, mode, delivered, count, encrypted, retained, eml_b64?}
+       content_b64 MUST be an RMBENC1 container (AES-256-GCM, encrypted on the client with the
+       user's backup password); plaintext CSV is rejected with 400 encrypted_required.
+       The relay only forwards the ciphertext — it never has the password and never sees the
+       account/password plaintext.
 
 Modes:
   smtp    — RMB_MAIL_SMTP_HOST / USER / PASS are configured: mail is really sent.
-  outbox  — SMTP is not configured yet (placeholder): the full RFC 822 message is written to
-            <data>/outbox/*.eml (mode 0600, pruned after RMB_MAIL_OUTBOX_RETENTION_DAYS, default
-            7) and returned to the client as `eml_b64`; `dev_code` is echoed back for
-            verification. Nothing leaves the box. Tokens minted in outbox mode are `v0.*` and
-            are rejected by the relay once SMTP mode is enabled (`v1.*` only).
+  outbox  — SMTP is not configured yet (placeholder): the RFC 822 message is built in memory
+            and returned as `eml_b64`; `dev_code` is echoed back for verification. Nothing
+            leaves the box and NOTHING is written to disk. Tokens minted in outbox mode are
+            `v0.*` and are rejected by the relay once SMTP mode is enabled (`v1.*` only).
+
+Retention: backup mail (ciphertext or otherwise) is never written to disk, never logged and
+never backed up by the relay; it exists only in memory for the duration of one request.
+Earlier builds spooled placeholder `.eml` files under `<data>/outbox`; those are removed on
+startup. The SQLite database only has verification-code hashes and masking-free rate-limit
+events (mailbox + time + counters — no backup content).
 
 Abuse controls: per-email cooldown/daily cap, per-client-IP hourly cap
 (RMB_MAIL_IP_HOURLY, default 30) and a global hourly cap (RMB_MAIL_GLOBAL_HOURLY, default 120).
-Keep the port on a trusted network (the client speaks plain HTTP — see README security notes).
+Keep the port on a trusted network (the client speaks plain HTTP; backup content is encrypted
+end-to-end before upload — see README security notes).
 """
 import base64
 from collections import deque
@@ -43,8 +54,12 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 SERVICE = "rmb-mail"
+# Client-side encrypted backup container (see shell/src/backup.rs): "RMBENC1\0" + header + AES-GCM.
+ENC_MAGIC = b"RMBENC1\x00"
+# magic 8 + kdf 1 + cipher 1 + iterations 4 + salt 16 + nonce 12 + tag 16
+ENC_MIN_BYTES = 8 + 1 + 1 + 4 + 16 + 12 + 16
 
 
 # ------------------------------------------------------------------ configuration
@@ -69,9 +84,11 @@ load_env_file(os.environ.get("RMB_MAIL_ENV", "/etc/rmb-mail.env"))
 BIND = os.environ.get("RMB_MAIL_BIND", "0.0.0.0")
 PORT = int(os.environ.get("RMB_MAIL_PORT", "8096") or "8096")
 DATA = os.environ.get("RMB_MAIL_DATA", "/var/lib/rmb-mail")
-OUTBOX = os.path.join(DATA, "outbox")
+# Legacy spool directory from <= 1.0.1 (placeholder .eml copies). Never written anymore;
+# only enumerated once at startup so old plaintext leftovers are purged.
+LEGACY_OUTBOX = os.path.join(DATA, "outbox")
 DB_PATH = os.path.join(DATA, "rmb-mail.db")
-FROM_NAME = os.environ.get("RMB_MAIL_FROM_NAME", "RMB 浏览器")
+FROM_NAME = os.environ.get("RMB_MAIL_FROM_NAME", "RM浏览器")
 SMTP_HOST = os.environ.get("RMB_MAIL_SMTP_HOST", "").strip()
 SMTP_PORT = int(os.environ.get("RMB_MAIL_SMTP_PORT", "465") or "465")
 SMTP_USER = os.environ.get("RMB_MAIL_SMTP_USER", "").strip()
@@ -87,18 +104,15 @@ TOKEN_TTL = 30 * 86400  # verified email stays valid for 30 days
 MAX_BACKUPS_PER_DAY = 20
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_ATTACH_BYTES = 2 * 1024 * 1024
-OUTBOX_RETENTION_DAYS = max(0, int(os.environ.get("RMB_MAIL_OUTBOX_RETENTION_DAYS", "7") or "7"))
 # Anti-abuse (mainly for when SMTP is switched on): per-client-IP and global hourly caps.
 IP_HOURLY_LIMIT = max(0, int(os.environ.get("RMB_MAIL_IP_HOURLY", "30") or "0"))
 GLOBAL_HOURLY_LIMIT = max(0, int(os.environ.get("RMB_MAIL_GLOBAL_HOURLY", "120") or "0"))
 
 os.makedirs(DATA, mode=0o700, exist_ok=True)
-os.makedirs(OUTBOX, mode=0o700, exist_ok=True)
-for _d in (DATA, OUTBOX):
-    try:
-        os.chmod(_d, 0o700)
-    except OSError:
-        pass
+try:
+    os.chmod(DATA, 0o700)
+except OSError:
+    pass
 
 
 def _read_secret():
@@ -171,28 +185,40 @@ def init_db():
             cutoff = time.time() - 60 * 86400
             conn.execute("DELETE FROM codes WHERE created_at < ?", (cutoff,))
             conn.execute("DELETE FROM events WHERE created_at < ?", (cutoff,))
+            # Older builds stored the attachment name in events.detail; drop it so no trace of
+            # past backups lingers in the rate-limit table.
+            conn.execute("UPDATE events SET detail='' WHERE kind='backup_sent' AND detail LIKE '%file=%'")
             conn.commit()
         finally:
             conn.close()
 
 
-def prune_outbox(now=None):
-    """Outbox messages carry the backup CSV (plaintext credentials): keep them only briefly."""
-    if OUTBOX_RETENTION_DAYS <= 0:
-        return
-    cutoff = (now or time.time()) - OUTBOX_RETENTION_DAYS * 86400
+def purge_legacy_outbox():
+    """Earlier builds spooled placeholder .eml files (verification codes / plaintext backups at
+    the time) under <data>/outbox. The relay no longer writes mail to disk at all; remove any
+    leftovers so nothing is retained."""
+    removed = 0
     try:
-        for name in os.listdir(OUTBOX):
-            if not name.endswith(".eml"):
-                continue
-            path = os.path.join(OUTBOX, name)
+        for name in os.listdir(LEGACY_OUTBOX):
+            path = os.path.join(LEGACY_OUTBOX, name)
             try:
-                if os.path.getmtime(path) < cutoff:
+                if os.path.isfile(path) or os.path.islink(path):
                     os.remove(path)
+                    removed += 1
+                elif os.path.isdir(path):
+                    import shutil
+                    shutil.rmtree(path)
+                    removed += 1
             except OSError:
                 pass
+        try:
+            os.rmdir(LEGACY_OUTBOX)
+        except OSError:
+            pass
     except OSError:
         pass
+    if removed:
+        log("purged %d legacy outbox file(s) from %s" % (removed, LEGACY_OUTBOX))
 
 
 def log(msg):
@@ -319,14 +345,16 @@ def sanitize_filename(raw):
     bad = '<>:"/\\|?*'
     name = "".join("_" if (c in bad or ord(c) < 32) else c for c in name)
     if not name:
-        name = "RMB账号密码备份.csv"
+        name = "RM浏览器账号密码备份.csv"
     low = name.lower()
-    if not low.endswith(".csv"):
-        name += ".csv"
-    if len(name) > 120:
-        stem, ext = name[:-4], name[-4:]
-        name = stem[: 120 - len(ext)] + ext
-    return name
+    if low.endswith(".csv"):
+        name = name[:-4]
+    elif low.endswith(".rmbenc"):
+        name = name[:-7]
+    if not name:
+        name = "RM浏览器账号密码备份"
+    # Backups are always sent as the client-encrypted container (.rmbenc), never as plain CSV.
+    return name[:113] + ".rmbenc"
 
 
 # ------------------------------------------------------------------ mail
@@ -340,7 +368,7 @@ def build_message(to, subject, text, attachment=None):
     msg.set_content(text, charset="utf-8")
     if attachment:
         name, data = attachment
-        msg.add_attachment(data, maintype="text", subtype="csv", filename=name)
+        msg.add_attachment(data, maintype="application", subtype="octet-stream", filename=name)
     return msg
 
 
@@ -369,35 +397,29 @@ def send_mail(to, subject, text, attachment=None):
         except Exception as e:  # noqa: BLE001
             raise RuntimeError("%s: %s" % (type(e).__name__, e))
         return "smtp", None
-    # outbox placeholder: persist the exact message that would be sent
-    raw = msg.as_bytes()
-    prune_outbox()
-    name = "%d-%s.eml" % (int(time.time() * 1000), secrets.token_hex(3))
-    path = os.path.join(OUTBOX, name)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(raw)
-    return "outbox", raw
+    # outbox placeholder: build the message in memory only — no file, no disk retention.
+    return "outbox", msg.as_bytes()
 
 
 def verify_mail_text(code):
     return (
         "你好，\n\n"
-        "你正在 RMB 浏览器中验证邮箱，验证码是：\n\n"
+        "你正在 RM浏览器中验证邮箱，验证码是：\n\n"
         "    %s\n\n"
         "验证码 10 分钟内有效。如果不是你本人操作，请忽略这封邮件。\n\n"
-        "—— RMB 浏览器 · 账号备份\n" % code
+        "—— RM浏览器 · 账号备份\n" % code
     )
 
 
 def backup_mail_text(count, filename):
     return (
         "你好，\n\n"
-        "这是从 RMB 浏览器发送的账号密码备份：共 %d 条，来自收藏夹里已保存的网址账号。\n\n"
+        "这是从 RM浏览器发送的加密账号备份：共 %d 条，来自收藏夹里已保存的网址账号。\n\n"
         "附件：%s\n"
-        "（CSV，UTF-8 带 BOM，可用 Excel / WPS 直接打开）\n\n"
-        "安全提示：附件包含明文账号与密码，请妥善保管本邮件；导入完成后建议删除这封邮件。\n\n"
-        "—— RMB 浏览器 · 账号备份\n" % (count, filename)
+        "（由你的备份密码在本机加密后上传的密文，AES-256-GCM；中转服务器不保存、不备份）\n\n"
+        "恢复方法：在 RM浏览器「账号备份」窗口点「从加密备份恢复」，选择这个附件并输入备份密码。\n"
+        "安全提示：备份密码不会随邮件发送，请自己记牢；收到并导入后建议删除这封邮件。\n\n"
+        "—— RM浏览器 · 账号备份（加密转发）\n" % (count, filename)
     )
 
 
@@ -442,7 +464,7 @@ def api_verify_send(body):
             conn.commit()
         finally:
             conn.close()
-    subject = "【RMB 浏览器】邮箱验证码"
+    subject = "【RM浏览器】邮箱验证码"
     try:
         mode, _ = send_mail(email, subject, verify_mail_text(code))
     except Exception as e:  # noqa: BLE001
@@ -526,6 +548,14 @@ def api_backup_send(body):
         raise ApiError(400, "bad_content", "备份文件内容无效")
     if not data or len(data) > MAX_ATTACH_BYTES:
         raise ApiError(400, "bad_content", "备份文件为空或超过 2MB 上限")
+    # Zero-knowledge relay: only client-encrypted containers are forwarded. Plaintext CSV (old
+    # clients / anything else) is refused so the server never handles raw credentials.
+    if len(data) < ENC_MIN_BYTES or not data.startswith(ENC_MAGIC):
+        raise ApiError(
+            400,
+            "encrypted_required",
+            "账号备份只接受本机加密后的密文，服务器不接收明文账号密码；请把 RM浏览器升级到 0.7.26 或以上",
+        )
     try:
         count = int(body.get("count") or 0)
     except Exception:
@@ -546,7 +576,7 @@ def api_backup_send(body):
             conn.commit()
         finally:
             conn.close()
-    subject = "【RMB 浏览器】账号密码备份 · %s" % time.strftime("%Y-%m-%d %H:%M")
+    subject = "【RM浏览器】加密账号密码备份 · %s" % time.strftime("%Y-%m-%d %H:%M")
     try:
         mode, eml = send_mail(email, subject, backup_mail_text(count, filename), attachment=(filename, data))
     except Exception as e:  # noqa: BLE001
@@ -564,13 +594,21 @@ def api_backup_send(body):
         try:
             conn.execute(
                 "UPDATE events SET detail=? WHERE id=?",
-                ("mode=%s bytes=%d rows=%d file=%s" % (mode, len(data), count, filename), event_id),
+                ("mode=%s bytes=%d rows=%d enc=1" % (mode, len(data), count), event_id),
             )
             conn.commit()
         finally:
             conn.close()
     log("backup/send email=%s mode=%s bytes=%d rows=%d" % (mask_email(email), mode, len(data), count))
-    out = {"ok": True, "id": secrets.token_hex(6), "mode": mode, "delivered": mode == "smtp", "count": count}
+    out = {
+        "ok": True,
+        "id": secrets.token_hex(6),
+        "mode": mode,
+        "delivered": mode == "smtp",
+        "count": count,
+        "encrypted": True,
+        "retained": False,
+    }
     if eml is not None:
         out["eml_b64"] = base64.b64encode(eml).decode("ascii")
     return out
@@ -611,6 +649,8 @@ class Handler(BaseHTTPRequestHandler):
                     "version": VERSION,
                     "mode": "smtp" if SMTP_MODE else "outbox",
                     "smtp_configured": SMTP_MODE,
+                    "backup_encrypted_only": True,
+                    "backup_retention": "none",
                     "time": int(time.time()),
                 },
             )
@@ -656,12 +696,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
-    prune_outbox()
+    purge_legacy_outbox()
     srv = ThreadingHTTPServer((BIND, PORT), Handler)
     srv.daemon_threads = True
-    log("rmb-mail %s listening on %s:%d mode=%s data=%s" % (VERSION, BIND, PORT, "smtp" if SMTP_MODE else "outbox", DATA))
+    log("rmb-mail %s listening on %s:%d mode=%s data=%s (encrypted-only relay, zero backup retention)" % (VERSION, BIND, PORT, "smtp" if SMTP_MODE else "outbox", DATA))
     if not SMTP_MODE:
-        log("NOTE outbox placeholder mode: no mail leaves this host; keep port %d on a trusted network" % PORT)
+        log("NOTE outbox placeholder mode: no mail leaves this host and nothing is written to disk; keep port %d on a trusted network" % PORT)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -1,6 +1,6 @@
 [package]
 name = "rmb-shell"
-version = "0.7.25"
+version = "0.7.26"
 edition = "2021"
 description = "CEF-based native browser shell for rust-mcp-browser"
 license = "AGPL-3.0-or-later"
@@ -10,6 +10,8 @@ publish = false
 cef = { version = "158.1.1", default-features = false }
 aes-gcm = "0.10"
 base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
 png = "0.18"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
@@ -26,6 +28,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Registry",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

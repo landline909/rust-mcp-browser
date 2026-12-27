@@ -1,5 +1,5 @@
 [Unit]
-Description=RMB Mail relay (email verification + account backup)
+Description=RMBrowser Mail relay (email verification + account backup)
 After=network-online.target
 Wants=network-online.target
 

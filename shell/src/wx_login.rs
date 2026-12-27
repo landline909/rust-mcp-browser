@@ -424,7 +424,7 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
     let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let x = ((sw - width) / 2).max(0);
     let y = ((sh - height) / 2).max(0);
-    let title = HSTRING::from("微信登录 - RMB浏览器");
+    let title = HSTRING::from("微信登录 - RM浏览器");
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),

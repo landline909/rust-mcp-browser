@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""rmb-browser: unified CLI for scripts and agents to drive RMB Browser (rmb-shell).
+"""rmb-browser: unified CLI for scripts and agents to drive RMBrowser (rmb-shell).
 
 Wraps rmb-shell's loopback control port (POST /control/open, /control/space) and CDP port.
 Like ego-browser, the agent works in a visible window inside its own task Space: `ensure`
@@ -10,7 +10,7 @@ user's own 9222 instance; pass RMB_CDP_PROBE_PORTS / --cdp-port only when you me
 another rmb-shell.
 
 Install layout (0.7.21+): the setup exe places rmb-shell.exe, rust-mcp-browser.exe and ocr/
-in the same folder (%LOCALAPPDATA%\\Programs\\RMB Browser) and runs
+in the same folder (%LOCALAPPDATA%\\Programs\\RMBrowser) and runs
 `rmb-shell.exe --write-mcp-config` to register the `rmb-browser` connector in
 `%USERPROFILE%\\.workbuddy\\mcp.json` (skipped when WorkBuddy is absent). Re-run that command
 by hand if the connector is missing or files were moved; `find_exe` below prefers the
@@ -52,7 +52,7 @@ class CliError(Exception):
 def _base_dir():
     if os.name == "nt":
         local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-        return os.path.join(local, "RMB Browser")
+        return os.path.join(local, "RMBrowser")
     return os.path.join(os.path.expanduser("~"), ".local", "share", "rmb-browser")
 
 
@@ -269,13 +269,13 @@ def find_exe(explicit):
     if os.name == "nt":
         local = os.environ.get("LOCALAPPDATA", "")
         if local:
-            found = check(os.path.join(local, "Programs", "RMB Browser", name), "LOCALAPPDATA")
+            found = check(os.path.join(local, "Programs", "RMBrowser", name), "LOCALAPPDATA")
             if found:
                 return found, tried
         for var in ("ProgramFiles", "ProgramFiles(x86)"):
             pf = os.environ.get(var, "")
             if pf:
-                found = check(os.path.join(pf, "RMB Browser", name), var)
+                found = check(os.path.join(pf, "RMBrowser", name), var)
                 if found:
                     return found, tried
 
@@ -697,7 +697,7 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="rmb-browser.py",
         description=(
-            "Unified CLI for agents/scripts to drive RMB Browser (rmb-shell) in a visible "
+            "Unified CLI for agents/scripts to drive RMBrowser (rmb-shell) in a visible "
             "window, ego-style: `ensure` reuses the agent instance recorded in its state file "
             "(or a port given via RMB_CDP_PROBE_PORTS / --cdp-port) or starts a visible one "
             "and creates a task Space (default name \"Agent 任务\", override with --title or "
@@ -708,7 +708,7 @@ def build_parser():
         epilog=(
             "environment: RMB_CDP_PROBE_PORTS (optional extra CDP ports to reuse, e.g. 9345; "
             "the default 9222 user instance is not probed), RMB_SHELL_EXE / RMB_SHELL_PATH, "
-            "RMB_AGENT_DATA_DIR (default %LOCALAPPDATA%\\RMB Browser\\agent-data on Windows, "
+            "RMB_AGENT_DATA_DIR (default %LOCALAPPDATA%\\RMBrowser\\agent-data on Windows, "
             "~/.local/share/rmb-browser/agent-data elsewhere), RMB_TASK_TITLE (task Space name). "
             "Connector setup: install dir (or this CLI's install dir lookup) holds "
             "rmb-shell.exe + rust-mcp-browser.exe; run `rmb-shell.exe --write-mcp-config` to "
