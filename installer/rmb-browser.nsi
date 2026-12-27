@@ -20,7 +20,7 @@ RequestExecutionLevel user
 !define APP_ID        "RMBBrowser"
 !define APP_EXE       "rmb-shell.exe"
 !define MCP_EXE       "rust-mcp-browser.exe"
-!define APP_VER       "0.7.24"
+!define APP_VER       "0.7.25"
 !define APP_PUBLISHER "RMB"
 !define APP_URL       "https://www.bing.com/"
 !define APP_ARGS      "--url=${APP_URL} --disable-gpu"
@@ -45,7 +45,7 @@ BrandingText "${APP_NAME} ${APP_VER}"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
-VIProductVersion "0.7.24.0"
+VIProductVersion "0.7.25.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VER}"
@@ -90,9 +90,6 @@ Section "RMB Browser（必需）" SEC_MAIN
   ; update), the installer process is a child of rmb-shell.exe, so /T kills the installer
   ; itself mid-install (no finish page, no relaunch). CEF helpers are all rmb-shell.exe too,
   ; so /IM alone stops the whole browser.
-  ; The MCP server (rust-mcp-browser.exe) is a stdio child spawned by AI tools, not by the
-  ; browser: do NOT taskkill it here. Docs/finish page tell users to fully exit AI tools
-  ; before upgrading so their old MCP process is gone before files are replaced.
   nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE}`
   Pop $0
   Sleep 700
@@ -100,9 +97,34 @@ Section "RMB Browser（必需）" SEC_MAIN
   nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE}`
   Pop $0
   Sleep 500
+  ; The MCP server (rust-mcp-browser.exe) is a stdio child spawned by AI tools, not by the
+  ; browser, and the AI tool is usually still running during an in-place upgrade, so the exe is
+  ; locked and File /r stops with "无法打开要写入的文件". Killing it would cut that live session;
+  ; instead rename the running exe out of the way (allowed by Windows for a loaded image in the
+  ; same folder) and write the new file at the normal path — the next MCP launch picks it up.
+  ; If the rename is refused, taskkill once and retry; then plain Delete; only then stop with a
+  ; clear message. The stale .old copy is removed after the payload (or by the next upgrade).
+  IfFileExists "$INSTDIR\${MCP_EXE}" 0 mcp_ready
+    Delete "$INSTDIR\${MCP_EXE}.old"
+    Rename "$INSTDIR\${MCP_EXE}" "$INSTDIR\${MCP_EXE}.old"
+    IfFileExists "$INSTDIR\${MCP_EXE}" 0 mcp_ready
+    nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM ${MCP_EXE}`
+    Pop $0
+    Sleep 400
+    Rename "$INSTDIR\${MCP_EXE}" "$INSTDIR\${MCP_EXE}.old"
+    IfFileExists "$INSTDIR\${MCP_EXE}" 0 mcp_ready
+    Delete "$INSTDIR\${MCP_EXE}"
+    IfFileExists "$INSTDIR\${MCP_EXE}" mcp_stuck mcp_ready
+  mcp_stuck:
+    IfSilent mcp_stuck_silent
+    MessageBox MB_ICONSTOP|MB_OK "无法更新 ${MCP_EXE}：它正被 AI 工具（WorkBuddy、Cursor 等）占用。$\r$\n请完全退出这些 AI 工具后重新运行安装程序。"
+  mcp_stuck_silent:
+    Abort
+  mcp_ready:
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File /r "${PAYLOAD_DIR}\*.*"
+  Delete "$INSTDIR\${MCP_EXE}.old"
 
   ; Start Menu
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"

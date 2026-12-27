@@ -1,6 +1,6 @@
 [package]
 name = "rust-mcp-browser"
-version = "0.7.24"
+version = "0.7.25"
 edition = "2024"
 rust-version = "1.85"
 description = "MCP server that drives a local Chromium-based browser over CDP, written in Rust"
