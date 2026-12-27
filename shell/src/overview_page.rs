@@ -105,8 +105,9 @@ kbd{
   overflow:hidden;isolation:isolate;
   transition:transform .22s var(--ease),box-shadow .22s var(--ease),border-color .22s var(--ease);
   animation:rise .5s var(--ease) both;animation-delay:calc(var(--i,0)*60ms + 40ms);
-  -webkit-user-drag:none;user-select:none;outline:none;
+  -webkit-user-drag:none;user-select:none;outline:none;cursor:pointer;
 }
+.card:focus-within{outline:2px solid var(--accent,#1a73e8);outline-offset:3px;}
 .card:hover{
   transform:translateY(-4px);
   border-color:color-mix(in oklab,var(--accent,#1a73e8) 40%,#fff);
@@ -133,6 +134,7 @@ kbd{
 .empty-title{font-size:13.5px;font-weight:600;letter-spacing:.02em;color:rgba(255,255,255,.92);text-shadow:0 1px 2px rgba(0,0,0,.12);}
 .empty-hint{font-size:11px;letter-spacing:.02em;color:rgba(255,255,255,.64);}
 .mock-bar{display:flex;align-items:center;gap:8px;flex:0 0 auto;}
+.mock.has-owner .mock-bar{padding-left:62px;}
 .dots{display:flex;gap:4px;flex:0 0 auto;}
 .dots i{width:6px;height:6px;border-radius:50%;background:rgba(255,255,255,.48);}
 .url{
@@ -155,10 +157,24 @@ kbd{
 .skeleton i:nth-child(2){width:62%;opacity:.78;}
 .skeleton i:nth-child(3){width:40%;opacity:.55;}
 .badge{
-  position:absolute;right:11px;top:10px;padding:3px 9px;border-radius:999px;
+  position:absolute;right:44px;top:10px;padding:3px 9px;border-radius:999px;
   font-size:10.5px;font-weight:600;letter-spacing:.03em;color:#fff;
   background:rgba(255,255,255,.22);border:1px solid rgba(255,255,255,.34);
   box-shadow:0 2px 8px rgba(3,10,26,.18);backdrop-filter:blur(6px);
+}
+.hit{position:absolute;inset:0;z-index:1;border-radius:inherit;}
+.card .x{
+  position:absolute;right:10px;top:10px;z-index:2;width:24px;height:24px;border-radius:50%;
+  display:grid;place-items:center;color:#fff;text-decoration:none;
+  background:rgba(12,20,40,.42);border:1px solid rgba(255,255,255,.38);
+  box-shadow:0 2px 8px rgba(3,10,26,.18);backdrop-filter:blur(6px);
+  transition:background .18s var(--ease),border-color .18s var(--ease),transform .18s var(--ease);
+}
+.card .x:hover{background:#d93025;border-color:#d93025;transform:scale(1.08);}
+.card .x:focus-visible{outline:2px solid #fff;outline-offset:2px;}
+.notice{
+  display:inline-flex;align-items:center;gap:7px;margin:0 0 16px;padding:7px 12px;
+  border-radius:10px;font-size:12.5px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;
 }
 .badge.owner{
   right:auto;left:11px;background:rgba(12,20,40,.42);border-color:rgba(255,255,255,.42);
@@ -270,11 +286,13 @@ html.dark .ai-state.busy{color:#8ab4f8}
 html.dark .ai-state.taken{color:#bdc1c6}
 html.dark .ai-state.stopped{color:#f28b82}
 html.dark .ai-state.completed{color:#81c995}
+html.dark .notice{color:#fbd38d;background:rgba(146,64,14,.25);border-color:rgba(251,211,141,.28)}
 "#;
 
 const LOCK_SVG: &str = r#"<svg width="9" height="9" viewBox="0 0 10 10" fill="none" aria-hidden="true"><rect x="2" y="4.4" width="6" height="4.6" rx="1.2" stroke="currentColor" stroke-width="1.1"/><path d="M3.4 4.4V3.2a1.6 1.6 0 0 1 3.2 0v1.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>"#;
 const ARROW_SVG: &str = r#"<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.6 6h6.6M6.4 3.2 9.2 6l-2.8 2.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const PLUS_SVG: &str = r#"<svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 4.4v11.2M4.4 10h11.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>"#;
+const CLOSE_SVG: &str = r#"<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>"#;
 
 /// Header status chip for the AI control state ("" | busy | taken | stopped | completed).
 fn status_chip(status: &str) -> String {
@@ -289,12 +307,23 @@ fn status_chip(status: &str) -> String {
 }
 
 pub fn render(spaces: &[OverviewSpace]) -> String {
-    render_with_status(spaces, "")
+    render_with(spaces, "", "")
 }
 
 /// Like `render`, plus a header status chip for the live AI control state (ego-aligned).
 pub fn render_with_status(spaces: &[OverviewSpace], ai_status: &str) -> String {
+    render_with(spaces, ai_status, "")
+}
+
+/// Full render: status chip + optional one-line notice (e.g. why a close was refused).
+pub fn render_with(spaces: &[OverviewSpace], ai_status: &str, notice: &str) -> String {
     let status_html = status_chip(ai_status);
+    let notice_html = if notice.trim().is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div class="notice" role="status">{}</div>"#, esc(notice.trim()))
+    };
+    let can_close = spaces.len() > 1;
     let total_tabs: usize = spaces.iter().map(|s| s.tabs).sum();
     let mut cards = String::new();
     for (i, s) in spaces.iter().enumerate() {
@@ -328,18 +357,32 @@ pub fn render_with_status(spaces: &[OverviewSpace], ai_status: &str) -> String {
         } else {
             ""
         };
+        let owner_cls = match s.ownership.as_str() {
+            "agentDelegatedToUser" | "agent" => " has-owner",
+            _ => "",
+        };
         let owner_badge = match s.ownership.as_str() {
             "agentDelegatedToUser" => r#"<span class="badge owner" title="AI 任务结束后留给你的空间">AI 留下</span>"#,
             "agent" => r#"<span class="badge owner" title="AI 正在使用的任务空间">AI 任务</span>"#,
             _ => "",
         };
+        let close_link = if can_close {
+            format!(
+                r#"<a class="x" href="rmb-overview://close/{i}" title="关闭这个空间（会关闭它里面的标签）" aria-label="关闭空间 {name}" draggable="false">{close}</a>"#,
+                i = i, name = name, close = CLOSE_SVG,
+            )
+        } else {
+            String::new()
+        };
         cards.push_str(&format!(
-            r#"<a class="card{empty_cls}{active_cls}" href="rmb-overview://space/{i}" style="--accent:{accent};--i:{i}" aria-label="切换到空间 {name}" draggable="false"><div class="preview"><div class="mock{empty_cls}"><div class="mock-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">{lock}{host}</span></div>{preview_body}{owner_badge}{current_badge}</div></div><div class="meta"><span class="dot"></span><span class="name">{name}</span><span class="count">{count_label}</span><span class="go">{arrow}</span></div></a>"#,
+            r#"<div class="card{empty_cls}{active_cls}" style="--accent:{accent};--i:{i}"><a class="hit" href="rmb-overview://space/{i}" aria-label="切换到空间 {name}" draggable="false"></a>{close_link}<div class="preview"><div class="mock{empty_cls}{owner_cls}"><div class="mock-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">{lock}{host}</span></div>{preview_body}{owner_badge}{current_badge}</div></div><div class="meta"><span class="dot"></span><span class="name">{name}</span><span class="count">{count_label}</span><span class="go">{arrow}</span></div></div>"#,
             empty_cls = if empty { " empty" } else { "" },
+            owner_cls = owner_cls,
             active_cls = if s.active { " active" } else { "" },
             i = i,
             accent = accent,
             name = name,
+            close_link = close_link,
             lock = LOCK_SVG,
             host = host,
             preview_body = preview_body,
@@ -361,13 +404,14 @@ pub fn render_with_status(spaces: &[OverviewSpace], ai_status: &str) -> String {
     let scheme = if dark { "dark" } else { "light" };
     let dark_style = if dark { DARK_STYLE } else { "" };
     format!(
-        r#"<!doctype html><html lang="zh-CN"{html_class}><head><meta charset="utf-8"><meta name="color-scheme" content="{scheme}"><title>空间总览</title><style>{style}{dark_style}</style></head><body><main class="page"><header class="top"><div><h1>我的空间</h1><p class="sub">{n} 个空间 · 共 {total} 个标签</p></div><div class="esc">{status_html}<kbd>Esc</kbd><span>返回当前页面</span></div></header><section class="grid">{cards}</section></main></body></html>"#,
+        r#"<!doctype html><html lang="zh-CN"{html_class}><head><meta charset="utf-8"><meta name="color-scheme" content="{scheme}"><title>空间总览</title><style>{style}{dark_style}</style></head><body><main class="page"><header class="top"><div><h1>我的空间</h1><p class="sub">{n} 个空间 · 共 {total} 个标签</p></div><div class="esc">{status_html}<kbd>Esc</kbd><span>返回当前页面</span></div></header>{notice_html}<section class="grid">{cards}</section></main></body></html>"#,
         style = STYLE,
         dark_style = dark_style,
         html_class = html_class,
         scheme = scheme,
         n = spaces.len(),
         total = total_tabs,
+        notice_html = notice_html,
         cards = cards,
         status_html = status_html,
     )
@@ -405,6 +449,9 @@ mod tests {
         let html = render(&sample());
         assert!(html.contains("href=\"rmb-overview://space/0\""));
         assert!(html.contains("href=\"rmb-overview://space/1\""));
+        assert!(html.contains("href=\"rmb-overview://close/0\""));
+        assert!(html.contains("href=\"rmb-overview://close/1\""));
+        assert!(!render(&sample()[..1]).contains("rmb-overview://close/"));
         assert!(html.contains("href=\"rmb-overview://new\""));
         assert!(html.contains("工作 &lt;daily&gt;"));
         assert!(html.contains("bing.com"));
@@ -413,6 +460,14 @@ mod tests {
         assert!(html.contains("空空间"));
         assert!(html.contains("当前"));
         assert!(!html.contains("class=\"badge\">1 个标签"));
+    }
+
+    #[test]
+    fn notice_is_rendered_only_when_set() {
+        assert!(!render(&sample()).contains("class=\"notice\""));
+        let html = render_with(&sample(), "", "AI 正在操作，先终止任务");
+        assert!(html.contains(r#"<div class="notice" role="status">AI 正在操作，先终止任务</div>"#));
+        assert!(render_with(&sample(), "", "<b>x</b>").contains("&lt;b&gt;x&lt;/b&gt;"));
     }
 
     #[test]

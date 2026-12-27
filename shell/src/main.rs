@@ -2930,6 +2930,8 @@ fn icon_png(glyph: u32, color: u32, size: u32) -> Option<&'static [u8]> {
         (0xE8B7, ICON_DARK, 14) => include_bytes!("icons/e8b7_1f1f1f_14.png"),
         (0xE777, ICON_GRAY, 14) => include_bytes!("icons/e777_5f6368_14.png"),
         (0xE777, ICON_DARK, 14) => include_bytes!("icons/e777_1f1f1f_14.png"),
+        (0xE777, ICON_GRAY, 16) => include_bytes!("icons/e777_5f6368_16.png"),
+        (0xE777, ICON_DARK, 16) => include_bytes!("icons/e777_1f1f1f_16.png"),
         (0xE715, ICON_GRAY, 14) => include_bytes!("icons/e715_5f6368_14.png"),
         (0xE715, ICON_DARK, 14) => include_bytes!("icons/e715_1f1f1f_14.png"),
         (0xE8BB, ICON_GRAY, 14) => include_bytes!("icons/e8bb_5f6368_14.png"),
@@ -2986,6 +2988,8 @@ fn icon_png(glyph: u32, color: u32, size: u32) -> Option<&'static [u8]> {
         (0xE8B7, ICON_DARK_DARK, 14) => include_bytes!("icons/e8b7_e8eaed_14.png"),
         (0xE777, ICON_GRAY_DARK, 14) => include_bytes!("icons/e777_9aa0a6_14.png"),
         (0xE777, ICON_DARK_DARK, 14) => include_bytes!("icons/e777_e8eaed_14.png"),
+        (0xE777, ICON_GRAY_DARK, 16) => include_bytes!("icons/e777_9aa0a6_16.png"),
+        (0xE777, ICON_DARK_DARK, 16) => include_bytes!("icons/e777_e8eaed_16.png"),
         (0xE715, ICON_GRAY_DARK, 14) => include_bytes!("icons/e715_9aa0a6_14.png"),
         (0xE715, ICON_DARK_DARK, 14) => include_bytes!("icons/e715_e8eaed_14.png"),
         (0xE8BB, ICON_GRAY_DARK, 14) => include_bytes!("icons/e8bb_9aa0a6_14.png"),
@@ -5274,6 +5278,7 @@ fn set_space_overview(open: bool) {
         return;
     }
     if open {
+        set_overview_notice("");
         close_space_preview();
         ensure_overview_page();
     } else {
@@ -5287,6 +5292,31 @@ fn set_space_overview(open: bool) {
 thread_local! {
     /// The embedded HTML view that renders the Space overview (built lazily on first open).
     static OVERVIEW_VIEW: RefCell<Option<BrowserView>> = const { RefCell::new(None) };
+    /// One-line notice shown above the overview grid (e.g. why a close was refused).
+    static OVERVIEW_NOTICE: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn set_overview_notice(msg: &str) {
+    OVERVIEW_NOTICE.with(|cell| *cell.borrow_mut() = msg.to_string());
+}
+
+fn overview_notice() -> String {
+    OVERVIEW_NOTICE.with(|cell| cell.borrow().clone())
+}
+
+/// Same protection as `/control/space?op=close` for the AI-driven case: while a task is
+/// actively driving the browser, the user's close button in the overview is refused with
+/// a hint to stop/take over first. After the user stopped or took over (or the task ended)
+/// the human may close Spaces freely — the MCP guard still applies to AI callers.
+fn overview_space_close_blocked() -> Option<String> {
+    let now = control_now_ms();
+    let mut st = control_state().lock().unwrap();
+    tick_completed(&mut st, now);
+    if (st.task_active || control_busy(&st)) && !st.stopped && !st.taken_over {
+        Some("AI 正在操作，暂时不能关闭空间：先在底部任务条点「终止任务」或「接管」。".to_string())
+    } else {
+        None
+    }
 }
 
 /// Snapshot of all Spaces for the overview page (active tab title / URL per Space).
@@ -5336,7 +5366,12 @@ fn overview_ai_status() -> &'static str {
 }
 
 fn overview_data_url() -> String {
-    let html = overview_page::render_with_status(&overview_snapshot(), overview_ai_status());
+    let notice = overview_notice();
+    let html = overview_page::render_with(
+        &overview_snapshot(),
+        overview_ai_status(),
+        &notice,
+    );
     format!(
         "data:text/html;charset=utf-8;base64,{}",
         B64.encode(html.as_bytes())
@@ -5416,7 +5451,10 @@ wrap_task! {
         fn execute(&self) {
             dbg_ui!("[rmb-overview] action {}", self.action);
             match self.action.as_str() {
-                "refresh" => reload_overview_page(),
+                "refresh" => {
+                    set_overview_notice("");
+                    reload_overview_page();
+                }
                 "close" => set_space_overview(false),
                 "open" => set_space_overview(true),
                 "diag" => {
@@ -5447,11 +5485,39 @@ wrap_task! {
                     });
                 }
                 "new" => {
+                    set_overview_notice("");
                     set_space_overview(false);
                     open_space_dialog();
                 }
                 other => {
                     if let Some(idx) = other
+                        .strip_prefix("close/")
+                        .and_then(|rest| rest.parse::<usize>().ok())
+                    {
+                        let id = UI.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .and_then(|ui| ui.spaces.get(idx).map(|s| s.id))
+                        });
+                        let Some(id) = id else {
+                            set_overview_notice("这个空间已经不在了。");
+                            reload_overview_page();
+                            return;
+                        };
+                        if let Some(msg) = overview_space_close_blocked() {
+                            set_overview_notice(&msg);
+                            reload_overview_page();
+                            return;
+                        }
+                        if close_space_now(id) {
+                            set_overview_notice("");
+                            dbg_ui!("[rmb-space] closed from overview idx={idx} id={id}");
+                        } else {
+                            set_overview_notice("至少保留一个空间，最后一个空间不能关闭。");
+                            dbg_ui!("[rmb-space] overview close refused idx={idx} id={id}");
+                        }
+                        reload_overview_page();
+                    } else if let Some(idx) = other
                         .strip_prefix("space/")
                         .and_then(|rest| rest.parse::<usize>().ok())
                     {
@@ -5462,6 +5528,7 @@ wrap_task! {
                                 .unwrap_or(false)
                         });
                         if exists {
+                            set_overview_notice("");
                             set_space_overview(false);
                             switch_space_index(idx);
                         }
@@ -9092,7 +9159,7 @@ wrap_button_delegate! {
     struct RmbCheckUpdateButton {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 76, height: 32 }
+            Size { width: 30, height: 32 }
         }
     }
     impl ButtonDelegate {
