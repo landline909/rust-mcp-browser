@@ -9,6 +9,9 @@ pub struct OverviewSpace {
     pub name: String,
     /// ARGB colour of the Space (alpha byte is ignored).
     pub color: u32,
+    /// Ownership metadata from `spaces.json`: "user" / "agent" / "agentDelegatedToUser".
+    /// Anything other than the user's own Space gets a badge (「AI 留下」 / 「AI 任务」).
+    pub ownership: String,
     pub tabs: usize,
     pub title: String,
     pub url: String,
@@ -156,6 +159,9 @@ kbd{
   font-size:10.5px;font-weight:600;letter-spacing:.03em;color:#fff;
   background:rgba(255,255,255,.22);border:1px solid rgba(255,255,255,.34);
   box-shadow:0 2px 8px rgba(3,10,26,.18);backdrop-filter:blur(6px);
+}
+.badge.owner{
+  right:auto;left:11px;background:rgba(12,20,40,.42);border-color:rgba(255,255,255,.42);
 }
 .card.active{border-color:color-mix(in oklab,var(--accent) 26%,var(--line));}
 
@@ -322,8 +328,13 @@ pub fn render_with_status(spaces: &[OverviewSpace], ai_status: &str) -> String {
         } else {
             ""
         };
+        let owner_badge = match s.ownership.as_str() {
+            "agentDelegatedToUser" => r#"<span class="badge owner" title="AI 任务结束后留给你的空间">AI 留下</span>"#,
+            "agent" => r#"<span class="badge owner" title="AI 正在使用的任务空间">AI 任务</span>"#,
+            _ => "",
+        };
         cards.push_str(&format!(
-            r#"<a class="card{empty_cls}{active_cls}" href="rmb-overview://space/{i}" style="--accent:{accent};--i:{i}" aria-label="切换到空间 {name}" draggable="false"><div class="preview"><div class="mock{empty_cls}"><div class="mock-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">{lock}{host}</span></div>{preview_body}{current_badge}</div></div><div class="meta"><span class="dot"></span><span class="name">{name}</span><span class="count">{count_label}</span><span class="go">{arrow}</span></div></a>"#,
+            r#"<a class="card{empty_cls}{active_cls}" href="rmb-overview://space/{i}" style="--accent:{accent};--i:{i}" aria-label="切换到空间 {name}" draggable="false"><div class="preview"><div class="mock{empty_cls}"><div class="mock-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">{lock}{host}</span></div>{preview_body}{owner_badge}{current_badge}</div></div><div class="meta"><span class="dot"></span><span class="name">{name}</span><span class="count">{count_label}</span><span class="go">{arrow}</span></div></a>"#,
             empty_cls = if empty { " empty" } else { "" },
             active_cls = if s.active { " active" } else { "" },
             i = i,
@@ -332,6 +343,7 @@ pub fn render_with_status(spaces: &[OverviewSpace], ai_status: &str) -> String {
             lock = LOCK_SVG,
             host = host,
             preview_body = preview_body,
+            owner_badge = owner_badge,
             current_badge = current_badge,
             count_label = count_label,
             arrow = ARROW_SVG,
@@ -370,6 +382,7 @@ mod tests {
             OverviewSpace {
                 name: "工作 <daily>".into(),
                 color: 0xFF_1A73E8,
+                ownership: "user".into(),
                 tabs: 2,
                 title: "Search - Microsoft Bing".into(),
                 url: "https://www.bing.com/search?q=1".into(),
@@ -378,6 +391,7 @@ mod tests {
             OverviewSpace {
                 name: "空闲".into(),
                 color: 0xFF_188038,
+                ownership: "user".into(),
                 tabs: 0,
                 title: "空空间".into(),
                 url: "about:blank".into(),

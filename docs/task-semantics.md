@@ -153,6 +153,7 @@ python tests/task_semantics.py \
 
 - 已随 `0.7.22` 发布（2026-12-27）：生产安装目录（`%LOCALAPPDATA%\Programs\RMB Browser`）已覆盖安装 0.7.22，0.7.22 包含 `0.7.21+` 任务语义代码；版本号、`update.json`、安装包随 0.7.22 同步，仓库提交与推送见交接说明。
 - 已随 `0.7.23` 发布（2026-12-27）：§7 AI 任务控制态（任务条常驻/四态/输入屏蔽/空间图标与总览徽标/关空间 409 守卫）随 0.7.23 安装包发布，本机已 `/S` 覆盖安装 0.7.23（哈希一致）。
+- 已随 `0.7.24` 发布（2026-12-27）：§8 四位专家验收项修复（标签隔离 `/control/tabs`、快照 role/name/截断标记、不静默导入/更新、无痕 NTP、地址栏同步、空间 ownership、任务条重做与「结束任务」、完成闪示 4 s）。
 - 未覆盖：多任务并行（同时跟踪两个任务空间）；无 `start` 直接 `end` 的专门用例；`state` 在 `browser_screenshot` / `browser_ocr` 等其余工具上的附加以外的统一化（本次只加在任务/标签/页面读写这 5 个高频工具）。
 
 ---
@@ -211,3 +212,62 @@ python tests/task_semantics.py \
 | `src/browser.rs` | `finish_task` 先 `task?op=end` 再 close space；文案「交还给 Agent」；拉起壳 `CREATE_BREAKAWAY_FROM_JOB` |
 | `tests/task_semantics.py` | A2 段新增控制态断言（409 守卫、`taskActive`/`completed`、stop 后 CDP 标签不变） |
 | `shell/src/icons/e8a9_*.png` ×4 | 空间图标脉冲/状态色 |
+
+---
+
+## 8. 补章（0.7.24，2026-12-27）：四位专家验收项修复
+
+> 依据：交付验收官 / 测灵 / 露娜 / 验真真四份验收报告 + 《任务书 · RMB 浏览器缺陷与债（2026-12-27）》T1–T8；隔离实测 `tests/task_semantics.py`（`TASK SEMANTICS OK`）、`tests/smoke.py`（`SMOKE OK`）、`tools/_tmp/ui_check_0723.py`（`UI CHECK OK`）、壳单测 68 passed。
+
+### 8.1 T1 / D-01：标签隔离（`/control/tabs` 白名单 + 唯一匹配）
+
+- **根因**：CDP `Target.getTargets` 只按浏览器进程返回全部 page target，没有 Space 概念；`browser_tabs list` 原来把「未绑定到 AI 标签表的 page target」全部当 AI 标签吸进来，用户当前空间 / 其它空间的标签因此泄漏给 AI。
+- **壳只读路由**：`GET /control/tabs?space=<id>`（UI 线程 `RmbSpaceTabsTask`，4 s 超时）返回 `{ok, space, name, origin, ownership, tabs:[{index,id,url,title,active}]}`。`url` 取 `browser.main_frame().url()`（真实地址，不用 `TabEntry.url` 缓存）；`space` 缺省取当前空间；空间不存在 / 非当前 404；任务超时 504。
+- **MCP 认领规则**（`src/browser.rs` `control_space_tabs` + `tab_urls_match`）：`browser_tabs list` 与 `create_attached_tab` 先取壳返回的本空间 URL 名单（`RMB_SHELL_PATH` 同位壳的 `/control/tabs`，2 s 超时），只对「未知 page target 中 URL 与名单相等（trim、去尾 `/`、非空）」的目标 attach，且**必须唯一匹配**——0 个或 >1 个都不认领；已绑定标签按所属空间归属。用户其它空间 / 手动打开的标签永不进入 AI 标签表。
+- `browser_tabs close index=N`：先判 `i >= len → out of range`，再判最后标签 `refusing to close the last tab`。
+- **回归**：`tests/task_semantics.py` D 段（隔离实例开两个空间/手动标签，断言 `browser_tabs list` 只见本任务标签）；`tests/smoke.py` 覆盖 15 个工具。
+
+### 8.2 UX-03 / 04 / 05：快照契约补强
+
+`SNAPSHOT_JS` 输出（`src/browser.rs`）：
+
+- 顶层新增 `elements_total`（实际可交互元素总数，不受 `limit` 影响）、`text_len_total`（页面文本总长）、`text_truncated`（文本是否被截断）、`refs_note`（说明 ref 在下次快照 / eval / 导航后作废）；原 `count` 语义不变（本次返回的元素数）。
+- 每个元素新增 `role`（可访问角色推断：button / link / textbox / checkbox / radio / combobox / heading / img / generic 等，取显式 role / 标签名 / type）与 `name`（按 aria-label → aria-labelledby → placeholder → label → title → value → 文本的顺序取，截 80 字）；指针式 `ref`（`eN`）规则不变。
+- 空间名口径统一（D-04 / UX-02）：`browser_task` 状态行 `state_line` 的标题截 24 字（`.take(24)`），与壳 `clamp_space_name` / `space.name` 一致。
+
+### 8.3 T5 / T6 / T7：启动、隐私与地址栏
+
+- **启动不静默导入 / 不静默联网**：`on_context_initialized` 不再调用 `start_update_check()` / `start_import_check()`（两函数已删除）；更新检查只由手动入口（工具栏「检查更新」、标签栏 `▾` 菜单、总览顶栏、设置窗口）触发。
+- **导入分项授权**：书签管理器的 `⇣ 导入其它浏览器` → `run_import_now("bookmark-manager", true, false)` 只导书签；密码库的 `Import` → `run_import_now("vault-button", false, true)` 只导密码；MCP `browser_import` 显式调用（`what=bookmarks|passwords|all`）。首启不再自动读 Edge 书签 / 明文密码。
+- **无痕新标签页**：`ntp::prepare_private` 生成 `newtab-private.html`（不渲染「常用站点」书签卡片，只显示「无痕浏览中：不显示你的书签与常用站点。」）；`prepare_variant(profile_dir, incognito)` + `resolve_nav_url` 按当前空间 `is_incognito` 选择 variant；`is_ntp_file_url` 同时识别 normal / private 两件。
+- **地址栏**：新标签页的本地 `file:///…/newtab.html?v=…` 在地址栏显示为空（`show_tab_in_content` / `handle_address_change` / `visible_url`）；`on_load_end` 主帧新增 `sync_address_bar_from_frame(browser, &frame_url)`，在 CDP / 外部导航（含错误页）后同步 `tab.url`、地址栏文本与星标状态且不重复记历史（实测 CDP 导航 `http://127.0.0.1:9/` 后地址栏回显该地址、标签保持）。
+
+### 8.4 UX-06：空间归属 ownership
+
+- `SpaceState` / `SavedSpace` 增 `origin`（`user` / `agent`）与 `ownership`（`user` / `agent` / `agentDelegatedToUser`；旧 `spaces.json` 缺字段反序列化为默认 `user`）。
+- `POST /control/space?op=new&title=…`（agent 任务）建 `origin=agent, ownership=agent`；用户新建 / 重命名为 `user/user`。
+- `POST /control/space?op=keep&id=N`（新增）：把空间置 `ownership=agentDelegatedToUser` 并持久化；MCP `finish_task(keep:[…])` 后若空间保留（`closed=false`）即调用，返回 `space:{id,closed,ownership}`；`browser_task start` 返回 `space:{id,name,origin,ownership}`；`GET /control/tabs` 同带。
+- 总览页（`overview_page.rs`）`OverviewSpace` 增 `ownership`，卡片左下渲染 `.badge.owner`：`agentDelegatedToUser` → 「AI 留下」、`agent` → 「AI 任务」。
+
+### 8.5 T8 界面小项 + 任务条重做
+
+- ① 工具栏「检查更新」由文字按钮改为图标按钮（文案空、tooltip 保留），1280 宽不再截断。
+- ② 模式按钮 `⌄` 提示缩短，历史面板打开时 tooltip 置空，不再压地址栏不消失。
+- ③ 历史 & 搜索面板新增「空间」分区（`hist_space_rows`：名称 + 标签数 + 无痕/当前标记，`HistAction::SwitchSpace` 点击切换）；0 历史时显示明确空态「还没有历史记录」。
+- ④ 任务条 Stopped 态新增「结束任务」按钮（`PillAction::Dismiss` → `pill_dismiss_action()` 清 `stopped/taken_over/task_active/last_activity_ms/pointer/completed_until_ms/task_title` 并刷新 UI，标签 / 空间保留）；Stopped 布局 = `任务已终止｜结束任务｜恢复 AI`。
+- ⑤ 完成闪示 `COMPLETED_FLASH_MS` 4000 ms（原 2500 ms）。
+- **任务条视觉重做（纯 GDI，`shell/src/pill.rs`）**：深色垂直渐变胶囊底（`GradientFill` + 1 px 冷色描边 + 进度条裁切圆角）；图标 = 外发光 + 渐变圆盘 + 1 px 亮边 + 8 点环（Busy 3 点彗尾旋转 80 ms 重绘）+ 四角星；按钮改为实心药丸：接管 = 中性灰渐变、交还给 Agent / 恢复 AI = 蓝色渐变 `(86,150,246)→(44,104,224)`、终止任务 = 暗红描边红字、结束任务 = 中性灰，hover 提亮；按钮高度 30 px（随 DPI 缩放），主按钮宽取三个文案最大值、任务条总宽恒定不跳位。
+
+### 8.6 变更文件（0.7.24）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/pill.rs` | `GradientFill` / 圆角 / 渐变药丸重绘；`PillAction::Dismiss`、`show_dismiss`、`debug_rects()` |
+| `shell/src/main.rs` | 新路由 `/control/tabs`、`/control/dev/ui`、`/control/dev/pill`；`sync_address_bar_from_frame`；删启动更新/导入；`op=keep`；`hist_space_rows` / 空态；`update_mode_button` tooltip；工具栏检查更新图标按钮；`COMPLETED_FLASH_MS=4000`；`pill_dismiss_action`；`SpaceState/SavedSpace` origin/ownership |
+| `shell/src/ntp.rs` | 无痕 `newtab-private.html`、`prepare_variant`、`is_ntp_file_url` 双件 |
+| `shell/src/overview_page.rs` | `OverviewSpace.ownership` + `.badge.owner` |
+| `src/cdp.rs` / `src/browser.rs` | `PageTarget` / `page_target_infos`；`control_space_tabs` + 唯一匹配；`create_attached_tab`；`close` 越界优先；`finish_task` keep → `op=keep` + `space.ownership`；`SNAPSHOT_JS` role/name/总数/截断标记；`state_line` `.take(24)` |
+| `src/main.rs` | 工具描述同步（snapshot 字段、import 非自动、tabs list 仅 AI 空间）；`browser_task` 返回 origin/ownership |
+| `tests/smoke.py` / `tests/task_semantics.py` | 15 工具、`free_port`、临时 profile、`RMB_CDP_PROBE_PORTS` 死端口、`RMB_UPDATE_URL=""`、`kill_tree`、settle；D 段隔离与长标题断言；ownership 断言 |
+| `README.md` / `docs/*` / `shell/README.md` / `site/README.md` | 0.7.24 口径同步 |
+

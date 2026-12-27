@@ -116,6 +116,18 @@ def main() -> int:
                 time.sleep(0.3)
         if not ready:
             raise SystemExit("rmb-shell did not open CDP + control ports in time")
+        # Let the first tab finish its initial (new-tab) load before opening another tab:
+        # opening a tab in the same instant the startup page commits intermittently trips
+        # a CEF race (0xC0000005 in libcef.dll), unrelated to the semantics under test.
+        settle = time.time() + 12
+        while time.time() < settle:
+            try:
+                if any(t.get("type") == "page" for t in cdp_targets()):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.2)
+        time.sleep(1.0)
 
         env = os.environ.copy()
         env["RMB_USER_DATA_DIR"] = str(profile)
@@ -197,6 +209,63 @@ def main() -> int:
         )
         assert "result" in init, init
         send("notifications/initialized", notify=True)
+
+        # ---------- D. Space isolation (user Space tabs never enter the AI tab table) ----------
+        user_page = "data:text/html;charset=utf-8," + urllib.parse.quote(
+            "<title>USER_SPACE1_PAGE</title><button id=u>user</button>"
+        )
+        ai_page = "data:text/html;charset=utf-8," + urllib.parse.quote(
+            "<title>AI_TASK_PAGE</title><button id=a>ai</button>"
+        )
+        # Put a page into the user's own Space 1 (active Space before any AI task exists).
+        open_req = urllib.request.Request(
+            f"http://127.0.0.1:{CTL_PORT}/control/open?url={urllib.parse.quote(user_page, safe='')}",
+            method="POST",
+            data=b"",
+        )
+        urllib.request.urlopen(open_req, timeout=5).read()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if any("USER_SPACE1_PAGE" in (t.get("title") or "") for t in cdp_targets()):
+                break
+            time.sleep(0.2)
+        assert any("USER_SPACE1_PAGE" in (t.get("title") or "") for t in cdp_targets()), cdp_targets()
+
+        iso = call("browser_task", {"action": "start", "title": "sem-isolation"})
+        sid_iso = iso["space"]["id"]
+        call("browser_open", {"url": ai_page})
+        tl = call("browser_tabs", {"op": "list"})
+        assert len(tl["tabs"]) == 1, tl
+        assert "AI_TASK_PAGE" in (tl["tabs"][0].get("title") or ""), tl
+        assert all("USER_SPACE1_PAGE" not in (t.get("title") or "") for t in tl["tabs"]), tl
+        # switching / closing an index that only exists in the user's Space is refused
+        urls_before = sorted(t.get("url", "") for t in cdp_targets())
+        expect_err("browser_tabs", {"op": "switch", "index": 1}, "out of range")
+        expect_err("browser_tabs", {"op": "close", "index": 1}, "out of range")
+        assert sorted(t.get("url", "") for t in cdp_targets()) == urls_before, cdp_targets()
+        snap_iso = call("browser_snapshot", {})
+        assert "AI_TASK_PAGE" in (snap_iso.get("title") or ""), snap_iso.get("title")
+        # end keep=[0]: closed_tabs only ever names AI tabs; the user's page survives untouched
+        fin_iso = call("browser_task", {"action": "end", "keep": [0]})
+        assert fin_iso["kept"] == [0] and fin_iso["closed_tabs"] == [], fin_iso
+        assert fin_iso["space"]["id"] == sid_iso and fin_iso["space"]["closed"] is False, fin_iso
+        assert fin_iso["space"]["ownership"] == "agentDelegatedToUser", fin_iso
+        assert any("USER_SPACE1_PAGE" in (t.get("title") or "") for t in cdp_targets()), cdp_targets()
+        cl_iso = ctl("POST", f"/control/space?op=close&id={sid_iso}")
+        assert cl_iso.get("closed") is True, cl_iso
+        assert any("USER_SPACE1_PAGE" in (t.get("title") or "") for t in cdp_targets()), cdp_targets()
+        print("[D] isolation ok: user tab never listed / switchable; closed_tabs clean")
+
+        # D2: long task titles: space.name and the state line use the same 24-char clamp
+        long_title = "guanjia-rmb-probe-20261227"
+        st_long = call("browser_task", {"action": "start", "title": long_title})
+        sid_long = st_long["space"]["id"]
+        assert st_long["task"] == long_title, st_long["task"]
+        assert st_long["space"]["name"] == long_title[:24], st_long["space"]
+        assert st_long["state"] == f'[space {sid_long} "{long_title[:24]}" ready]', st_long["state"]
+        fin_long = call("browser_task", {"action": "end"})
+        assert fin_long["space"]["closed"] is True, fin_long
+        print("[D] long title clamp ok:", st_long["state"])
 
         # ---------- A. task start + state line ----------
         start = call("browser_task", {"action": "start", "title": "sem-task-a"})
@@ -312,7 +381,8 @@ def main() -> int:
         assert "tabs 2 active 1" in before["state"], before["state"]
         fin = call("browser_task", {"action": "end", "keep": [0]})
         assert fin["ok"] and fin["kept"] == [0] and fin["closed_tabs"] == [1], fin
-        assert fin["space"] == {"id": sid_keep, "closed": False}, fin
+        assert fin["space"]["id"] == sid_keep and fin["space"]["closed"] is False, fin
+        assert fin["space"]["ownership"] == "agentDelegatedToUser", fin
         assert fin["state"] == f'[space none "sem-keep" finished]', fin["state"]
         assert "sem-keep" in saved_space_names(), saved_space_names()
         titles = [t.get("title") for t in cdp_targets()]
@@ -329,7 +399,8 @@ def main() -> int:
         sid_def = st_def["space"]["id"]
         call("browser_open", {"url": FIXTURE})
         fin2 = call("browser_task", {"action": "end"})
-        assert fin2["space"] == {"id": sid_def, "closed": True}, fin2
+        assert fin2["space"]["id"] == sid_def and fin2["space"]["closed"] is True, fin2
+        assert fin2["space"]["ownership"] == "user", fin2
         assert fin2["kept"] == [] and fin2["closed_tabs"] == [0], fin2
         assert fin2["state"] == '[space none "sem-finish" finished]', fin2["state"]
         assert "sem-finish" not in saved_space_names(), saved_space_names()
@@ -362,23 +433,41 @@ def main() -> int:
         print("TASK SEMANTICS OK")
         return 0
     finally:
+        def kill_tree(pid):
+            if not pid:
+                return
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                )
+            except Exception:
+                pass
+
+        # Kill the whole process trees (MCP -> rmb-shell -> CEF helpers) so no shell process
+        # or port outlives the test; on Windows calling terminate()/kill() on the MCP server
+        # alone leaves the rmb-shell it launched running.
         if mcp_proc is not None:
             try:
                 mcp_proc.stdin.close()
             except Exception:
                 pass
+            kill_tree(mcp_proc.pid)
             try:
-                mcp_proc.wait(timeout=10)
+                mcp_proc.wait(timeout=5)
             except Exception:
-                mcp_proc.kill()
-        try:
-            shell_proc.terminate()
-            shell_proc.wait(timeout=10)
-        except Exception:
-            shell_proc.kill()
+                pass
+        if shell_proc is not None:
+            kill_tree(shell_proc.pid)
+            try:
+                shell_proc.wait(timeout=5)
+            except Exception:
+                pass
         if stderr_log is not None:
             stderr_log.close()
-        time.sleep(0.5)
+        time.sleep(0.6)
         shutil.rmtree(profile, ignore_errors=True)
 
 

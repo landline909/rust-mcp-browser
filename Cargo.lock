@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "rust-mcp-browser"
-version = "0.7.23"
+version = "0.7.24"
 dependencies = [
  "anyhow",
  "async-tungstenite",

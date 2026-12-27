@@ -17,6 +17,12 @@
 //! The bar stays up for the whole task (driven by `task_active`, not the 10s activity lease);
 //! the lease only flips the spinner between fast/slow (`anim_fast`).
 //!
+//! Visual language (0.7.24, ego's dark pill with a tech finish, pure GDI so no extra deps):
+//!   - bar: vertical gradient + 1px cool border, pill window region
+//!   - icon: soft outer glow + gradient disc with a 1px rim, rotating 3-dot comet, 4-point star
+//!   - buttons: filled pill capsules — neutral (接管), blue accent (交还 / 恢复 AI),
+//!     dark red-outline (终止任务) — each with a brighter hover state; the rects never move.
+//!
 //! UI-thread only (created from `on_window_created`, repainted by `update` on the UI thread
 //! and by the window procedure).
 
@@ -25,12 +31,14 @@
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, FillRgn,
-    GetStockObject, GetTextExtentPoint32W, GetDC, InvalidateRect, Polygon, ReleaseDC, SelectObject,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateEllipticRgn, CreateFontW,
+    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse,
+    EndPaint, FillRect, GetStockObject, GetTextExtentPoint32W, GetDC, GradientFill,
+    InvalidateRect, Polygon, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectClipRgn, SelectObject,
     SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, NULL_PEN, PAINTSTRUCT,
-    SRCCOPY, TRANSPARENT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, GRADIENT_FILL_RECT_V,
+    GRADIENT_RECT, HDC, NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    TRIVERTEX,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -68,51 +76,69 @@ pub enum PillAction {
     Primary,
     /// 终止任务
     Stop,
+    /// 结束任务（终止态下的「结束任务」出口：关掉任务条并清掉任务状态，标签与空间保留）
+    Dismiss,
 }
 
-// COLORREF = 0x00BBGGRR. The pill is a dark chip in both themes; the dark palette lifts the
-// bar one step (#2D2E31) and the hover plates so the pill still reads on a dark page.
-fn bar_bg() -> u32 {
+// COLORREF = 0x00BBGGRR; `rgb()` keeps the channel order readable.
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// Bar fill gradient (top, bottom). The bar is a dark capsule in both themes; the dark
+/// theme lifts the top stop so it still separates from a dark page.
+fn bar_grad() -> (u32, u32) {
     if crate::ui_theme::is_dark() {
-        0x002D_2E31 // #2D2E31
+        (rgb(45, 49, 58), rgb(19, 21, 26))
     } else {
-        0x0024_2120 // #202124
+        (rgb(50, 54, 63), rgb(22, 24, 30))
     }
 }
-fn icon_bg() -> u32 {
+fn bar_border() -> u32 {
     if crate::ui_theme::is_dark() {
-        0x003C_4043 // #3C4043
+        rgb(64, 74, 90)
     } else {
-        0x0033_302F // #2F3033
+        rgb(72, 82, 98)
     }
 }
-fn action_hover() -> u32 {
-    if crate::ui_theme::is_dark() {
-        0x0043_4043 // #3C4043
-    } else {
-        0x003A_3635 // #35363A
+fn icon_glow() -> u32 {
+    rgb(46, 54, 70)
+}
+fn icon_grad() -> (u32, u32) {
+    (rgb(80, 93, 114), rgb(37, 43, 57))
+}
+fn icon_border() -> u32 {
+    rgb(104, 120, 146)
+}
+/// Button capsule palette for one state: (top, bottom, border).
+fn primary_grad(hovered: bool, accent: bool) -> (u32, u32, u32) {
+    match (accent, hovered) {
+        (false, false) => (rgb(80, 87, 100), rgb(52, 58, 68), rgb(98, 106, 122)),
+        (false, true) => (rgb(98, 106, 122), rgb(66, 74, 86), rgb(122, 132, 150)),
+        (true, false) => (rgb(86, 150, 246), rgb(44, 104, 224), rgb(116, 172, 255)),
+        (true, true) => (rgb(108, 168, 255), rgb(60, 122, 242), rgb(146, 192, 255)),
     }
 }
-fn stop_hover() -> u32 {
-    if crate::ui_theme::is_dark() {
-        0x002A_2E4A // #4A2E2A
+fn stop_grad(hovered: bool) -> (u32, u32, u32) {
+    if hovered {
+        (rgb(86, 46, 56), rgb(58, 30, 38), rgb(152, 74, 88))
     } else {
-        0x0028_2A3C // #3C2A28
+        (rgb(64, 36, 44), rgb(42, 24, 30), rgb(112, 54, 66))
     }
 }
-const COLOR_ICON_FG: u32 = 0x00ED_EAE8; // #E8EAED
-const COLOR_TITLE: u32 = 0x00FF_FFFF; // #FFFFFF
-const COLOR_STATUS_BUSY: u32 = 0x00F8_B48A; // #8AB4F8
-const COLOR_STATUS_TAKEN: u32 = 0x00A6_A09A; // #9AA0A6
-const COLOR_STATUS_STOPPED: u32 = 0x0082_8BF2; // #F28B82
-const COLOR_ACTION: u32 = 0x00ED_EAE8; // #E8EAED
-const COLOR_ACTION_ACCENT: u32 = 0x00F8_B48A; // #8AB4F8
-const COLOR_STOP: u32 = 0x0082_8BF2; // #F28B82
-const COLOR_STATUS_COMPLETED: u32 = 0x0095_C981; // #81C995
-const COLOR_ICON_TAKEN: u32 = 0x00A6_A09A; // #9AA0A6
-const COLOR_RING_DIM1: u32 = 0x00C0_865E; // #5E86C0
-const COLOR_RING_DIM2: u32 = 0x0085_5A3F; // #3F5A85
-const COLOR_SEP: u32 = 0x0043_403C; // #3C4043
+const COLOR_ICON_FG: u32 = rgb(240, 244, 249); // #F0F4F9
+const COLOR_TITLE: u32 = rgb(246, 248, 251); // #F6F8FB
+const COLOR_STATUS_BUSY: u32 = rgb(138, 180, 248); // #8AB4F8
+const COLOR_STATUS_TAKEN: u32 = rgb(160, 168, 178); // #A0A8B2
+const COLOR_STATUS_STOPPED: u32 = rgb(242, 139, 130); // #F28B82
+const COLOR_ACTION: u32 = rgb(246, 248, 251); // #F6F8FB
+const COLOR_ACTION_ACCENT: u32 = rgb(255, 255, 255); // #FFFFFF on the accent capsule
+const COLOR_STOP: u32 = rgb(255, 138, 128); // #FF8A80
+const COLOR_STATUS_COMPLETED: u32 = rgb(129, 201, 149); // #81C995
+const COLOR_ICON_TAKEN: u32 = rgb(160, 168, 178); // #A0A8B2
+const COLOR_RING_DIM1: u32 = rgb(94, 134, 192); // #5E86C0
+const COLOR_RING_DIM2: u32 = rgb(63, 90, 133); // #3F5A85
+const COLOR_SEP: u32 = rgb(60, 68, 82); // #3C4452
 
 pub const TITLE_BUSY: &str = "Agent 任务";
 pub const STATUS_BUSY: &str = "Agent 正在控制";
@@ -123,6 +149,7 @@ const ACTION_HANDOFF: &str = "接管";
 const ACTION_RESUME_AI: &str = "交还给 Agent";
 const ACTION_RESTORE: &str = "恢复 AI";
 const ACTION_STOP: &str = "终止任务";
+const ACTION_DISMISS: &str = "结束任务";
 /// Timer id for the busy spinner (WM_TIMER).
 const ANIM_TIMER_ID: usize = 1;
 /// Spinner frame interval (ms): 8 steps ≈ 640ms per turn.
@@ -166,6 +193,8 @@ struct Layout {
     btn_top: i32,
     btn_bottom: i32,
     show_stop: bool,
+    /// Stopped: shows 「结束任务」 in the reserved secondary slot (dismisses the bar).
+    show_dismiss: bool,
     /// False for Completed: the bar is a status flash, its button rects are inert.
     interactive: bool,
     scale: f32,
@@ -449,23 +478,24 @@ fn compute_layout(dpi: u32, mode: PillMode, title: &str, status: &str) -> Layout
 
     let sep_x = text_x + text_w + (12.0 * scale).round() as i32;
 
-    let btn_h = (32.0 * scale).round() as i32;
+    let btn_h = (30.0 * scale).round() as i32;
     let btn_top = (h - btn_h) / 2;
     let btn_bottom = btn_top + btn_h;
-    let btn_pad = (12.0 * scale).round() as i32;
+    let btn_pad = (14.0 * scale).round() as i32;
 
     // Busy and Taken both show [primary][终止任务]; Stopped shows [恢复 AI] only; Completed
     // shows no buttons. The rects (and so the bar width) are always reserved, so the bar
     // does not jump when the state flips or the status text changes length.
     let interactive = mode != PillMode::Completed;
     let show_stop = matches!(mode, PillMode::Busy | PillMode::Taken);
+    let show_dismiss = mode == PillMode::Stopped;
     let primary_left = sep_x + (12.0 * scale).round() as i32;
     let primary_right = primary_left + primary_button_text_width(btn_px) + 2 * btn_pad;
-    let l = primary_right + (2.0 * scale).round() as i32;
+    let l = primary_right + (8.0 * scale).round() as i32;
     let stop_right = l + text_width(btn_px, FW_NORMAL as i32, ACTION_STOP) + 2 * btn_pad;
     let (stop_left, stop_right) = (l, stop_right);
     let right_edge = stop_right;
-    let w = right_edge + (8.0 * scale).round() as i32;
+    let w = right_edge + (10.0 * scale).round() as i32;
 
     Layout {
         w,
@@ -486,9 +516,96 @@ fn compute_layout(dpi: u32, mode: PillMode, title: &str, status: &str) -> Layout
         btn_top,
         btn_bottom,
         show_stop,
+        show_dismiss,
         interactive,
         scale,
     }
+}
+
+fn tv(x: i32, y: i32, color: u32) -> TRIVERTEX {
+    TRIVERTEX {
+        x,
+        y,
+        Red: ((color & 0xFF) as u16) << 8,
+        Green: (((color >> 8) & 0xFF) as u16) << 8,
+        Blue: (((color >> 16) & 0xFF) as u16) << 8,
+        Alpha: 0,
+    }
+}
+
+/// Vertical two-stop gradient over a rectangle (clipped by the caller's DC clip).
+unsafe fn fill_vgrad(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, c_top: u32, c_bottom: u32) {
+    let verts = [tv(left, top, c_top), tv(right, bottom, c_bottom)];
+    let rect = GRADIENT_RECT { UpperLeft: 0, LowerRight: 1 };
+    GradientFill(
+        hdc,
+        verts.as_ptr(),
+        2,
+        &rect as *const GRADIENT_RECT as *const core::ffi::c_void,
+        1,
+        GRADIENT_FILL_RECT_V,
+    );
+}
+
+/// Filled pill (rounded rect, radius = half height gives a capsule) with a gradient.
+unsafe fn fill_pill_grad(
+    hdc: HDC,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    radius: i32,
+    c_top: u32,
+    c_bottom: u32,
+) {
+    let rgn = CreateRoundRectRgn(left, top, right + 1, bottom + 1, radius * 2, radius * 2);
+    if rgn.is_null() {
+        return;
+    }
+    let saved = SaveDC(hdc);
+    SelectClipRgn(hdc, rgn);
+    fill_vgrad(hdc, left, top, right + 1, bottom + 1, c_top, c_bottom);
+    RestoreDC(hdc, saved);
+    DeleteObject(rgn);
+}
+
+/// 1px rounded-rect outline.
+unsafe fn stroke_pill(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, radius: i32, color: u32) {
+    let saved = SaveDC(hdc);
+    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let pen = CreatePen(PS_SOLID, 1, color);
+    let old_pen = SelectObject(hdc, pen);
+    RoundRect(hdc, left, top, right + 1, bottom + 1, radius * 2, radius * 2);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+    RestoreDC(hdc, saved);
+    DeleteObject(pen);
+}
+
+/// Filled ellipse with a vertical gradient.
+unsafe fn fill_ellipse_vgrad(hdc: HDC, cx: i32, cy: i32, rx: i32, ry: i32, c_top: u32, c_bottom: u32) {
+    let rgn = CreateEllipticRgn(cx - rx, cy - ry, cx + rx + 1, cy + ry + 1);
+    if rgn.is_null() {
+        return;
+    }
+    let saved = SaveDC(hdc);
+    SelectClipRgn(hdc, rgn);
+    fill_vgrad(hdc, cx - rx, cy - ry, cx + rx + 1, cy + ry + 1, c_top, c_bottom);
+    RestoreDC(hdc, saved);
+    DeleteObject(rgn);
+}
+
+/// 1px ellipse outline.
+unsafe fn stroke_ellipse(hdc: HDC, cx: i32, cy: i32, rx: i32, ry: i32, color: u32) {
+    let saved = SaveDC(hdc);
+    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let pen = CreatePen(PS_SOLID, 1, color);
+    let old_pen = SelectObject(hdc, pen);
+    Ellipse(hdc, cx - rx, cy - ry, cx + rx + 1, cy + ry + 1);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+    RestoreDC(hdc, saved);
+    DeleteObject(pen);
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -520,47 +637,45 @@ unsafe fn paint(hwnd: HWND) {
     // draw a box around the sparkle / dots / disc).
     let old_pen = SelectObject(mem, GetStockObject(NULL_PEN));
 
-    let full = RECT { left: 0, top: 0, right: w, bottom: h };
-    let bg = CreateSolidBrush(bar_bg());
-    FillRect(mem, &full, bg);
-    DeleteObject(bg);
+    let scale = layout.scale;
+
+    // Bar: vertical gradient capsule + 1px cool border (the window region rounds the corners).
+    let (bar_top, bar_bottom) = bar_grad();
+    fill_vgrad(mem, 0, 0, w, h, bar_top, bar_bottom);
+    let bar_radius = (14.0 * scale).round() as i32;
+    stroke_pill(mem, 0, 0, w - 1, h - 1, bar_radius, bar_border());
     SetBkMode(mem, TRANSPARENT as i32);
 
-    let scale = layout.scale;
-    let radius = (8.0 * scale).round() as i32;
-
-    // Hover background behind the hovered button.
-    if hover == 1 || hover == 2 {
-        let (left, right, color) = if hover == 1 {
-            (layout.primary_left, layout.primary_right, action_hover())
-        } else {
-            (layout.stop_left, layout.stop_right, stop_hover())
-        };
-        let hb = CreateSolidBrush(color);
-        let rgn = CreateRoundRectRgn(
-            left,
-            layout.btn_top,
-            right + 1,
-            layout.btn_bottom + 1,
-            radius * 2,
-            radius * 2,
-        );
-        if !rgn.is_null() {
-            FillRgn(mem, rgn, hb);
-            DeleteObject(rgn);
-        }
-        DeleteObject(hb);
-    }
-
-    // Icon: dark circle + 4-point sparkle + state ring.
+    // Icon: soft outer glow + gradient disc with a 1px rim.
+    fill_ellipse_vgrad(
+        mem,
+        layout.icon_cx,
+        layout.icon_cy,
+        layout.icon_r + (2.0 * scale).round() as i32,
+        layout.icon_r + (2.0 * scale).round() as i32,
+        icon_glow(),
+        icon_glow(),
+    );
+    let (icon_top, icon_bottom) = icon_grad();
+    fill_ellipse_vgrad(
+        mem,
+        layout.icon_cx,
+        layout.icon_cy,
+        layout.icon_r,
+        layout.icon_r,
+        icon_top,
+        icon_bottom,
+    );
+    stroke_ellipse(
+        mem,
+        layout.icon_cx,
+        layout.icon_cy,
+        layout.icon_r,
+        layout.icon_r,
+        icon_border(),
+    );
+    // Icon overlay: state ring + 4-point sparkle.
     {
-        let circle = CreateSolidBrush(icon_bg());
-        let old = SelectObject(mem, circle);
-        let r = layout.icon_r;
-        Ellipse(mem, layout.icon_cx - r, layout.icon_cy - r, layout.icon_cx + r, layout.icon_cy + r);
-        SelectObject(mem, old);
-        DeleteObject(circle);
-
         // State ring: 8 dots on a circle inside the disc. Busy is a rotating 3-dot comet
         // (one step per WM_TIMER tick, see ANIM_INTERVAL_MS); Taken/Stopped are a static
         // grey/red ring; Completed shows no ring.
@@ -668,15 +783,61 @@ unsafe fn paint(hwnd: HWND) {
         FillRect(mem, &sep, sep_brush);
         DeleteObject(sep_brush);
 
-        let btn_font = make_font(btn_px, FW_NORMAL as i32);
+        let btn_radius = ((layout.btn_bottom - layout.btn_top) / 2).max(1);
+        // Primary capsule: neutral for 接管, blue accent for 交还给 Agent / 恢复 AI.
+        let accent = matches!(mode, PillMode::Taken | PillMode::Stopped);
+        let (pt, pb, pborder) = primary_grad(hover == 1, accent);
+        fill_pill_grad(
+            mem,
+            layout.primary_left,
+            layout.btn_top,
+            layout.primary_right,
+            layout.btn_bottom,
+            btn_radius,
+            pt,
+            pb,
+        );
+        stroke_pill(
+            mem,
+            layout.primary_left,
+            layout.btn_top,
+            layout.primary_right,
+            layout.btn_bottom,
+            btn_radius,
+            pborder,
+        );
+        if layout.show_stop || layout.show_dismiss {
+            let (st, sb, sborder) = if layout.show_stop {
+                stop_grad(hover == 2)
+            } else {
+                primary_grad(hover == 2, false)
+            };
+            fill_pill_grad(
+                mem,
+                layout.stop_left,
+                layout.btn_top,
+                layout.stop_right,
+                layout.btn_bottom,
+                btn_radius,
+                st,
+                sb,
+            );
+            stroke_pill(
+                mem,
+                layout.stop_left,
+                layout.btn_top,
+                layout.stop_right,
+                layout.btn_bottom,
+                btn_radius,
+                sborder,
+            );
+        }
+
+        let btn_font = make_font(btn_px, FW_SEMIBOLD as i32);
         SelectObject(mem, btn_font);
         SetTextColor(
             mem,
-            match mode {
-                PillMode::Busy => COLOR_ACTION,
-                PillMode::Taken | PillMode::Stopped => COLOR_ACTION_ACCENT,
-                PillMode::Completed => COLOR_ACTION,
-            },
+            if accent { COLOR_ACTION_ACCENT } else { COLOR_ACTION },
         );
         let mut pr = RECT {
             left: layout.primary_left,
@@ -687,15 +848,15 @@ unsafe fn paint(hwnd: HWND) {
         let pw = wide(primary_label(mode));
         DrawTextW(mem, pw.as_ptr(), -1, &mut pr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
 
-        if layout.show_stop {
-            SetTextColor(mem, COLOR_STOP);
+        if layout.show_stop || layout.show_dismiss {
+            SetTextColor(mem, if layout.show_stop { COLOR_STOP } else { COLOR_ACTION });
             let mut stop_rect = RECT {
                 left: layout.stop_left,
                 top: layout.btn_top,
                 right: layout.stop_right,
                 bottom: layout.btn_bottom,
             };
-            let stw = wide(ACTION_STOP);
+            let stw = wide(if layout.show_stop { ACTION_STOP } else { ACTION_DISMISS });
             DrawTextW(
                 mem,
                 stw.as_ptr(),
@@ -719,6 +880,24 @@ unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
+/// Debug helper for the isolated UI probe (`RMB_DEBUG_UI=1`): button rects in pill client
+/// pixels — (primary_left, primary_right, stop_left, stop_right, btn_top, btn_bottom, w, h).
+pub fn debug_rects() -> Option<(i32, i32, i32, i32, i32, i32, i32, i32)> {
+    let guard = PILL.lock().unwrap();
+    let p = guard.as_ref()?;
+    let l = &p.layout;
+    Some((
+        l.primary_left,
+        l.primary_right,
+        l.stop_left,
+        l.stop_right,
+        l.btn_top,
+        l.btn_bottom,
+        l.w,
+        l.h,
+    ))
+}
+
 /// Which button is under client point `(x, y)`: 0 none, 1 primary, 2 stop.
 fn hit_button(layout: &Layout, x: i32, y: i32) -> u8 {
     if !layout.interactive {
@@ -730,7 +909,7 @@ fn hit_button(layout: &Layout, x: i32, y: i32) -> u8 {
     if x >= layout.primary_left && x <= layout.primary_right {
         return 1;
     }
-    if layout.show_stop && x >= layout.stop_left && x <= layout.stop_right {
+    if (layout.show_stop || layout.show_dismiss) && x >= layout.stop_left && x <= layout.stop_right {
         return 2;
     }
     0
@@ -819,7 +998,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 match guard.as_ref() {
                     Some(p) if p.hwnd == hwnd => match hit_button(&p.layout, x, y) {
                         1 => Some((p.on_action, PillAction::Primary)),
-                        2 => Some((p.on_action, PillAction::Stop)),
+                        2 => Some((
+                            p.on_action,
+                            if p.mode == PillMode::Stopped {
+                                PillAction::Dismiss
+                            } else {
+                                PillAction::Stop
+                            },
+                        )),
                         _ => None,
                     },
                     _ => None,

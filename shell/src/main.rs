@@ -237,6 +237,11 @@ struct SpaceState {
     id: u64,
     /// User-visible name (ego-style Space label, renameable from the Space menu).
     name: String,
+    /// Who created this Space: "user" (default / 新建空间) or "agent" (AI task Space).
+    origin: String,
+    /// Who currently owns the Space: "user", "agent" (AI task running) or
+    /// "agentDelegatedToUser" (finish({keep}) left it to the user; overview marks it 「AI 留下」).
+    ownership: String,
     /// Accent colour (ARGB) for the dot + label.
     color: u32,
     tabs: Vec<TabEntry>,
@@ -254,6 +259,11 @@ struct SavedSpace {
     id: u64,
     name: String,
     color: u32,
+    /// Ownership metadata (absent in pre-0.7.24 files → user / user).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ownership: Option<String>,
 }
 
 fn load_saved_spaces(profile_dir: &std::path::Path) -> Vec<SavedSpace> {
@@ -266,6 +276,8 @@ fn load_saved_spaces(profile_dir: &std::path::Path) -> Vec<SavedSpace> {
             id: 1,
             name: "Space 1".to_string(),
             color: SPACE_COLORS[0].0,
+            origin: None,
+            ownership: None,
         });
     }
     v
@@ -279,6 +291,8 @@ fn save_spaces(ui: &UiHandles) {
             id: s.id,
             name: s.name.clone(),
             color: s.color,
+            origin: Some(s.origin.clone()),
+            ownership: Some(s.ownership.clone()),
         })
         .collect();
     if let Ok(json) = serde_json::to_string_pretty(&saved) {
@@ -1203,7 +1217,9 @@ fn start_hover_poller() {
 const DEFAULT_CONTROL_PORT: u16 = 9223;
 const CONTROL_BUSY_MS: u64 = 10_000;
 /// How long the "任务已完成" flash stays on the task bar after `task end`.
-const COMPLETED_FLASH_MS: u64 = 2_500;
+/// 「任务已完成」flash duration. Kept long enough to be noticed / captured (2.5s was easy
+/// to miss entirely); the bar still auto-hides afterwards.
+const COMPLETED_FLASH_MS: u64 = 4_000;
 /// How long an action bubble stays on screen after the last pointer update.
 const POINTER_BUBBLE_MS: u64 = 1_800;
 
@@ -1351,6 +1367,54 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     let (status, body) = match (method, route) {
         ("GET", "/control/state") => ("200 OK", control_state_json()),
+        // Debug-only: visible UI snapshot (address bar text, active Space, panel state).
+        ("GET", "/control/dev/ui") if debug_ui() => {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+            let mut task = RmbDevUiTask::new(Some(tx));
+            post_task(ThreadId::UI, Some(&mut task));
+            match rx.recv_timeout(Duration::from_secs(4)) {
+                Ok(json) => ("200 OK", json),
+                Err(_) => ("504 Gateway Timeout", "{\"ok\":false,\"error\":\"ui request timed out\"}".to_string()),
+            }
+        }
+        // Debug-only: task-bar button rects in pill client pixels (for the isolated UI probe).
+        ("GET", "/control/dev/pill") if debug_ui() => {
+            let body = match pill::debug_rects() {
+                Some((pl, pr, sl, sr, bt, bb, w, h)) => serde_json::json!({
+                    "ok": true,
+                    "primary": [(pl + pr) / 2, (bt + bb) / 2],
+                    "stop": [(sl + sr) / 2, (bt + bb) / 2],
+                    "primary_rect": [pl, pr],
+                    "stop_rect": [sl, sr],
+                    "size": [w, h],
+                })
+                .to_string(),
+                None => "{\"ok\":false}".to_string(),
+            };
+            ("200 OK", body)
+        }
+        // Read-only: the tabs owned by one Space (`space` omitted/0 = the active Space).
+        // The MCP server uses this as the ownership whitelist for CDP page targets: CDP has
+        // no Space concept, so a global `Target.getTargets` diff would also pick up the
+        // user's own tabs from other Spaces.
+        ("GET", "/control/tabs") => {
+            let space = query_param(query, "space")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+            let mut task = RmbSpaceTabsTask::new(space, Some(tx));
+            post_task(ThreadId::UI, Some(&mut task));
+            match rx.recv_timeout(Duration::from_secs(4)) {
+                Ok(json) => (
+                    if json.contains("\"ok\":true") { "200 OK" } else { "404 Not Found" },
+                    json,
+                ),
+                Err(_) => (
+                    "504 Gateway Timeout",
+                    "{\"ok\":false,\"error\":\"tabs request timed out\"}".to_string(),
+                ),
+            }
+        }
         ("POST", "/control/activity") => {
             {
                 let now = control_now_ms();
@@ -1742,8 +1806,111 @@ wrap_task! {
     }
 }
 
-/// AI task Space (ego-style TaskSpace) operations requested over `/control/space`.
-/// Runs on the UI thread and answers through `reply` so the HTTP caller gets the new id/name.
+// Read-only listing of the tabs owned by one Space, requested over
+// `GET /control/tabs?space=<id>` (0 = active Space). Runs on the UI thread and answers
+// through `reply`. The MCP server matches CDP page targets against this list by URL so an
+// attached session can only ever claim the AI's own tabs — never the user's.
+wrap_task! {
+    struct RmbSpaceTabsTask {
+        space: u64,
+        reply: Option<std::sync::mpsc::SyncSender<String>>,
+    }
+    impl Task {
+        fn execute(&self) {
+            let payload = UI.with(|cell| {
+                let borrow = cell.borrow();
+                let ui = borrow.as_ref()?;
+                let idx = if self.space == 0 {
+                    ui.active_space
+                } else {
+                    ui.space_index_of(self.space)?
+                };
+                let s = ui.spaces.get(idx)?;
+                let tabs: Vec<serde_json::Value> = s
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        // main_frame().url() is the real page URL (same string CDP reports);
+                        // TabEntry.url is canonicalized (rmb://newtab/) and lags behind.
+                        let frame_url = t
+                            .browser_view
+                            .browser()
+                            .and_then(|b| b.main_frame())
+                            .map(|f| CefString::from(&f.url()).to_string())
+                            .unwrap_or_default();
+                        let url = if frame_url.is_empty() {
+                            t.url.clone()
+                        } else {
+                            frame_url
+                        };
+                        serde_json::json!({
+                            "index": i,
+                            "id": t.id,
+                            "url": url,
+                            "title": t.title,
+                            "active": s.active_id == Some(t.id),
+                        })
+                    })
+                    .collect();
+                Some(serde_json::json!({
+                    "ok": true,
+                    "space": s.id,
+                    "name": s.name,
+                    "origin": s.origin,
+                    "ownership": s.ownership,
+                    "tabs": tabs,
+                }))
+            });
+            let payload = match payload {
+                Some(v) => v.to_string(),
+                None => serde_json::json!({ "ok": false, "error": "space not found" }).to_string(),
+            };
+            if let Some(tx) = &self.reply {
+                let _ = tx.send(payload);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbDevUiTask {
+        reply: Option<std::sync::mpsc::SyncSender<String>>,
+    }
+    impl Task {
+        fn execute(&self) {
+            let payload = UI.with(|cell| {
+                let borrow = cell.borrow();
+                let ui = borrow.as_ref()?;
+                let address = CefString::from(&ui.address.text()).to_string();
+                let space = ui.active_space_ref().map(|s| {
+                    serde_json::json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "tabs": s.tabs.len(),
+                        "incognito": s.incognito,
+                    })
+                });
+                Some(serde_json::json!({
+                    "ok": true,
+                    "address": address,
+                    "space": space,
+                    "shown": ui.shown_tab,
+                    "panelOpen": ui.panel_open,
+                }))
+            });
+            let payload = payload
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "{\"ok\":false}".to_string());
+            if let Some(tx) = &self.reply {
+                let _ = tx.send(payload);
+            }
+        }
+    }
+}
+
+// AI task Space (ego-style TaskSpace) operations requested over `/control/space`.
+// Runs on the UI thread and answers through `reply` so the HTTP caller gets the new id/name.
 wrap_task! {
     struct RmbAiSpaceTask {
         op: String,
@@ -1774,6 +1941,32 @@ wrap_task! {
                         switch_space_now(self.id);
                     }
                     serde_json::json!({ "ok": exists, "id": self.id })
+                }
+                // finish({keep}) left this Space to the user: flip ownership so the overview
+                // marks it 「AI 留下」 and persist it in spaces.json.
+                "keep" => {
+                    let updated = UI.with(|cell| {
+                        let mut borrow = cell.borrow_mut();
+                        let ui = borrow.as_mut()?;
+                        let idx = ui.space_index_of(self.id)?;
+                        let info = {
+                            let s = ui.spaces.get_mut(idx)?;
+                            s.ownership = "agentDelegatedToUser".to_string();
+                            (s.name.clone(), s.origin.clone(), s.ownership.clone())
+                        };
+                        save_spaces(ui);
+                        Some(info)
+                    });
+                    match updated {
+                        Some((name, origin, ownership)) => serde_json::json!({
+                            "ok": true,
+                            "id": self.id,
+                            "name": name,
+                            "origin": origin,
+                            "ownership": ownership,
+                        }),
+                        None => serde_json::json!({ "ok": false, "error": "space not found" }),
+                    }
                 }
                 // Finish helper (ego-style finish({keep: []})): close whatever is left in this
                 // AI task Space and drop it from the strip; never removes the last Space.
@@ -1905,7 +2098,30 @@ fn pill_action(action: pill::PillAction) {
     match action {
         pill::PillAction::Primary => pill_primary_action(),
         pill::PillAction::Stop => pill_stop_action(),
+        pill::PillAction::Dismiss => pill_dismiss_action(),
     }
+}
+
+/// 「结束任务」 in the Stopped state: close the task bar and clear the task state. Tabs and
+/// the Space stay exactly as they are (that is what 终止任务 promised); this is only the
+/// exit for the bar itself.
+fn pill_dismiss_action() {
+    {
+        let now = control_now_ms();
+        let mut st = control_state().lock().unwrap();
+        tick_completed(&mut st, now);
+        if !st.stopped && !st.task_active {
+            return;
+        }
+        st.stopped = false;
+        st.taken_over = false;
+        st.task_active = false;
+        st.last_activity_ms = None;
+        st.pointer = None;
+        st.completed_until_ms = None;
+        st.task_title.clear();
+    }
+    apply_control_ui();
 }
 
 /// Stamp our own application icon (resource id 1 in rmb-shell.exe) onto the main window's
@@ -2454,26 +2670,22 @@ fn update_mode_button(ui: &UiHandles) {
     };
     MODE_VISUAL.with(|c| c.set(visual));
     // Ego-style outline icons: chevron down / chevron up / close (white on purple).
-    let (glyph, color, tip) = match visual {
-        2 => (
-            0xE8BBu32,
-            ICON_WHITE,
-            "无痕浏览中：不记录历史、不留 Cookie；点一下回到正常模式",
-        ),
-        1 => (
-            0xE70Eu32,
-            ICON_DARK,
-            "历史记录与空间面板已打开；再点一下切到无痕浏览（X）",
-        ),
-        _ => (
-            0xE70Du32,
-            ICON_GRAY,
-            "历史记录与空间（Ctrl+Shift+A）；再点一下切到无痕浏览",
-        ),
+    let (glyph, color) = match visual {
+        2 => (0xE8BBu32, ICON_WHITE),
+        1 => (0xE70Eu32, ICON_DARK),
+        _ => (0xE70Du32, ICON_GRAY),
+    };
+    // Keep the hover hints short so the system tooltip cannot sprawl across the toolbar /
+    // address bar; while the panel is open the button carries no tooltip at all (the open
+    // panel and the placeholder already explain the state).
+    let tip: Option<&str> = match visual {
+        2 => Some("无痕浏览中：不记录历史，退出后清除登录与缓存"),
+        1 => None,
+        _ => Some("历史记录与空间面板（Ctrl+Shift+A）；再点一下切到无痕浏览"),
     };
     set_icon(&ui.mode_button, glyph, color, 16);
     ui.mode_button
-        .set_tooltip_text(Some(&CefString::from(tip)));
+        .set_tooltip_text(tip.map(CefString::from).as_ref());
     let placeholder = if incognito {
         "无痕浏览：不记录历史，退出后清除登录与缓存"
     } else {
@@ -4242,6 +4454,7 @@ wrap_button_delegate! {
 #[derive(Clone, Debug)]
 enum HistAction {
     OpenTab { space_id: u64, tab_id: u64 },
+    SwitchSpace { space_id: u64 },
     Reopen { url: String },
     Visit { url: String },
 }
@@ -4723,6 +4936,45 @@ fn hist_add_row(list: &Panel, row: &HistRowView) {
     list.add_child_view(Some(&mut rv));
 }
 
+/// Rows for the panel's 「空间」 section: every Space (name + tab count + incognito /
+/// current marker) so the panel named "历史记录与空间" actually offers a Space switcher.
+fn hist_space_rows(query: &str) -> Vec<HistRowView> {
+    let q = query.trim().to_lowercase();
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return Vec::new();
+        };
+        let active = ui.active_space;
+        let mut rows = Vec::new();
+        for (si, space) in ui.spaces.iter().enumerate() {
+            if !q.is_empty() && !space.name.to_lowercase().contains(&q) {
+                continue;
+            }
+            let mut sub = format!("{} 个标签页", space.tabs.len());
+            if space.incognito {
+                sub.push_str(" · 无痕浏览");
+            }
+            if si == active {
+                sub.push_str(" · 当前空间");
+            }
+            rows.push(HistRowView {
+                title: space.name.clone(),
+                subtitle: sub,
+                url: space
+                    .tabs
+                    .iter()
+                    .find(|t| Some(t.id) == space.active_id)
+                    .map(|t| t.url.clone())
+                    .unwrap_or_default(),
+                action: HistAction::SwitchSpace { space_id: space.id },
+                closable: false,
+            });
+        }
+        rows
+    })
+}
+
 fn hist_rebuild_rows() {
     let Some((query, list)) = HIST_UI.with(|cell| {
         let borrow = cell.borrow();
@@ -4732,8 +4984,16 @@ fn hist_rebuild_rows() {
         return;
     };
     let (open, closed, hist) = hist_collect(&query);
+    let spaces = hist_space_rows(&query);
     clear_children(&list);
     let mut any = false;
+    if !spaces.is_empty() {
+        hist_add_header(&list, "空间");
+        for r in &spaces {
+            hist_add_row(&list, r);
+        }
+        any = true;
+    }
     if !open.is_empty() {
         hist_add_header(&list, "打开的标签页");
         for r in &open {
@@ -4755,14 +5015,23 @@ fn hist_rebuild_rows() {
         }
         any = true;
     }
-    if !any {
-        if query.trim().is_empty() {
+    if query.trim().is_empty() {
+        // No history yet (first run / fresh profile): say so instead of silently omitting
+        // the 历史记录 section, even while Spaces / open tabs are listed above.
+        if hist.is_empty() {
             hist_add_header(&list, "还没有历史记录");
-            hist_add_header(&list, "打开过的网页会出现在这里，也可以在上面的搜索框输入网址或关键词。");
-        } else {
-            hist_add_header(&list, "没有匹配的标签页或历史记录");
-            hist_add_header(&list, "按回车：按网址打开，或用 Bing 搜索。");
+            hist_add_header(
+                &list,
+                "打开过的网页会出现在这里，也可以在上面的搜索框输入网址或关键词。",
+            );
+            any = true;
         }
+        if !any {
+            hist_add_header(&list, "还没有历史记录");
+        }
+    } else if !any {
+        hist_add_header(&list, "没有匹配的标签页或历史记录");
+        hist_add_header(&list, "按回车：按网址打开，或用 Bing 搜索。");
     }
 }
 
@@ -4804,6 +5073,12 @@ fn hist_run_action(action: HistAction) {
             close_history_panel();
             switch_space_now(space_id);
             activate_tab(tab_id);
+            focus_main_window();
+        }
+        HistAction::SwitchSpace { space_id } => {
+            dbg_ui!("[rmb-hist] switch space={space_id}");
+            close_history_panel();
+            switch_space_now(space_id);
             focus_main_window();
         }
         HistAction::Reopen { url } => {
@@ -5033,6 +5308,7 @@ fn overview_snapshot() -> Vec<overview_page::OverviewSpace> {
                 overview_page::OverviewSpace {
                     name: s.name.clone(),
                     color: s.color,
+                    ownership: s.ownership.clone(),
                     tabs: s.tabs.len(),
                     title: active_tab.map(|t| t.title.clone()).unwrap_or_default(),
                     url: active_tab.map(|t| t.url.clone()).unwrap_or_default(),
@@ -7814,8 +8090,17 @@ fn show_tab_in_content(ui: &mut UiHandles, id: Option<u64>) {
         .filter(|u| !u.is_empty())
         .unwrap_or(stored_url);
     dbg_ui!("[rmb-tab] show address id={id}");
+    // The NTP's real frame URL is file:///<profile>/newtab.html?v=... — never echo that
+    // internal path in the address bar (normal and incognito variants alike).
+    // The NTP's real frame URL is file:///<profile>/newtab.html?v=... — never echo that
+    // internal path in the address bar (normal and incognito variants alike).
+    let shown_display = if ntp::is_ntp_file_url(&ui.profile_dir, &shown_url) {
+        ""
+    } else {
+        visible_url(&shown_url)
+    };
     ui.address
-        .set_text(Some(&CefString::from(visible_url(&shown_url))));
+        .set_text(Some(&CefString::from(shown_display)));
     update_star(ui);
     dbg_ui!("[rmb-tab] show star done id={id}");
     if let Some(window) = ui.any_window() {
@@ -7998,6 +8283,8 @@ fn add_space_now_named(name: String, color: u32) {
         ui.spaces.push(SpaceState {
             id,
             name,
+            origin: "user".to_string(),
+            ownership: "user".to_string(),
             color,
             tabs: Vec::new(),
             active_id: None,
@@ -8043,6 +8330,8 @@ fn create_ai_space_now(name: &str) -> Option<(u64, String)> {
         ui.spaces.push(SpaceState {
             id,
             name: title.clone(),
+            origin: "agent".to_string(),
+            ownership: "agent".to_string(),
             color,
             tabs: Vec::new(),
             active_id: None,
@@ -8479,6 +8768,45 @@ fn handle_title_change(browser: &mut Browser, title: &str) -> bool {
         }
     });
     true
+}
+
+/// Load-end twin of `handle_address_change`: sync the active tab's stored URL + address bar
+/// (and the NTP mapping) without touching history again — `OnAddressChange` already recorded
+/// the visit for the navigations that fire it.
+fn sync_address_bar_from_frame(browser: &mut Browser, frame_url: &str) {
+    let browser_id = browser.identifier();
+    let browser_view = {
+        let mut b = browser.clone();
+        browser_view_get_for_browser(Some(&mut b))
+    };
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return;
+        };
+        let stored_url = if ntp::is_ntp_file_url(&ui.profile_dir, frame_url) {
+            ntp::NEWTAB_URL.to_string()
+        } else {
+            frame_url.to_string()
+        };
+        let Some((si, ti)) = ui.locate(browser_id, browser_view.as_ref()) else {
+            return;
+        };
+        let active_space = ui.active_space;
+        let active_id = ui.spaces[si].active_id;
+        let is_active = {
+            let tab = &mut ui.spaces[si].tabs[ti];
+            tab.browser_id = Some(browser_id);
+            tab.url = stored_url.clone();
+            si == active_space && active_id == Some(tab.id)
+        };
+        session_save_now(ui);
+        if is_active {
+            ui.address
+                .set_text(Some(&CefString::from(visible_url(&stored_url))));
+            update_star(ui);
+        }
+    });
 }
 
 fn handle_address_change(browser: &mut Browser, url: &str) {
@@ -9946,6 +10274,11 @@ wrap_load_handler! {
                     );
                 }
                 if let Some(b) = browser {
+                    // Keep the address bar / tab URL in step with the committed main-frame URL.
+                    // `OnAddressChange` is not raised for every navigation (e.g. an external CDP
+                    // `Page.navigate` onto an error page), which used to leave the address bar
+                    // stuck on its placeholder while the page had already moved on.
+                    sync_address_bar_from_frame(b, &frame_url);
                     maybe_prompt_pending_login(b.identifier(), &frame_url, "load");
                 }
                 return;
@@ -11647,16 +11980,19 @@ wrap_browser_process_handler! {
             set_icon_states(&download_button, 0xE896, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
 
             let mut update_delegate = RmbCheckUpdateButton::new();
+            // Icon-only like the other toolbar tools (☆ / key / download): the labelled
+            // "检查更新" text was elided to "检查…" at 1280px width; the tooltip and the
+            // ▾ tab menu carry the wording instead.
             let update_button = label_button_create(
                 Some(&mut update_delegate),
-                Some(&CefString::from("检查更新")),
+                Some(&CefString::from("")),
             )
             .expect("create check update button");
             update_button.set_tooltip_text(Some(&CefString::from(
                 "检查更新（也可在标签栏 ▾ 菜单或设置里找到）",
             )));
             update_button.set_font_list(Some(&CefString::from(UI_FONT)));
-            set_icon_states(&update_button, 0xE777, ICON_GRAY, ICON_DARK, ICON_DARK, 14);
+            set_icon_states(&update_button, 0xE777, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
             for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
                 update_button.set_text_color(state, ui_theme::colors().icon);
             }
@@ -12032,6 +12368,8 @@ wrap_browser_process_handler! {
                 spaces.push(SpaceState {
                     id: s.id,
                     name: s.name.clone(),
+                    origin: s.origin.clone().unwrap_or_else(|| "user".to_string()),
+                    ownership: s.ownership.clone().unwrap_or_else(|| "user".to_string()),
                     color: s.color,
                     tabs: Vec::new(),
                     active_id: None,
@@ -12139,12 +12477,9 @@ wrap_browser_process_handler! {
                 if hidden_launch() { ShowState::HIDDEN } else { ShowState::NORMAL },
             );
             window_create_top_level(Some(&mut window_delegate));
-            // A quiet launch has no window the user can see: skip the startup checks that only
-            // exist for the visible browser (update prompt / importing other browsers' data).
-            if !hidden_launch() {
-                start_update_check();
-                start_import_check();
-            }
+            // No silent network/disk reads at startup: update checks and importing other
+            // browsers' bookmarks/passwords only run when the user asks for them (toolbar
+            // 「检查更新」 / import buttons / browser_import).
         }
     }
 }
@@ -12780,13 +13115,9 @@ fn show_update_prompt(version: &str, notes: &str, url: &str, file: &str, page: &
 #[cfg(not(windows))]
 fn show_update_prompt(_version: &str, _notes: &str, _url: &str, _file: &str, _page: &str, _sha256: &str, _manual: bool) {}
 
-/// Startup check: silent, runs once a few seconds after launch.
-fn start_update_check() {
-    spawn_update_check(false);
-}
-
 /// Manual check from the toolbar 「检查更新」 button, the tab menu, the overview top bar or
-/// the settings window: no 24h suppression, reports the result.
+/// the settings window: no 24h suppression, reports the result. There is no automatic
+/// check at startup (that used to contact the update server silently).
 fn start_manual_update_check() {
     spawn_update_check(true);
 }
@@ -12857,14 +13188,6 @@ wrap_task! {
             }
         }
     }
-}
-
-/// Runs right after startup (posted from `on_context_initialized`): imports bookmarks and saved
-/// passwords from the other browsers on this PC into the profile. Repeated runs only pick up
-/// what is new (URL / host+username de-duplication, tombstones for deleted entries).
-fn start_import_check() {
-    let mut task = RmbImportTask::new("startup".to_string(), true, true, None);
-    post_task(ThreadId::UI, Some(&mut task));
 }
 
 /// Pull bookmarks (Edge sync + other Chromium browsers) and passwords (v10 / legacy DPAPI
@@ -12965,7 +13288,8 @@ fn run_import_now(trigger: &str, want_bookmarks: bool, want_passwords: bool) -> 
 
 /// "Import" button in the vault window: import now and show the result in the status line.
 fn vault_import_now() {
-    let report = run_import_now("vault-button", true, true);
+    // The vault button imports saved passwords only — bookmarks are a separate consent.
+    let report = run_import_now("vault-button", false, true);
     vault_refresh_list();
     set_vault_status(&report.summary());
     dbg_ui!("[rmb-import] vault button {}", report.describe());
@@ -12973,7 +13297,8 @@ fn vault_import_now() {
 
 /// "⇣ 导入其它浏览器" button in the bookmark manager.
 fn bm_import_now() {
-    let report = run_import_now("bookmark-manager", true, true);
+    // The bookmark manager button imports bookmarks only — saved passwords stay untouched.
+    let report = run_import_now("bookmark-manager", true, false);
     bm_rebuild_rows();
     bm_status(&report.summary());
     dbg_ui!("[rmb-import] bookmark manager {}", report.describe());

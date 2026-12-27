@@ -1,4 +1,4 @@
-use crate::cdp::{Attached, CdpClient, DialogState, MockRule, NetShared, RawTab};
+use crate::cdp::{Attached, CdpClient, DialogState, MockRule, NetShared, PageTarget, RawTab};
 use anyhow::{anyhow, Context, Result};
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused;
@@ -196,6 +196,33 @@ pub fn control_open_url(url: &str) -> bool {
     control_http("POST", &path)
         .and_then(|v| v.get("ok").and_then(|x| x.as_bool()))
         .unwrap_or(false)
+}
+
+/// Tabs the shell reports for AI task Space `space` (`GET /control/tabs?space=`). None when
+/// no shell answers or the Space is unknown — callers must then claim NO outside targets,
+/// because CDP `Target.getTargets` includes every user Space's page too.
+fn control_space_tabs(space: u64) -> Option<Vec<Value>> {
+    if space == 0 {
+        return None;
+    }
+    let port = control_port()?;
+    let v = control_http_timeout_on(
+        port,
+        "GET",
+        &format!("/control/tabs?space={space}"),
+        Duration::from_secs(2),
+    )?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return None;
+    }
+    v.get("tabs").and_then(|x| x.as_array()).cloned()
+}
+
+/// Same page URL? Trailing slash and surrounding blanks are ignored; empty never matches.
+fn tab_urls_match(a: &str, b: &str) -> bool {
+    let a = a.trim().trim_end_matches('/');
+    let b = b.trim().trim_end_matches('/');
+    !a.is_empty() && a == b
 }
 
 /// Create a new AI task Space (ego-style TaskSpace) in the attached rmb-shell through
@@ -599,11 +626,41 @@ async fn create_attached_tab(client: &Arc<CdpClient>, url: &str) -> Result<RawTa
         let mut last_err: Option<anyhow::Error> = None;
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(70)).await;
-            let Ok(targets) = client.page_targets().await else {
+            let Ok(targets) = client.page_target_infos().await else {
                 continue;
             };
-            for tid in targets.iter().filter(|t| !before.contains(t)) {
-                match Attached::new(client.clone()).attach(tid).await {
+            // Only targets that appeared after our open request are candidates; the shell's
+            // own tab list for this task Space must name one of them by URL (unique match),
+            // so a user tab opened at the same moment can never be claimed as the AI's tab.
+            let fresh: Vec<&PageTarget> = targets
+                .iter()
+                .filter(|t| !before.contains(&t.target_id))
+                .collect();
+            if fresh.is_empty() {
+                continue;
+            }
+            let space = AI_SPACE_ID.load(AtomicOrdering::Relaxed);
+            let Some(shell_tabs) = control_space_tabs(space) else {
+                continue;
+            };
+            for t in &fresh {
+                let owned = shell_tabs.iter().any(|s| {
+                    tab_urls_match(
+                        t.url.as_str(),
+                        s.get("url").and_then(|x| x.as_str()).unwrap_or(""),
+                    )
+                });
+                if !owned {
+                    continue;
+                }
+                let same = fresh
+                    .iter()
+                    .filter(|o| tab_urls_match(&o.url, &t.url))
+                    .count();
+                if same != 1 {
+                    continue;
+                }
+                match Attached::new(client.clone()).attach(&t.target_id).await {
                     Ok(tab) => return Ok(tab),
                     Err(e) => last_err = Some(e),
                 }
@@ -691,14 +748,16 @@ const SNAPSHOT_JS: &str = r#"(() => {
   const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="combobox"],[role="tab"],[contenteditable="true"],[onclick]';
   const nodes = Array.from(document.querySelectorAll(selector));
   const items = [];
+  let total = 0;
   for (const el of nodes) {
-    if (items.length >= MAX) break;
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute('type') || '').toLowerCase();
     if (tag === 'input' && type === 'hidden') continue;
     const r = el.getBoundingClientRect();
     const cs = getComputedStyle(el);
     if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none') continue;
+    total++;
+    if (items.length >= MAX) continue;
     let label = '';
     if (tag === 'input' || tag === 'textarea') {
       if (type === 'submit' || type === 'button' || type === 'reset') label = el.value || '';
@@ -709,9 +768,36 @@ const SNAPSHOT_JS: &str = r#"(() => {
       label = el.getAttribute('aria-label') || el.innerText || el.textContent || '';
     }
     label = clean(label).slice(0, 80);
+    // Semantic role + accessible name so agents can tell two same-text buttons apart and
+    // aria-label-only icon buttons stay addressable.
+    let role = '';
+    const explicitRole = (el.getAttribute('role') || '').trim().split(/\s+/)[0];
+    if (explicitRole) role = explicitRole;
+    else if (tag === 'a' && el.hasAttribute('href')) role = 'link';
+    else if (tag === 'button') role = 'button';
+    else if (tag === 'textarea') role = 'textbox';
+    else if (tag === 'select') role = 'combobox';
+    else if (tag === 'input') {
+      if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') role = 'button';
+      else if (type === 'checkbox') role = 'checkbox';
+      else if (type === 'radio') role = 'radio';
+      else if (type === 'file') role = 'file';
+      else if (type === 'search') role = 'searchbox';
+      else role = 'textbox';
+    } else if (el.isContentEditable) role = 'textbox';
+    const ariaName = clean(el.getAttribute('aria-label') || el.getAttribute('title') || '');
+    let name = '';
+    if (tag === 'input' || tag === 'textarea') {
+      name = ariaName || clean(el.getAttribute('placeholder') || el.getAttribute('name') || '') || (type === 'submit' || type === 'button' || type === 'reset' ? clean(el.value || '') : '');
+    } else {
+      name = ariaName || label;
+    }
+    name = clean(name).slice(0, 80);
     const ref = 'e' + (++seq);
     els.set(ref, el);
     const item = { ref: ref, tag: tag };
+    if (role) item.role = role;
+    if (name) item.name = name;
     if (type) item.type = type;
     if (label) item.text = label;
     if (el.id) item.id = el.id;
@@ -720,8 +806,12 @@ const SNAPSHOT_JS: &str = r#"(() => {
     items.push(item);
   }
   globalThis.__rmbRefSeq = seq;
-  const text = clean(document.body ? document.body.innerText : '').slice(0, 2000);
-  return { title: document.title, url: location.href, count: items.length, elements: items, text: text };
+  const fullText = clean(document.body ? document.body.innerText : '');
+  const text = fullText.slice(0, 2000);
+  return { title: document.title, url: location.href, count: items.length, elements_total: total,
+           elements: items, text: text, text_len_total: fullText.length,
+           text_truncated: fullText.length > 2000,
+           refs_note: 'refs 仅对本次快照有效；再拍快照或调用 browser_eval 后旧 ref 作废（stale_ref）' };
 })()"#;
 
 const CLICK_JS: &str = r#"(() => {
@@ -1910,10 +2000,12 @@ impl BrowserSession {
         } else {
             "ready"
         };
+        // Same 24-char clamp the shell applies to the Space name (`clamp_space_name`), so
+        // the state line and `space.name` never disagree for long task titles.
         let title: String = current_task_title()
             .chars()
             .map(|c| if c == '"' || c == '\n' || c == '\r' { ' ' } else { c })
-            .take(40)
+            .take(24)
             .collect();
         let (count, active) = {
             let g = self.state.lock().await;
@@ -2014,6 +2106,18 @@ impl BrowserSession {
                 }
             }
         }
+        // Space kept for the user (finish({keep: [...]}) with a task Space): hand ownership
+        // over in the shell so the overview marks it 「AI 留下」 and spaces.json persists it.
+        if space != 0 && !space_closed {
+            if let Some(port) = control_port() {
+                let _ = control_http_timeout_on(
+                    port,
+                    "POST",
+                    &format!("/control/space?op=keep&id={space}"),
+                    Duration::from_millis(800),
+                );
+            }
+        }
         {
             let mut g = self.state.lock().await;
             if let Some(st) = g.as_mut() {
@@ -2030,6 +2134,11 @@ impl BrowserSession {
             "space": {
                 "id": if space == 0 { Value::Null } else { json!(space) },
                 "closed": space_closed,
+                "ownership": if space != 0 && !space_closed {
+                    "agentDelegatedToUser"
+                } else {
+                    "user"
+                },
             },
             "kept": keep_idx,
             "closed_tabs": closed_idx,
@@ -2261,10 +2370,13 @@ impl BrowserSession {
         let st = guard.as_mut().ok_or_else(|| anyhow!("browser state missing"))?;
         match op {
             "list" => {
-                // Attach mode: pick up page targets created outside MCP (window.open popups, shell
-                // shortcuts) and forget targets that were closed.
+                // Attach mode: the shell owns the tab list. CDP's `Target.getTargets` lists
+                // every page target in the whole browser (no Space concept), so a raw diff
+                // would also swallow the user's tabs from other Spaces (P0 leak). Claim an
+                // unknown page target ONLY when the shell's `/control/tabs?space=<AI Space>`
+                // names it by URL and exactly one unknown target matches that URL.
                 if let Some(client) = st.raw.clone() {
-                    if let Ok(targets) = client.page_targets().await {
+                    if let Ok(targets) = client.page_target_infos().await {
                         let known: Vec<String> = st
                             .tabs
                             .iter()
@@ -2273,20 +2385,46 @@ impl BrowserSession {
                                 _ => None,
                             })
                             .collect();
-                        for tid in &targets {
-                            if !known.contains(tid) {
-                                let att = Attached::new(client.clone());
-                                if let Ok(rt) = att.attach(tid).await {
-                                    let tab = Tab::Raw(rt);
-                                    apply_net_to_tab(&tab, &st.net).await;
-                                    st.tabs.push(tab);
+                        let unknown: Vec<&PageTarget> = targets
+                            .iter()
+                            .filter(|t| !known.contains(&t.target_id))
+                            .collect();
+                        if !unknown.is_empty() {
+                            let space = AI_SPACE_ID.load(AtomicOrdering::Relaxed);
+                            if let Some(shell_tabs) = control_space_tabs(space) {
+                                let mut claimed: Vec<String> = Vec::new();
+                                for st_tab in &shell_tabs {
+                                    let surl = st_tab
+                                        .get("url")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("");
+                                    let matches: Vec<&&PageTarget> = unknown
+                                        .iter()
+                                        .filter(|t| tab_urls_match(&t.url, surl))
+                                        .collect();
+                                    if matches.len() != 1 {
+                                        continue;
+                                    }
+                                    let tid = matches[0].target_id.clone();
+                                    if claimed.contains(&tid) || known.contains(&tid) {
+                                        continue;
+                                    }
+                                    let att = Attached::new(client.clone());
+                                    if let Ok(rt) = att.attach(&tid).await {
+                                        claimed.push(tid);
+                                        let tab = Tab::Raw(rt);
+                                        apply_net_to_tab(&tab, &st.net).await;
+                                        st.tabs.push(tab);
+                                    }
                                 }
                             }
                         }
+                        let ids: Vec<String> =
+                            targets.iter().map(|t| t.target_id.clone()).collect();
                         let mut i = 0;
                         while i < st.tabs.len() {
                             let gone = match &st.tabs[i] {
-                                Tab::Raw(r) => !targets.contains(&r.target_id),
+                                Tab::Raw(r) => !ids.contains(&r.target_id),
                                 _ => false,
                             };
                             if gone && st.tabs.len() > 1 {
@@ -2354,12 +2492,15 @@ impl BrowserSession {
                 Ok(json!({ "tab": i, "url": url_now, "title": title }))
             }
             "close" => {
-                if st.tabs.len() <= 1 {
-                    return Err(anyhow!("refusing to close the last tab"));
-                }
                 let i = index.unwrap_or(st.active);
+                // Range first: an explicit index past the AI's own tabs (e.g. a tab index
+                // that only exists in the user's Space) is always "out of range", never a
+                // request to close the last remaining tab.
                 if i >= st.tabs.len() {
                     return Err(anyhow!("tab index {i} out of range (0..{})", st.tabs.len()));
+                }
+                if st.tabs.len() <= 1 {
+                    return Err(anyhow!("refusing to close the last tab"));
                 }
                 let tab = st.tabs[i].clone();
                 drop(guard);

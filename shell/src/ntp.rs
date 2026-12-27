@@ -45,6 +45,12 @@ pub fn html_path(profile_dir: &Path) -> PathBuf {
     profile_dir.join("newtab.html")
 }
 
+/// Incognito variant of the new-tab page: same layout, but no bookmark-derived shortcut
+/// cards (personal data must not show up in a private window).
+pub fn private_html_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("newtab-private.html")
+}
+
 fn encode_path_part(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -58,19 +64,19 @@ fn encode_path_part(s: &str) -> String {
     out
 }
 
-fn file_url_base(profile_dir: &Path) -> String {
-    let p = html_path(profile_dir);
-    let norm = p.to_string_lossy().replace('\\', "/");
+fn file_url_base_for(path: &Path) -> String {
+    let norm = path.to_string_lossy().replace('\\', "/");
     let norm = norm.trim_start_matches('/').to_string();
     format!("file:///{}", encode_path_part(&norm))
 }
 
-/// True when `url` points at the generated new-tab HTML of this profile.
+/// True when `url` points at the generated new-tab HTML of this profile (normal or private).
 pub fn is_ntp_file_url(profile_dir: &Path, url: &str) -> bool {
-    let base = file_url_base(profile_dir);
     let u = url.trim();
     let u = u.split(['?', '#']).next().unwrap_or(u);
-    u.eq_ignore_ascii_case(&base)
+    let normal = file_url_base_for(&html_path(profile_dir));
+    let private = file_url_base_for(&private_html_path(profile_dir));
+    u.eq_ignore_ascii_case(&normal) || u.eq_ignore_ascii_case(&private)
 }
 
 fn esc(s: &str) -> String {
@@ -174,12 +180,28 @@ fn shortcut_cards(profile_dir: &Path) -> (String, usize) {
 
 /// Regenerate `<profile>/newtab.html` from current settings + bookmarks; returns its file URL.
 pub fn prepare(profile_dir: &Path) -> Option<String> {
+    prepare_variant(profile_dir, false)
+}
+
+/// Incognito new-tab page: no bookmark-derived shortcut cards (see `private_html_path`).
+pub fn prepare_private(profile_dir: &Path) -> Option<String> {
+    prepare_variant(profile_dir, true)
+}
+
+fn prepare_variant(profile_dir: &Path, private: bool) -> Option<String> {
     let st = crate::settings_now();
     let (engine_name, search_prefix) = crate::settings::engine_by_key(&st.search_engine)
         .map(|(_, name, prefix)| (name.to_string(), prefix.to_string()))
         .unwrap_or_else(|| ("Bing".to_string(), "https://www.bing.com/search?q=".to_string()));
-    let (cards, n) = shortcut_cards(profile_dir);
-    let cards_block = if n > 0 {
+    let (cards, n) = if private {
+        (String::new(), 0)
+    } else {
+        shortcut_cards(profile_dir)
+    };
+    let cards_block = if private {
+        "<section class=\"shortcuts\"><div class=\"hint\">无痕浏览中：不显示你的书签与常用站点。</div></section>"
+            .to_string()
+    } else if n > 0 {
         format!(
             "<section class=\"shortcuts\"><div class=\"sec-title\">常用站点</div><div class=\"grid\">{cards}</div></section>"
         )
@@ -286,7 +308,11 @@ button.go svg{{width:16px;height:16px}}
         prefix = js_str(&search_prefix),
         engine = js_str(&engine_name),
     );
-    let path = html_path(profile_dir);
+    let path = if private {
+        private_html_path(profile_dir)
+    } else {
+        html_path(profile_dir)
+    };
     let _ = std::fs::create_dir_all(profile_dir);
     let tmp = path.with_extension("html.tmp");
     if std::fs::write(&tmp, html.as_bytes()).is_err() {
@@ -302,18 +328,26 @@ button.go svg{{width:16px;height:16px}}
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    Some(format!("{}?v={}", file_url_base(profile_dir), ms))
+    Some(format!("{}?v={}", file_url_base_for(&path), ms))
 }
 
-/// Map a canonical / marker new-tab URL to the actual local file URL.
+/// Map a canonical / marker new-tab URL to the actual local file URL. An incognito Space
+/// gets the private variant without bookmark-derived shortcut cards.
 pub fn resolve_nav_url(url: &str) -> String {
     if !is_newtab_url(url) {
         return url.to_string();
     }
-    let dir = crate::UI
-        .with(|cell| cell.borrow().as_ref().map(|u| u.profile_dir.clone()))
-        .or_else(|| crate::DATA_DIR.get().map(PathBuf::from));
-    match dir.and_then(|d| prepare(&d)) {
+    let from_ui = crate::UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|u| (u.profile_dir.clone(), u.active_space_ref().map(|s| s.incognito).unwrap_or(false)))
+    });
+    let (dir, private) = match from_ui {
+        Some((d, p)) => (Some(d), p),
+        None => (crate::DATA_DIR.get().map(PathBuf::from), false),
+    };
+    let prepared = dir.and_then(|d| if private { prepare_private(&d) } else { prepare(&d) });
+    match prepared {
         Some(u) => u,
         None => "about:blank".to_string(),
     }

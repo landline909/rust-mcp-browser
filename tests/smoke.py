@@ -1,28 +1,82 @@
 """End-to-end stdio smoke test for rust-mcp-browser.
 
 Usage: python tests/smoke.py [path-to-binary]
-Requires Edge/Chrome/Chromium on the machine. Runs headless by default.
+Runs with an isolated temporary profile and never probes the user's default CDP port, so the
+user's running RMB Browser (9222/9223) is never touched. Cleans up the whole process tree
+(MCP server -> rmb-shell -> CEF helpers) and the temporary profile on both success and failure.
 """
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target" / "debug" / "rust-mcp-browser.exe"
 FIXTURE = (ROOT / "tests" / "fixture.html").as_uri()
-PROFILE = Path(os.environ.get("RMB_SMOKE_PROFILE", str(ROOT / ".smoke-profile")))
 SHOT = ROOT / "tests" / "out" / "smoke.png"
+
+EXPECTED_TOOLS = sorted(
+    [
+        "browser_task",
+        "browser_open",
+        "browser_snapshot",
+        "browser_act",
+        "browser_eval",
+        "browser_screenshot",
+        "browser_tabs",
+        "browser_key",
+        "browser_cookies",
+        "browser_dialog",
+        "browser_downloads",
+        "browser_upload",
+        "browser_network",
+        "browser_import",
+        "browser_ocr",
+    ]
+)
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def kill_tree(pid) -> None:
+    if not pid:
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except Exception:
+        pass
 
 
 def main() -> int:
+    profile = Path(tempfile.mkdtemp(prefix="rmb-smoke-"))
+    out_dir = ROOT / "tests" / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stderr_log = open(out_dir / "server-stderr.log", "w", encoding="utf-8")
     env = dict(os.environ)
-    env.setdefault("RMB_HEADLESS", "1")
-    env["RMB_USER_DATA_DIR"] = str(PROFILE)
-    stderr_log = open(ROOT / "tests" / "out" / "server-stderr.log", "w", encoding="utf-8")
-    (ROOT / "tests" / "out").mkdir(parents=True, exist_ok=True)
+    env["RMB_HEADLESS"] = "1"
+    env["RMB_USER_DATA_DIR"] = str(profile)
+    # Never attach to the user's own instance on 9222: probe a dead port instead, so the MCP
+    # server launches its own private rmb-shell on freshly picked free ports.
+    env["RMB_CDP_PROBE_PORTS"] = str(free_port())
+    env["RMB_UPDATE_URL"] = ""
+    env.pop("RMB_CDP_PORT", None)
+    env.pop("RMB_CDP_WS", None)
+    env.pop("RMB_CONTROL_PORT", None)
+
     proc = subprocess.Popen(
         [str(BIN)],
         stdin=subprocess.PIPE,
@@ -83,24 +137,7 @@ def main() -> int:
         tools = send("tools/list", {})["result"]["tools"]
         names = sorted(t["name"] for t in tools)
         print("tools:", names)
-        expected = sorted(
-            [
-                "browser_task",
-                "browser_open",
-                "browser_snapshot",
-                "browser_act",
-                "browser_eval",
-                "browser_screenshot",
-                "browser_tabs",
-                "browser_key",
-                "browser_cookies",
-                "browser_dialog",
-                "browser_downloads",
-                "browser_upload",
-                "browser_network",
-            ]
-        )
-        assert names == expected, f"tool list mismatch: {names}"
+        assert names == EXPECTED_TOOLS, f"tool list mismatch: {names}"
 
         opened = call_tool("browser_open", {"url": FIXTURE})
         print("open:", opened)
@@ -154,15 +191,20 @@ def main() -> int:
         print("SMOKE OK")
         return 0
     finally:
+        # Close stdin first, then kill the MCP server's whole tree (it owns the rmb-shell it
+        # launched and its CEF helpers); a bare proc.kill() would leave the browser running.
         try:
             proc.stdin.close()
         except Exception:
             pass
+        kill_tree(proc.pid)
         try:
-            proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
+            proc.wait(timeout=10)
+        except Exception:
             proc.kill()
         stderr_log.close()
+        time.sleep(0.6)
+        shutil.rmtree(profile, ignore_errors=True)
 
 
 if __name__ == "__main__":

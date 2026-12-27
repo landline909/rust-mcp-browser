@@ -1,23 +1,26 @@
-# Agent 调用规范（rmb-browser / rmb-shell · 0.7.21）
+# Agent 调用规范（rmb-browser / rmb-shell · 0.7.24）
 
-给 agent、自动化脚本和视觉走查用的调用约定。0.7.20 起**取消 hidden 模式**：AI 调用和用户一样在可见窗口里工作，仿 ego-browser 的 TaskSpace——**每个任务新建一个独立空间**（按任务命名）并激活，AI 打开的标签全部落在这个空间里，不混进用户当前空间、不碰用户主 profile。
+给 agent、自动化脚本和视觉走查用的调用约定。0.7.20 起**取消 hidden 模式**：AI 调用和用户一样在可见窗口里工作，仿 ego-browser 的 TaskSpace——**每个任务新建一个独立空间**（按任务命名）并激活，AI 打开的标签全部落在这个空间里，不混进用户当前空间、不碰用户主 profile。0.7.24 起标签列表由壳的 `/control/tabs?space=` 白名单 + CDP page target 唯一匹配双重过滤，AI 只能看到自己任务空间里的标签；启动不再自动导入其它浏览器数据、不再自动联网检查更新。
 
-## 安装目录与连接器配置（0.7.21 起）
+## 安装目录与连接器配置（0.7.21 起，现行 0.7.24）
 
-- 安装包（`RMB-Browser-Setup-0.7.21.exe`）把 **`rmb-shell.exe` + `rust-mcp-browser.exe`（MCP 服务端）+ `ocr/`（离线取字）+ CEF runtime** 装在同一个目录：`%LOCALAPPDATA%\Programs\RMB Browser`。
+- 安装包（`RMB-Browser-Setup-0.7.24.exe`）把 **`rmb-shell.exe` + `rust-mcp-browser.exe`（MCP 服务端）+ `ocr/`（离线取字）+ CEF runtime** 装在同一个目录：`%LOCALAPPDATA%\Programs\RMB Browser`。
 - 安装器主段末尾自动执行 `rmb-shell.exe --write-mcp-config`：往 `%USERPROFILE%\.workbuddy\mcp.json` 合并 `"rmb-browser": {"command":"<安装目录>\\rust-mcp-browser.exe"}`（保留其它 server / 顶层字段 / 条目其它字段；改前备份 `mcp.json.bak-rmb-<YYYYMMDD-HHMMSS>`、原子写、重跑幂等；没有 `.workbuddy` 目录时打印 `WorkBuddy not found; skip` 并跳过；坏 JSON 不覆盖并报错退出非 0）。
 - 手工重跑（在安装目录或任意位置）：`rmb-shell.exe --write-mcp-config`（`--force` 才在缺失时创建 `.workbuddy` 目录）；`rmb-shell.exe --version` / `--help` 同样在 CEF 启动前处理，不开窗口。
 - MCP 找壳：显式 `RMB_SHELL_PATH` / `RMB_BROWSER_PATH` 之后，**优先取与 `rust-mcp-browser.exe` 同目录的 `rmb-shell.exe`**，同目录没有才回退开发构建候选（取最新修改的）；`browser_ocr` 从 MCP 同目录的 `ocr/` 或 `RMB_OCR_ENGINE` 定位。
 - 升级安装包前先完全退出 WorkBuddy 等 AI 工具（`rust-mcp-browser.exe` 是 AI 工具拉起的 stdio 子进程，安装器不会去杀它）。
+- **首启隐私（0.7.24）**：启动不自动导入其它浏览器的书签 / 密码，也不自动联网查更新。导入只在用户点书签管理器的「⇣ 导入其它浏览器」（只导书签）或密码库的 Import（只导密码）时发生；`browser_import` 是显式工具调用（`what=bookmarks|passwords|all`）。无痕空间的新标签页不显示书签与常用站点。
 
 ## 调用顺序（从优到次）
 
 1. **MCP 工具 `rmb-browser`**（`browser_task` / `browser_open` / `browser_snapshot` / `browser_screenshot` 等）：
-   - `browser_task action=start title=<任务名>`：确保一个可见的 `rmb-shell`（复用已运行的，或 `--show` 拉起新实例），随后 `POST /control/space?op=new&title=<任务名>` 新建同名空间并激活，返回 `{ok, action:"start", task, space:{id, name}, state}`；`action=end` 结束任务条并清理任务空间（见下条）。
+   - `browser_task action=start title=<任务名>`：确保一个可见的 `rmb-shell`（复用已运行的，或 `--show` 拉起新实例），随后 `POST /control/space?op=new&title=<任务名>` 新建同名空间并激活，返回 `{ok, action:"start", task, space:{id, name, origin:"agent", ownership:"agent"}, state}`；`action=end` 结束任务条并清理任务空间（见下条）。
    - 之后 `browser_open` 走的控制口请求自动带 `space=<id>`，新标签开在该任务空间；若跳过 `browser_task start`，首个 AI 标签也会自动建一个默认「Agent 任务」空间。
    - 附着 rmb-shell 时**不再把用户已有标签吸进来**（AI 只看到自己在任务空间里开的标签）。
-   - `browser_task action=end [keep:[下标…]]`（ego `finish({keep})` 语义）：`keep` 为 0 起标签下标（同 `browser_tabs`）；省略或 `[]` → 调壳 `POST /control/space?op=close&id=N` 关闭任务标签并移除任务空间（永不删最后一个空间）；`keep` 非空 → 只关其余任务标签，保留标签与空间交给用户（`space.closed=false`）；越界报 `keep index N out of range` 且不关任何东西；用户接管/终止时 `end` 被 `-32600` 拒绝。返回 `{ok, action:"end", task, space:{id,closed}, kept, closed_tabs, state}`。MCP 先 `POST /control/task?op=end` 再 `POST /control/space?op=close`：壳在 `stopped` / 用户已接管 / `busy||taskActive` 时对 close 返回 `409`（`{"ok":false,"closed":false,"error":"…"}`），不会在用户手里或 AI 运行中关任务空间。
+   - `browser_task action=end [keep:[下标…]]`（ego `finish({keep})` 语义）：`keep` 为 0 起标签下标（同 `browser_tabs`）；省略或 `[]` → 调壳 `POST /control/space?op=close&id=N` 关闭任务标签并移除任务空间（永不删最后一个空间）；`keep` 非空 → 只关其余任务标签，保留标签与空间交给用户（`space.closed=false`）；越界报 `keep index N out of range` 且不关任何东西；用户接管/终止时 `end` 被 `-32600` 拒绝。返回 `{ok, action:"end", task, space:{id,closed,ownership}, kept, closed_tabs, state}`；保留空间时 `ownership` 为 `agentDelegatedToUser`。MCP 先 `POST /control/task?op=end` 再 `POST /control/space?op=close`：壳在 `stopped` / 用户已接管 / `busy||taskActive` 时对 close 返回 `409`（`{"ok":false,"closed":false,"error":"…"}`），不会在用户手里或 AI 运行中关任务空间。
    - **状态行 `state`**：`browser_task` / `browser_open` / `browser_snapshot` / `browser_act` / `browser_tabs` 的返回对象带 `state`，形如 `[space 2 "任务名" ready; tabs 1 active 0]`；状态词 `ready` / `user_control` / `stopped` / `finished`，任务结束或未建空间时 `space none` 且不带 `tabs` 段。
+   - **快照字段（0.7.24）**：`browser_snapshot` 顶层含 `elements_total`、`text_len_total`、`text_truncated`、`refs_note`、`count`（本次返回元素数）；每个元素含 `role`（可访问角色推断）、`name`（aria-label/placeholder/label/title/value/文本，≤80 字）、`text`（元素文字，长页面按总长截断并标 `text_truncated`）。
+   - **标签隔离（0.7.24）**：`browser_tabs list` 只返回本任务空间里由 AI 打开的标签（壳 `/control/tabs?space=<id>` 白名单 × 未知 CDP page target 按 URL 唯一匹配）；`browser_tabs close` 越界先报 `out of range`，只剩一个标签报 `refusing to close the last tab`。
    - **快照作用域 ref**：`browser_snapshot` 每次发新的单调号 `eN`，上一批立即作废；`browser_eval` 后同样作废；`browser_act` / `browser_upload` 用旧 ref 会返回 `stale_ref`（元素已脱离文档 / 来自旧快照）或 `unknown_ref`（从未发过号 / 页面已导航），照提示重新 `browser_snapshot`。细则见 [`task-semantics.md`](task-semantics.md)。
    - 找不到壳时回退可见的 Edge/Chrome（`RMB_HEADLESS=1` 才无头）。
 2. **统一 CLI**：`python tools/rmb-browser.py open <url> [--title <任务名>]`（安装后可直接用技能目录里的 `rmb-browser.py`）。只复用本 CLI 自己管理的可见常驻实例（状态文件 `agent-cli-state.json`），没有就可见拉起一个并在其中新建任务空间（独立 `RMB_AGENT_DATA_DIR`，端口从 9222 起找空闲对，用户的 9222/9223 主实例被占用时自动落到 9224/9225）；**默认不会附着用户自己开着的 9222 实例**，要复用其它实例（如视觉走查的 9345）须显式设 `RMB_CDP_PROBE_PORTS=9345` 或 `--cdp-port 9345`。
@@ -42,7 +45,9 @@
 
 | 请求 | 说明 |
 |---|---|
-| `POST /control/space?op=new&title=<名字>` | 新建空间并激活（名字最多 24 字，空则「Agent 任务」），返回 `{"ok":true,"id":N,"name":"…"}` |
+| `POST /control/space?op=new&title=<名字>` | 新建空间并激活（名字最多 24 字，空则「Agent 任务」），返回 `{"ok":true,"id":N,"name":"…","origin":"agent","ownership":"agent"}` |
+| `POST /control/space?op=keep&id=N` | 把空间归属交回用户（`ownership=agentDelegatedToUser` 并写 `spaces.json`），`finish({keep})` 保留空间时调用 |
+| `GET /control/tabs?space=<id>` | 只读：该空间的标签白名单 `{ok,space,name,origin,ownership,tabs:[{index,id,url,title,active}]}`，`url` 取页面真实地址；MCP 的标签认领与 `create_attached_tab` 以此为准 |
 | `POST /control/space?op=rename&id=N&name=<新名>` | 改名 |
 | `POST /control/space?op=use&id=N` | 切换到已有空间 |
 | `POST /control/space?op=close&id=N` | 关掉该空间里剩余的标签并把空间从 `spaces.json` 移除（`finish({keep:[]})` 用；**永不删最后一个空间**；成功 `{"ok":true,"id":N,"closed":true}`，空间不存在或只剩一个 → `409 {"ok":false,"id":N,"closed":false}`） |

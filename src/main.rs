@@ -293,7 +293,7 @@ impl BrowserServer {
     }
 
     #[tool(
-        description = "Import bookmarks and saved passwords from the other browsers installed on this PC (Edge, Chrome, 360 极速/安全, 夸克, QQ, Brave, Vivaldi, Opera) into RMB Browser. Runs locally on this machine and never uploads anything. Bookmarks from non-Edge browsers land under a folder named after that browser (duplicates and deleted entries are skipped); passwords are read from each browser's Login Data when they use the classic v10/DPAPI encryption, and from password CSV files exported by Edge/Chrome (`*Passwords*.csv` / `*密码*.csv`) placed in the Downloads folder — the supported route for App-Bound (v20) entries, which are counted in `passwords_app_bound`. Safe to call repeatedly: only new items are added. what = all (default) | bookmarks | passwords. Returns { ok, report: { bookmarks_added, passwords_added, passwords_existing, passwords_app_bound, passwords_failed, notes } }. Also runs automatically when RMB Browser starts."
+        description = "Import bookmarks and saved passwords from the other browsers installed on this PC (Edge, Chrome, 360 极速/安全, 夸克, QQ, Brave, Vivaldi, Opera) into RMB Browser. Runs locally on this machine and never uploads anything. Bookmarks from non-Edge browsers land under a folder named after that browser (duplicates and deleted entries are skipped); passwords are read from each browser's Login Data when they use the classic v10/DPAPI encryption, and from password CSV files exported by Edge/Chrome (`*Passwords*.csv` / `*密码*.csv`) placed in the Downloads folder — the supported route for App-Bound (v20) entries, which are counted in `passwords_app_bound`. Safe to call repeatedly: only new items are added. Never runs automatically at startup — the user triggers it (import buttons in the bookmark manager / vault, or this tool). what = all (default) | bookmarks | passwords. Returns { ok, report: { bookmarks_added, passwords_added, passwords_existing, passwords_app_bound, passwords_failed, notes } }."
     )]
     async fn browser_import(&self, Parameters(p): Parameters<ImportParams>) -> Result<String, ErrorData> {
         guard_takeover("browser_import")?;
@@ -304,7 +304,7 @@ impl BrowserServer {
     }
 
     #[tool(
-        description = "Start or finish a named AI task in the browser (ego-style TaskSpace). action=start brings up the visible RMB Browser if needed, shows the bottom task bar with the title, \"Agent 正在控制\" and the 接管 / 终止任务 buttons, and opens a NEW Space named after the task (default title \"Agent 任务\") — all following browser_* tabs open in that Space so the user can watch and take over without their own tabs being touched. Returns { ok, action, task, space: { id, name } }. Call it again with a new title for a new goal to get another fresh Space. action=end finishes the task like ego finish({ keep }): closes the task's own tabs and removes the task Space unless keep lists tab indexes (0-based, as in browser_tabs) to leave open for the user; returns { ok, action, task, space: { id, closed }, kept, closed_tabs }. If the user clicked 接管 or 终止任务, calls are refused with user_takeover / task_stopped."
+        description = "Start or finish a named AI task in the browser (ego-style TaskSpace). action=start brings up the visible RMB Browser if needed, shows the bottom task bar with the title, \"Agent 正在控制\" and the 接管 / 终止任务 buttons, and opens a NEW Space named after the task (default title \"Agent 任务\") — all following browser_* tabs open in that Space so the user can watch and take over without their own tabs being touched. Returns { ok, action, task, space: { id, name, origin: \"agent\", ownership: \"agent\" } }. Call it again with a new title for a new goal to get another fresh Space. action=end finishes the task like ego finish({ keep }): closes the task's own tabs and removes the task Space unless keep lists tab indexes (0-based, as in browser_tabs) to leave open for the user; returns { ok, action, task, space: { id, closed, ownership }, kept, closed_tabs } — ownership is \"agentDelegatedToUser\" when the Space was kept for the user, \"user\" when it was closed. If the user clicked 接管 or 终止任务, calls are refused with user_takeover / task_stopped."
     )]
     async fn browser_task(&self, Parameters(p): Parameters<TaskParams>) -> Result<String, ErrorData> {
         let op = p.action.trim().to_ascii_lowercase();
@@ -352,7 +352,12 @@ impl BrowserServer {
             "ok": true,
             "action": op,
             "task": task_title,
-            "space": space.map(|(id, name)| serde_json::json!({ "id": id, "name": name })),
+            "space": space.map(|(id, name)| serde_json::json!({
+                "id": id,
+                "name": name,
+                "origin": "agent",
+                "ownership": "agent",
+            })),
         });
         pretty(self.with_state(v).await)
     }
@@ -374,7 +379,7 @@ impl BrowserServer {
     }
 
     #[tool(
-        description = "Capture interactive elements of the active page. Returns JSON with title, url, count, elements (ref, tag, type, text, id, href, value), text (first 2000 chars of visible page text) and state (one-line task status). Refs like e3 are snapshot-scoped: valid only until the next browser_snapshot or browser_eval in the same tab (and only while the element stays in the document); stale refs are rejected with stale_ref — take a new browser_snapshot and use its refs."
+        description = "Capture interactive elements of the active page. Returns JSON with title, url, count, elements_total (all matching elements before max_elements), elements (ref, tag, role, name [accessible name, aria-label first], type, text, id, href, value), text (first 2000 chars of visible page text; text_len_total / text_truncated report when it was cut), refs_note and state (one-line task status). Refs like e3 are snapshot-scoped: valid only until the next browser_snapshot or browser_eval in the same tab (and only while the element stays in the document); stale refs are rejected with stale_ref — take a new browser_snapshot and use its refs."
     )]
     async fn browser_snapshot(
         &self,
@@ -458,7 +463,7 @@ impl BrowserServer {
     }
 
     #[tool(
-        description = "Manage tabs. op=list | new | switch | close. index selects the tab for switch/close; url is optional for new."
+        description = "Manage tabs. op=list | new | switch | close. index selects the tab for switch/close; url is optional for new. In an attached session, list only ever returns tabs the AI opened in its own task Space — the user's tabs in other Spaces are never listed, switchable or closable."
     )]
     async fn browser_tabs(
         &self,

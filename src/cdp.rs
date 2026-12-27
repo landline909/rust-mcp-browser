@@ -639,8 +639,8 @@ impl CdpClient {
         self.call(method, params, Some(session)).await
     }
 
-    /// Page targets currently known to the browser.
-    pub async fn page_targets(&self) -> Result<Vec<String>> {
+    /// Page targets currently known to the browser, with the URL/title reported by CDP.
+    pub async fn page_target_infos(&self) -> Result<Vec<PageTarget>> {
         let v = self.call("Target.getTargets", json!({}), None).await?;
         let infos = v
             .get("targetInfos")
@@ -650,7 +650,22 @@ impl CdpClient {
         Ok(infos
             .iter()
             .filter(|t| t.get("type").and_then(|x| x.as_str()) == Some("page"))
-            .filter_map(|t| t.get("targetId").and_then(|x| x.as_str()).map(|s| s.to_string()))
+            .filter_map(|t| {
+                let target_id = t.get("targetId").and_then(|x| x.as_str())?.to_string();
+                let url = t.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let title = t.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                Some(PageTarget { target_id, url, title })
+            })
+            .collect())
+    }
+
+    /// Page target ids currently known to the browser.
+    pub async fn page_targets(&self) -> Result<Vec<String>> {
+        Ok(self
+            .page_target_infos()
+            .await?
+            .into_iter()
+            .map(|t| t.target_id)
             .collect())
     }
 
@@ -669,6 +684,14 @@ impl CdpClient {
             .await
             .map(|_| ())
     }
+}
+
+/// One `type=page` entry of CDP `Target.getTargets`.
+#[derive(Clone, Debug)]
+pub struct PageTarget {
+    pub target_id: String,
+    pub url: String,
+    pub title: String,
 }
 
 /// Wrapper that holds the client Arc for target operations.
