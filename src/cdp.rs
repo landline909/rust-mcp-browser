@@ -604,6 +604,23 @@ impl CdpClient {
             .clone()
     }
 
+    /// Cheap liveness probe: false once the WebSocket reader/writer stopped (rmb-shell
+    /// restarted or was killed), so `ensure_started` can drop the stale session and re-attach.
+    pub async fn is_alive(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        match tokio::time::timeout(
+            Duration::from_millis(1500),
+            self.call("Browser.getVersion", json!({}), None),
+        )
+        .await
+        {
+            Ok(Ok(_)) => true,
+            _ => false,
+        }
+    }
+
     pub async fn call(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(anyhow!("{method}: CDP connection is closed"));

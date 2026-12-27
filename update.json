@@ -1,9 +1,9 @@
 {
-  "version": "0.7.27",
-  "url": "https://rmb.supay.tech/RMBrowser-Setup-0.7.27.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMBrowser-Setup-0.7.27.exe",
-  "sha256": "eeccf5338b1fa7167373943f7d60341165a30f0626767eb4aff3061d7018ea3e",
-  "size": 152779080,
+  "version": "0.7.28",
+  "url": "https://rmb.supay.tech/RMBrowser-Setup-0.7.28.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMBrowser-Setup-0.7.28.exe",
+  "sha256": "6a0df9d72d77bc5b2367d802119f20047d816cd2063e8bcd34bb09402c8f8fda",
+  "size": 152794319,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 修复工具栏「检查更新」图标不显示：0.7.26 改成纯图标按钮时只带了 14px 图标，16px 取不到图；补上 16px 图标（浅色/深色主题）并把按钮宽度收回 30px，现在显示在下载按钮右侧。\n- 空间总览：每张空间卡片右上角加关闭按钮（×），点了即关闭该空间（会关闭它里面的标签）；AI 正在操作时先拒绝并在顶部提示「先在底部任务条点终止任务或接管」；只有一个空间时不显示关闭按钮。\n- 其余同 0.7.26：账号备份本机加密转发（服务器只做加密转发、不保存不备份，支持从加密备份恢复）；品牌与文案统一为 RM浏览器 / RMBrowser，安装目录 Programs\\RMBrowser（旧目录资料自动迁移）。"
+  "notes": "更新内容：\n- 白屏 / 点空间空白修复，AI 任务改为独立 Agent 窗口（ego 式 TaskSpace）：每个 AI 任务在自己的窗口和空间里操作，不切换、不遮挡用户主窗口与当前空间，不锁鼠标键盘，你的窗口照常可点可用。\n- 独立窗口底部常驻任务条：Agent 正在控制（接管 / 终止任务）→ 你正在控制（交还给 Agent / 终止任务）→ 任务已终止（恢复 AI）→ 任务已完成（自动淡出）；状态随任务常驻，不再随 MCP 调用出现或消失。点「接管」后 AI 调用返回 user_takeover，点「交还给 Agent」后继续；点「终止任务」后返回 task_stopped，点「恢复 AI」后继续。\n- 任务结束（browser_task end）或用户关闭 Agent 窗口时，自动关闭该任务窗口并回收任务空间；启动时清理上次未收尾的 AI 任务空间（不再出现幽灵卡片）。\n- MCP 服务改名为 RMBrowser（RMBrowser MCP），自动把 mcp.json 里的旧键 rmb-browser 迁移为 RMBrowser 并保留其它连接器配置。\n- MCP 修复：新进程首个调用不再绕过「接管 / 终止」拒绝；rmb-shell 重启后自动重连；不再把系统代理环境变量传给浏览器进程。\n- 其余同 0.7.27（检查更新图标、空间总览关闭按钮等）。"
 }

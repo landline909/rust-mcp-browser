@@ -1,6 +1,6 @@
 //! One-click MCP connector registration for WorkBuddy (`--write-mcp-config`).
 //!
-//! `rmb-shell.exe --write-mcp-config` merges the `"rmb-browser"` entry into
+//! `rmb-shell.exe --write-mcp-config` merges the `"RMBrowser"` entry into
 //! `%USERPROFILE%\.workbuddy\mcp.json` (other platforms: `$HOME/.workbuddy/mcp.json`)
 //! so a clean machine that only installed the setup exe has something to trust in
 //! WorkBuddy's connector list (0.7.21).
@@ -8,10 +8,10 @@
 //! Rules:
 //! * `.workbuddy` folder missing -> print `WorkBuddy not found; skip`, exit 0 (never
 //!   blocks the installer); `--force` is the only way the folder gets created.
-//! * `mcp.json` missing -> create it with `mcpServers.rmb-browser.command` pointing at
+//! * `mcp.json` missing -> create it with `mcpServers.RMBrowser.command` pointing at
 //!   the `rust-mcp-browser(.exe)` next to this shell (UTF-8, no BOM, pretty JSON).
 //! * `mcp.json` exists -> keep every other server and unknown top-level field; only set
-//!   `mcpServers.rmb-browser.command`, keeping other fields of that entry (env/args…).
+//!   `mcpServers.RMBrowser.command`, keeping other fields of that entry (env/args…).
 //! * Creating/updating: write backup `mcp.json.bak-rmb-<YYYYMMDD-HHMMSS>` next to it,
 //!   then replace atomically (temp file + rename).
 //! * Re-running with the same command is a no-op: no backup, no write.
@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Key under `mcpServers` that WorkBuddy / Claude-style clients list as a connector.
-pub const SERVER_KEY: &str = "rmb-browser";
+pub const SERVER_KEY: &str = "RMBrowser";
+/// Pre-0.7.28 connector key; migrated to `RMBrowser` on the next `--write-mcp-config`.
+pub const LEGACY_SERVER_KEY: &str = "rmb-browser";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteOutcome {
@@ -33,7 +35,7 @@ pub enum WriteOutcome {
     SkippedNoWorkBuddy,
     /// `mcp.json` did not exist and was created.
     Created,
-    /// `rmb-browser.command` was already correct; nothing written.
+    /// `RMBrowser.command` was already correct; nothing written.
     Unchanged,
     /// Existing `mcp.json` updated after a backup copy was written.
     Updated { backup: PathBuf },
@@ -48,7 +50,7 @@ Usage:
   rmb-shell.exe [--url=https://example.com/] [browser options]
 
 Connector setup:
-  rmb-shell.exe --write-mcp-config   write/repair the rmb-browser entry in WorkBuddy's
+  rmb-shell.exe --write-mcp-config   write/repair the RMBrowser entry in WorkBuddy's
                                      mcp.json (auto-run by the installer)
   rmb-shell.exe --write-mcp-config --force
                                      also create the .workbuddy folder if missing
@@ -128,7 +130,8 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-/// Merge the `rmb-browser` connector into `<home>/.workbuddy/mcp.json`.
+/// Merge the `RMBrowser` connector into `<home>/.workbuddy/mcp.json` (and migrate a legacy
+/// `rmb-browser` entry in place).
 ///
 /// Pure filesystem function (no env reads) so tests can drive it with temporary
 /// directories; `stamp` is the `YYYYMMDD-HHMMSS` suffix used for the backup name.
@@ -163,11 +166,11 @@ pub fn write_mcp_config_in(
     };
 
     let Some(raw) = existing else {
-        let doc = json!({
-            "mcpServers": {
-                "rmb-browser": { "command": command }
-            }
-        });
+        let mut entry = Map::new();
+        entry.insert("command".to_string(), Value::String(command.clone()));
+        let mut servers = Map::new();
+        servers.insert(SERVER_KEY.to_string(), Value::Object(entry));
+        let doc = json!({ "mcpServers": Value::Object(servers) });
         let mut text = serde_json::to_string_pretty(&doc).unwrap_or_default();
         text.push('\n');
         if let Err(e) = atomic_write(&target, text.as_bytes()) {
@@ -202,6 +205,18 @@ pub fn write_mcp_config_in(
             target.display()
         ));
     };
+    // Migrate the pre-0.7.28 `rmb-browser` connector key to `RMBrowser`, keeping its
+    // extra fields (env / args / disabled) unless an `RMBrowser` entry already exists.
+    let mut migrated_legacy = false;
+    if !servers.contains_key(SERVER_KEY) {
+        if let Some(old) = servers.remove(LEGACY_SERVER_KEY) {
+            servers.insert(SERVER_KEY.to_string(), old);
+            migrated_legacy = true;
+        }
+    } else if servers.contains_key(LEGACY_SERVER_KEY) {
+        servers.remove(LEGACY_SERVER_KEY);
+        migrated_legacy = true;
+    }
     let entry_val = servers
         .entry(SERVER_KEY.to_string())
         .or_insert_with(|| Value::Object(Map::new()));
@@ -211,7 +226,7 @@ pub fn write_mcp_config_in(
             target.display()
         ));
     };
-    if entry.get("command").and_then(Value::as_str) == Some(command.as_str()) {
+    if entry.get("command").and_then(Value::as_str) == Some(command.as_str()) && !migrated_legacy {
         return WriteOutcome::Unchanged;
     }
     entry.insert("command".to_string(), Value::String(command));
@@ -305,7 +320,7 @@ pub fn run_write_mcp_config(force: bool) -> i32 {
         }
         WriteOutcome::Created => {
             emit(&format!(
-                "OK mcp.json: {} (created rmb-browser connector)",
+                "OK mcp.json: {} (created RMBrowser connector)",
                 target.display()
             ));
             0
@@ -419,7 +434,7 @@ mod tests {
         assert!(text.contains("\n  \"mcpServers\""), "pretty JSON expected: {text}");
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
-            v["mcpServers"]["rmb-browser"]["command"],
+            v["mcpServers"]["RMBrowser"]["command"],
             Value::String(expected_command(&shell))
         );
         // A freshly created file must not leave a backup behind.
@@ -476,11 +491,11 @@ mod tests {
         );
         assert_eq!(v["mcpServers"]["other-server"]["args"], json!(["--x"]));
         assert_eq!(
-            v["mcpServers"]["rmb-browser"]["command"],
+            v["mcpServers"]["RMBrowser"]["command"],
             Value::String(expected_command(&shell))
         );
-        assert_eq!(v["mcpServers"]["rmb-browser"]["env"]["RMB_HEADLESS"], "1");
-        assert_eq!(v["mcpServers"]["rmb-browser"]["args"], json!(["--keep"]));
+        assert_eq!(v["mcpServers"]["RMBrowser"]["env"]["RMB_HEADLESS"], "1");
+        assert_eq!(v["mcpServers"]["RMBrowser"]["args"], json!(["--keep"]));
     }
 
     #[test]

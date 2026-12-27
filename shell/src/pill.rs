@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+// 0.7.28: the main-window task bar was replaced by the per-task Agent window bar; this module is kept for legacy state helpers.
 //! Native GDI child window for the AI task bar (bottom-centre of the main window).
 //!
 //! Why not a CEF Views overlay (`Window::add_overlay_view`)? That overlay swallows mouse

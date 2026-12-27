@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+// 0.7.28: the mouse shield is no longer armed (AI drives its own Agent window); kept for reference.
 //! Blocks the user's mouse clicks on the page while the AI is driving the browser
 //! (ego behaviour: clicks do nothing until the user clicks 「接管」).
 //!

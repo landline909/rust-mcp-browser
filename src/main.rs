@@ -4,7 +4,7 @@ mod ocr;
 
 use browser::{Action, BrowserSession, CookieOp, CookieSpec, NetCmd};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
-use rmcp::model::{ServerCapabilities, ServerConfig};
+use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler, ServiceExt};
 use serde::Deserialize;
 use serde_json::Value;
@@ -616,7 +616,13 @@ impl BrowserServer {
 #[tool_handler]
 impl ServerHandler for BrowserServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+        let mut who = Implementation::from_build_env();
+        who.name = "RMBrowser".to_string();
+        who.title = Some("RMBrowser MCP".to_string());
+        who.description = Some("RM浏览器本地自动化 MCP（独立 Agent 任务窗口）".to_string());
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(who)
+            .with_instructions(
             "Local Chromium browser driven over CDP from Rust. The browser is a normal visible window; AI tabs open in the task's own new Space (ego-style TaskSpace) — call browser_task action=start with a goal title first to name it (all tabs then live in that Space and the user can watch or take over from the bottom bar). Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_upload for file inputs, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_network for request blocking/mocking/headers/offline/logging, browser_import to pull bookmarks and saved passwords from other browsers installed on this PC, browser_eval for custom JS, browser_screenshot for visuals and browser_ocr for offline text recognition (images / canvas / CAPTCHA screenshots / page screenshots).",
         )
     }

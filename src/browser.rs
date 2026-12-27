@@ -167,8 +167,57 @@ fn control_http_timeout_on(port: u16, method: &str, path: &str, read_timeout: Du
     serde_json::from_str(body).ok()
 }
 
+/// Candidate loopback control ports of the rmb-shell this session would attach to: the
+/// explicit CDP port + 1 (rmb-shell default), the probed CDP ports + 1, and the default 9223.
+fn candidate_control_ports() -> Vec<u16> {
+    let mut v: Vec<u16> = Vec::new();
+    if let Ok(p) = std::env::var("RMB_CDP_PORT") {
+        if let Ok(p) = p.trim().parse::<u16>() {
+            if p > 0 {
+                v.push(p.saturating_add(1));
+            }
+        }
+    }
+    if let Ok(ws) = std::env::var("RMB_CDP_WS") {
+        if let Some(c) = ws_port(ws.trim()).and_then(|p| p.checked_add(1)) {
+            v.push(c);
+        }
+    }
+    for p in probe_ports() {
+        if let Some(c) = p.checked_add(1) {
+            v.push(c);
+        }
+    }
+    v.push(9223);
+    v.retain(|p| *p != 0);
+    v.dedup();
+    v
+}
+
+/// Resolve the control port of the running rmb-shell, discovering it on first use when this
+/// MCP process has not attached yet. Without this a fresh process skipped the takeover /
+/// stop guards on its first tool call (they run before `ensure_started`).
+fn resolve_control_port() -> Option<u16> {
+    if let Some(p) = control_port() {
+        return Some(p);
+    }
+    // Explicit `RMB_CONTROL_PORT=0` disables the control endpoint — never discover around it.
+    if let Ok(v) = std::env::var("RMB_CONTROL_PORT") {
+        if v.trim() == "0" {
+            return None;
+        }
+    }
+    for ctl in candidate_control_ports() {
+        if is_rmb_shell_control(ctl) {
+            ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
+            return Some(ctl);
+        }
+    }
+    None
+}
+
 fn control_http(method: &str, path: &str) -> Option<Value> {
-    control_http_on(control_port()?, method, path)
+    control_http_on(resolve_control_port()?, method, path)
 }
 
 /// `GET /control/state` answered with rmb-shell's `{busy, takenOver, stopped, ...}` shape:
@@ -617,8 +666,15 @@ async fn create_attached_tab(client: &Arc<CdpClient>, url: &str) -> Result<RawTa
     // First AI tab of this task: give it its own new Space in the shell (visible, named after
     // the task) so AI pages never land in a Space the user was viewing. Best-effort: an older
     // shell without /control/space simply falls back to the active Space.
-    if control_port().is_some() && AI_SPACE_ID.load(AtomicOrdering::Relaxed) == 0 {
-        let _ = new_ai_space(None);
+    if control_port().is_some() {
+        let cur = AI_SPACE_ID.load(AtomicOrdering::Relaxed);
+        // Reuse the task Space only while the shell still knows it (it may have been closed
+        // from the overview, or the shell restarted); otherwise start a fresh task Space.
+        let still_there = cur != 0 && control_space_tabs(cur).is_some();
+        if !still_there {
+            AI_SPACE_ID.store(0, AtomicOrdering::Relaxed);
+            let _ = new_ai_space(None);
+        }
     }
     let before: Vec<String> = client.page_targets().await.unwrap_or_default();
     if control_open_url(url) {
@@ -1768,6 +1824,12 @@ impl BrowserSession {
                 s.to_string()
             }
         };
+        for k in [
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        ] {
+            cmd.env_remove(k);
+        }
         cmd.env("RMB_USER_DATA_DIR", &profile_env);
         cmd.env("RMB_REMOTE_DEBUG_PORT", cdp.to_string());
         cmd.env("RMB_CONTROL_PORT", ctl.to_string());
@@ -1793,6 +1855,12 @@ impl BrowserSession {
                 use std::os::windows::process::CommandExt;
                 let mut plain = std::process::Command::new(exe);
                 plain.arg("--show").arg("--url=about:blank");
+                for k in [
+                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+                ] {
+                    plain.env_remove(k);
+                }
                 plain.env("RMB_USER_DATA_DIR", &profile_env);
                 plain.env("RMB_REMOTE_DEBUG_PORT", cdp.to_string());
                 plain.env("RMB_CONTROL_PORT", ctl.to_string());
@@ -1844,8 +1912,22 @@ impl BrowserSession {
 
     pub(crate) async fn ensure_started(&self) -> Result<()> {
         let mut guard = self.state.lock().await;
-        if guard.is_some() {
-            return Ok(());
+        if let Some(st) = guard.as_ref() {
+            // A live attached/launched session stays as is. A raw attach whose CDP socket died
+            // (rmb-shell restarted, was upgraded or closed) must be dropped and re-attached:
+            // previously the stale State kept answering every call with "CDP writer stopped"
+            // until the MCP process itself was killed.
+            let alive = match &st.raw {
+                Some(raw) => raw.is_alive().await,
+                None => true,
+            };
+            if alive {
+                return Ok(());
+            }
+            eprintln!("[rust-mcp-browser] CDP connection lost; re-attaching after rmb-shell restart");
+            *guard = None;
+            AI_SPACE_ID.store(0, AtomicOrdering::Relaxed);
+            AI_TASK_FINISHED.store(false, AtomicOrdering::Relaxed);
         }
         let profile = &self.profile_dir;
         std::fs::create_dir_all(profile)
@@ -2150,16 +2232,24 @@ impl BrowserSession {
         self.ensure_started().await?;
         let mut guard = self.state.lock().await;
         let st = guard.as_mut().ok_or_else(|| anyhow!("browser state missing"))?;
-        if new_tab || st.tabs.is_empty() {
-            let tab = open_tab(st, "about:blank").await?;
+        let fresh = new_tab || st.tabs.is_empty();
+        if fresh {
+            // Open the real URL straight away (one shell command, one new tab): the old
+            // create-about:blank-then-goto two-step left a blank `New Tab` when the attach
+            // raced the pending navigation and could grab the wrong target.
+            let tab = open_tab(st, url.as_str())
+                .await
+                .with_context(|| format!("open tab {url}"))?;
             st.tabs.push(tab);
             st.active = st.tabs.len() - 1;
+        } else {
+            let tab = st.tabs[st.active].clone();
+            tab.goto(url.as_str())
+                .await
+                .with_context(|| format!("navigate to {url}"))?;
         }
         let idx = st.active;
         let tab = st.tabs[idx].clone();
-        tab.goto(url.as_str())
-            .await
-            .with_context(|| format!("navigate to {url}"))?;
         tokio::time::sleep(Duration::from_millis(wait_ms.unwrap_or(400).min(30_000))).await;
         if let Some(d) = tab.open_dialog() {
             return Ok(json!({ "tab": idx, "url": Value::Null, "title": Value::Null, "dialog": d }));

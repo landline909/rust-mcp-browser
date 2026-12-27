@@ -7,7 +7,7 @@ description: 用 RM浏览器（rmb-shell）打开网页、截图、视觉走查�
 
 用 RM浏览器打开网页 / 截图 / 走查时，按下面顺序选方式。0.7.20 起**没有隐藏模式**（`--hidden` 仅作为显式调试开关保留，AI 不要用）：窗口始终可见，AI 在**自己的新空间**里操作，不污染用户正在用的空间。
 
-1. **优先 MCP `rmb-browser` 工具**（ego 式用法）：
+1. **优先 MCP `RMBrowser` 工具**（ego 式用法）：
    - 第一步调用 `browser_task action=start title=<任务名>`：它确保 `rmb-shell` 以可见窗口运行，并**新建一个同名的空间（TaskSpace）**作为当前空间，之后 `browser_open` 的标签都开在这个空间；返回 `space: {id, name}`。
    - 然后 `browser_open` / `browser_snapshot` / `browser_screenshot` / `browser_act` 等照常使用。
    - 结束时调用 `browser_task action=end`：默认关掉本任务开的标签并移除任务空间；要让用户接着看某几页，传 `keep: [下标…]`（下标看 `browser_tabs`，0 起）保留这些标签与空间。不要用 `browser_tabs close` 逐个关，也不要去动用户自己的空间。
@@ -29,7 +29,7 @@ description: 用 RM浏览器（rmb-shell）打开网页、截图、视觉走查�
    rmb-shell.exe --remote-debugging-port=9345 --user-data-dir=D:\tmp\rmb-agent --window-size=1440,900 about:blank
    ```
 
-4. **连接器 / 安装目录（0.7.21 起）**：安装包把 `rmb-shell.exe`、`rust-mcp-browser.exe` 和 `ocr/` 装在同一个目录（`%LOCALAPPDATA%\Programs\RMBrowser`），安装时自动跑 `rmb-shell.exe --write-mcp-config` 往 `%USERPROFILE%\.workbuddy\mcp.json` 合并 `rmb-browser` 条目（检测不到 WorkBuddy 时跳过）。WorkBuddy 里没看到 `rmb-browser` 时，在安装目录手工运行 `rmb-shell.exe --write-mcp-config` 后重启 AI 工具；升级安装包前先完全退出 WorkBuddy 等 AI 工具。`rmb-browser.py` 查找 `rmb-shell.exe` 也优先安装目录，再回退本脚本同目录 / 仓库构建产物。
+4. **连接器 / 安装目录（0.7.21 起）**：安装包把 `rmb-shell.exe`、`rust-mcp-browser.exe` 和 `ocr/` 装在同一个目录（`%LOCALAPPDATA%\Programs\RMBrowser`），安装时自动跑 `rmb-shell.exe --write-mcp-config` 往 `%USERPROFILE%\.workbuddy\mcp.json` 合并 `RMBrowser` 条目（检测不到 WorkBuddy 时跳过）。WorkBuddy 里没看到 `RMBrowser` 时，在安装目录手工运行 `rmb-shell.exe --write-mcp-config` 后重启 AI 工具；升级安装包前先完全退出 WorkBuddy 等 AI 工具。`rmb-browser.py` 查找 `rmb-shell.exe` 也优先安装目录，再回退本脚本同目录 / 仓库构建产物。
 
 规则：
 - 不要再传 `--hidden` / 设 `RMB_HIDDEN=1`（用户明确要求隐藏调试除外）。`--show` / `RMB_SHOW_WINDOW=1` 仍可强制可见，默认本来就可见。

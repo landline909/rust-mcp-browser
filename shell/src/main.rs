@@ -729,6 +729,9 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     /// Extra top-level windows opened with Ctrl+N / "在新窗口打开链接" (single browser view each).
     static EXTRA_WINDOWS: RefCell<Vec<ExtraWindow>> = const { RefCell::new(Vec::new()) };
+    /// Dedicated Agent task windows: one per AI task Space, so the AI never hijacks the
+    /// user's own window/Space (ego's TaskSpace model, 0.7.28).
+    static AGENT_WINDOWS: RefCell<Vec<AgentWindowUi>> = const { RefCell::new(Vec::new()) };
     /// Whether the main window is in F11 fullscreen mode.
     static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the page context menu was opened on (link / image / selection / editable).
@@ -747,6 +750,26 @@ struct ExtraWindow {
     browser_id: i32,
     window: Option<Window>,
     _view: BrowserView,
+}
+
+/// Native (CEF Views) chrome of one Agent task window: tab strip on top, the page in the
+/// middle, and a persistent ownership bar at the bottom (接管 / 交还给 Agent / 终止任务).
+/// The bar lives as long as the task Space (not just while an MCP call is in flight).
+struct AgentWindowUi {
+    space_id: u64,
+    window: Option<Window>,
+    root: Panel,
+    content: Panel,
+    content_layout: BoxLayout,
+    bar: Panel,
+    status_label: LabelButton,
+    primary_button: LabelButton,
+    stop_button: LabelButton,
+    shown_tab: Option<u64>,
+    /// Last window title written (the Space name), to avoid redundant Win32 title updates.
+    shown_title: String,
+    /// Last applied (mode, primary text, status text, visible) to skip redundant view work.
+    synced: Option<(u8, String, String, bool)>,
 }
 
 fn settings_now() -> settings::Settings {
@@ -772,6 +795,16 @@ fn build_session(ui: &UiHandles) -> session::Session {
     for sp in &ui.spaces {
         let mut tabs: Vec<session::Tab> = Vec::new();
         let mut active = 0usize;
+        // AI task Spaces live in their own Agent window and are not restored into the user's
+        // main window on next launch (a kept Space whose ownership was delegated is).
+        if sp.origin == "agent" && sp.ownership == "agent" {
+            spaces.push(session::Space {
+                id: sp.id,
+                tabs,
+                active: 0,
+            });
+            continue;
+        }
         for t in &sp.tabs {
             let restorable = !t.incognito && session::restorable(&t.url);
             if let Some(aid) = sp.active_id {
@@ -1248,6 +1281,9 @@ struct ControlState {
     task_active: bool,
     /// Timestamp (control_now_ms) until which the `任务已完成` flash is shown.
     completed_until_ms: Option<u64>,
+    /// Agent task Space this control session is attached to (0 = none). Its dedicated
+    /// window owns the task bar + input lock; the user's main window is never touched.
+    task_space: u64,
 }
 
 /// Snapshot for the task-bar poller.
@@ -1280,6 +1316,7 @@ fn control_state() -> &'static Mutex<ControlState> {
             pointer_seq: 0,
             task_active: false,
             completed_until_ms: None,
+            task_space: 0,
         })
     })
 }
@@ -1306,10 +1343,9 @@ fn tick_completed(st: &mut ControlState, now: u64) {
 /// a task is running (or the activity lease is warm) and the user has neither taken over
 /// nor stopped it. Used by the input shield and the page keyboard handler.
 pub(crate) fn control_input_locked() -> bool {
-    let now = control_now_ms();
-    let mut st = control_state().lock().unwrap();
-    tick_completed(&mut st, now);
-    !st.stopped && !st.taken_over && (st.task_active || control_busy(&st))
+    // 0.7.28: AI tasks run in their own Agent window; the user's main window is never
+    // keyboard-locked (and never mouse-locked — see `apply_control_ui`).
+    false
 }
 
 /// busy means the AI touched the browser within the lease window.
@@ -1341,6 +1377,7 @@ fn control_state_json() -> String {
         "task": st.task_title,
         "taskActive": st.task_active,
         "completed": st.completed_until_ms.is_some(),
+        "space": st.task_space,
     })
     .to_string()
 }
@@ -1793,7 +1830,9 @@ wrap_task! {
             }
             if self.space != 0 {
                 if open_new_tab_in_space(self.space, url).is_none() {
-                    navigate_active_tab(url);
+                    // Never fall back to the user's active tab: an unknown Space means the
+                    // AI's own Space is gone; the MCP side recreates it on the next open.
+                    dbg_ui!("[rmb-agent] open url in space={} failed (unknown/not ready): {url}", self.space);
                 }
                 rmb_log!("[rmb-shell] opened external url {url} space={}", self.space);
                 return;
@@ -1981,6 +2020,8 @@ wrap_task! {
                     None => serde_json::json!({ "ok": false, "error": "browser UI not ready" }),
                 },
             };
+            // Keep Agent windows / ownership bars in step with renames, keeps and closes.
+            apply_control_ui();
             if let Some(tx) = &self.reply {
                 let _ = tx.send(payload.to_string());
             }
@@ -2124,6 +2165,709 @@ fn pill_dismiss_action() {
     apply_control_ui();
 }
 
+// ---------------------------------------------------------------- Agent task window (0.7.28)
+//
+// Ego-style TaskSpace: every AI task Space owns a dedicated top-level window (page content +
+// a persistent bottom ownership bar 「接管 / 交还给 Agent / 恢复 AI / 终止任务」). The user's
+// main window and its active Space are never switched, covered or mouse-locked by the AI;
+// closing the Agent window (or finishing the task) releases its Space cleanly.
+
+const AGENT_BAR_BG: u32 = 0xFF1F232B;
+const AGENT_BUTTON_BG: u32 = 0xFF3A4150;
+const AGENT_BUTTON_STOP_BG: u32 = 0xFF4A2A30;
+const AGENT_TEXT: u32 = 0xFFF3F5F8;
+const AGENT_TEXT_BUSY: u32 = 0xFF8AB4F8;
+const AGENT_TEXT_TAKEN: u32 = 0xFFA0A8B2;
+const AGENT_TEXT_STOPPED: u32 = 0xFFF28B82;
+const AGENT_TEXT_DONE: u32 = 0xFF81C995;
+
+fn agent_label_colors(button: &LabelButton, normal: u32, hover: u32, pressed: u32) {
+    for (state, color) in [
+        (ButtonState::NORMAL, normal),
+        (ButtonState::HOVERED, hover),
+        (ButtonState::PRESSED, pressed),
+    ] {
+        button.set_text_color(state, color);
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbAgentPrimaryButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 112, height: 30 }
+        }
+        fn on_theme_changed(&self, _view: Option<&mut View>) {
+            post_agent_restyle();
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            post_agent_action(0);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbAgentStopButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 92, height: 30 }
+        }
+        fn on_theme_changed(&self, _view: Option<&mut View>) {
+            post_agent_restyle();
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            post_agent_action(1);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbAgentStatusLabel {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 260, height: 30 }
+        }
+        fn on_theme_changed(&self, _view: Option<&mut View>) {
+            post_agent_restyle();
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_task! {
+    struct RmbAgentActionTask {
+        which: u8,
+    }
+    impl Task {
+        fn execute(&self) {
+            match self.which {
+                0 => pill_primary_action(),
+                _ => pill_stop_action(),
+            }
+        }
+    }
+}
+
+fn post_agent_action(which: u8) {
+    let mut task = RmbAgentActionTask::new(which);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_window_delegate! {
+    struct RmbAgentWindowDelegate {
+        space_id: u64,
+        root: RefCell<Option<Panel>>,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 1180, height: 860 }
+        }
+    }
+    impl PanelDelegate {}
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(window) = window else {
+                return;
+            };
+            crate::apply_window_icon(window);
+            if let Some(root) = self.root.borrow().as_ref() {
+                let mut v = View::from(root);
+                window.add_child_view(Some(&mut v));
+            }
+            #[cfg(windows)]
+            let hwnd = window.window_handle().0 as isize;
+            #[cfg(windows)]
+            let prev_fg = unsafe { GetForegroundWindow() };
+            #[cfg(windows)]
+            crate::place_agent_window(hwnd);
+            window.show();
+            // Do not steal keyboard focus from whatever the user was doing: the Agent window
+            // is visible and clickable, but the user's window keeps focus until they choose
+            // to interact with it.
+            #[cfg(windows)]
+            unsafe {
+                if !prev_fg.is_null() && prev_fg != hwnd as windows_sys::Win32::Foundation::HWND {
+                    windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(prev_fg);
+                }
+            }
+        }
+        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            self.root.borrow_mut().take();
+            agent_window_gone(self.space_id);
+        }
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+    }
+}
+
+/// Re-apply the dark ownership-bar palette (CEF resets view backgrounds on theme changes).
+fn style_agent_window(w: &AgentWindowUi, mode: u8) {
+    w.bar.set_background_color(AGENT_BAR_BG);
+    w.status_label.set_background_color(AGENT_BAR_BG);
+    let color = match mode {
+        2 => AGENT_TEXT_STOPPED,
+        3 => AGENT_TEXT_TAKEN,
+        4 => AGENT_TEXT_DONE,
+        _ => AGENT_TEXT_BUSY,
+    };
+    agent_label_colors(&w.status_label, color, color, color);
+    w.primary_button.set_background_color(AGENT_BUTTON_BG);
+    agent_label_colors(&w.primary_button, AGENT_TEXT, AGENT_TEXT, AGENT_TEXT);
+    w.stop_button.set_background_color(AGENT_BUTTON_STOP_BG);
+    agent_label_colors(&w.stop_button, AGENT_TEXT_STOPPED, AGENT_TEXT_STOPPED, AGENT_TEXT_STOPPED);
+}
+
+/// Force every Agent window to repaint its bar styling and re-sync its labels.
+fn restyle_agent_windows() {
+    AGENT_WINDOWS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        for w in guard.iter_mut() {
+            let mode = w.synced.as_ref().map(|s| s.0).unwrap_or(1);
+            style_agent_window(w, mode);
+            w.synced = None;
+        }
+    });
+    sync_agent_windows();
+}
+
+fn post_agent_restyle() {
+    let mut task = RmbRestyleTask::new();
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+/// Cascade a new Agent window off the user's main window (clamped to the screen) so it never
+/// lands exactly on top of the main window at (0,0).
+#[cfg(windows)]
+fn place_agent_window(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+    };
+    let mut x = 80;
+    let mut y = 60;
+    let main = MAIN_WINDOW_HWND.load(Ordering::Relaxed) as windows_sys::Win32::Foundation::HWND;
+    if !main.is_null() {
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(main, &mut r) } != 0 {
+            x = r.left + 72;
+            y = r.top + 48;
+        }
+    }
+    let w = 1180;
+    let h = 860;
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    if sw > 0 && x + w > sw {
+        x = (sw - w).max(0);
+    }
+    if sh > 0 && y + h > sh {
+        y = (sh - h).max(0);
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd as windows_sys::Win32::Foundation::HWND,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Build one Agent window for a task Space (idempotent). Returns false when the UI isn't ready
+/// or window creation failed. UI thread only.
+fn create_agent_window_now(space_id: u64, title: &str) -> bool {
+    if AGENT_WINDOWS.with(|cell| cell.borrow().iter().any(|w| w.space_id == space_id)) {
+        return true;
+    }
+    let Some(content) = panel_create(None) else {
+        return false;
+    };
+    content.set_background_color(ui_theme::colors().bg);
+    let Some(content_layout) = content.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 1,
+        ..Default::default()
+    })) else {
+        return false;
+    };
+
+    let Some(bar) = panel_create(None) else {
+        return false;
+    };
+    bar.set_background_color(AGENT_BAR_BG);
+    let Some(bar_layout) = bar.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 8,
+        inside_border_insets: Insets { top: 8, left: 12, bottom: 8, right: 12 },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    })) else {
+        return false;
+    };
+
+    let mut status_delegate = RmbAgentStatusLabel::new();
+    let Some(status_label) = label_button_create(
+        Some(&mut status_delegate),
+        Some(&CefString::from("Agent 正在控制")),
+    ) else {
+        return false;
+    };
+    status_label.set_font_list(Some(&CefString::from(UI_FONT)));
+    status_label.set_background_color(AGENT_BAR_BG);
+    agent_label_colors(&status_label, AGENT_TEXT, AGENT_TEXT, AGENT_TEXT);
+    status_label.set_horizontal_alignment(HorizontalAlignment::LEFT);
+    let mut sv = View::from(&status_label);
+    bar.add_child_view(Some(&mut sv));
+    bar_layout.set_flex_for_view(Some(&mut sv), 1);
+
+    let mut primary_delegate = RmbAgentPrimaryButton::new();
+    let Some(primary_button) = label_button_create(
+        Some(&mut primary_delegate),
+        Some(&CefString::from("接管")),
+    ) else {
+        return false;
+    };
+    primary_button.set_font_list(Some(&CefString::from(UI_FONT)));
+    primary_button.set_background_color(AGENT_BUTTON_BG);
+    agent_label_colors(&primary_button, AGENT_TEXT, AGENT_TEXT, AGENT_TEXT);
+    let mut pv = View::from(&primary_button);
+    bar.add_child_view(Some(&mut pv));
+
+    let mut stop_delegate = RmbAgentStopButton::new();
+    let Some(stop_button) = label_button_create(
+        Some(&mut stop_delegate),
+        Some(&CefString::from("终止任务")),
+    ) else {
+        return false;
+    };
+    stop_button.set_font_list(Some(&CefString::from(UI_FONT)));
+    stop_button.set_background_color(AGENT_BUTTON_STOP_BG);
+    agent_label_colors(&stop_button, AGENT_TEXT_STOPPED, AGENT_TEXT_STOPPED, AGENT_TEXT_STOPPED);
+    let mut tv = View::from(&stop_button);
+    bar.add_child_view(Some(&mut tv));
+
+    let Some(root) = panel_create(None) else {
+        return false;
+    };
+    root.set_background_color(ui_theme::colors().bg);
+    let Some(root_layout) = root.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 0,
+        ..Default::default()
+    })) else {
+        return false;
+    };
+    let mut cv = View::from(&content);
+    root.add_child_view(Some(&mut cv));
+    root_layout.set_flex_for_view(Some(&mut cv), 1);
+    let mut bv = View::from(&bar);
+    root.add_child_view(Some(&mut bv));
+
+    let mut delegate = RmbAgentWindowDelegate::new(space_id, RefCell::new(Some(root.clone())));
+    let Some(win) = window_create_top_level(Some(&mut delegate)) else {
+        return false;
+    };
+    win.set_title(Some(&CefString::from(title)));
+    AGENT_WINDOWS.with(|cell| {
+        cell.borrow_mut().push(AgentWindowUi {
+            space_id,
+            window: Some(win),
+            root,
+            content,
+            content_layout,
+            bar,
+            status_label,
+            primary_button,
+            stop_button,
+            shown_tab: None,
+            shown_title: title.to_string(),
+            synced: None,
+        });
+    });
+    dbg_ui!("[rmb-agent] window created space={space_id} title={title}");
+    sync_agent_windows();
+    // CEF can reset view backgrounds right after the window is first shown: re-apply the
+    // dark bar palette on the next UI turn too.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(180));
+        post_agent_restyle();
+    });
+    true
+}
+
+/// `RmbAgentWindowDelegate::on_window_destroyed`: drop the cached View handles and, when the
+/// Space still exists (the user closed the AI window itself), finish that task cleanly.
+fn agent_window_gone(space_id: u64) {
+    AGENT_WINDOWS.with(|cell| {
+        cell.borrow_mut().retain(|w| w.space_id != space_id);
+    });
+    let mut task = RmbAgentWindowClosedTask::new(space_id);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    struct RmbAgentWindowClosedTask {
+        space_id: u64,
+    }
+    impl Task {
+        fn execute(&self) {
+            let exists = UI.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|ui| ui.space_index_of(self.space_id).is_some())
+                    .unwrap_or(false)
+            });
+            if !exists {
+                return;
+            }
+            // The user closed the Agent window while its task Space still existed: tear the
+            // Space down and clear the control state so the next AI task starts cleanly
+            // (never leave a stale `stopped` flag that would refuse every later task).
+            {
+                let mut st = control_state().lock().unwrap();
+                if st.task_space == self.space_id {
+                    st.stopped = false;
+                    st.taken_over = false;
+                    st.task_active = false;
+                    st.last_activity_ms = None;
+                    st.pointer = None;
+                    st.completed_until_ms = None;
+                    st.task_title.clear();
+                }
+            }
+            close_space_now(self.space_id);
+            apply_control_ui();
+        }
+    }
+}
+
+/// True when `space_id` has its own Agent window.
+fn agent_window_exists(space_id: u64) -> bool {
+    AGENT_WINDOWS.with(|cell| cell.borrow().iter().any(|w| w.space_id == space_id && w.window.as_ref().map(|w| w.is_closed() == 0).unwrap_or(false)))
+}
+
+/// Bring an Agent window to the foreground (e.g. Space chosen from the user's overview/history).
+fn focus_agent_window(space_id: u64) -> bool {
+    let hwnd = AGENT_WINDOWS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|w| w.space_id == space_id)
+            .and_then(|w| w.window.as_ref())
+            .map(|w| w.window_handle().0 as isize)
+    });
+    let Some(hwnd) = hwnd else {
+        return false;
+    };
+    #[cfg(windows)]
+    unsafe {
+        let h = hwnd as windows_sys::Win32::Foundation::HWND;
+        ShowWindow(h, windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
+    }
+    true
+}
+
+/// Ensure the Agent window for `space_id` exists (creates it for an origin=agent Space).
+fn ensure_agent_window_for(space_id: u64) -> bool {
+    if agent_window_exists(space_id) {
+        return true;
+    }
+    let info = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let idx = ui.space_index_of(space_id)?;
+        Some((ui.spaces[idx].name.clone(), ui.spaces[idx].origin.clone()))
+    });
+    let Some((name, origin)) = info else {
+        return false;
+    };
+    if origin != "agent" {
+        return false;
+    }
+    create_agent_window_now(space_id, &name)
+}
+
+/// Attach the active tab's BrowserView to an Agent window's content host. UI thread only.
+fn show_tab_in_agent_window(space_id: u64, tab_id: Option<u64>) {
+    let found = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let idx = ui.space_index_of(space_id)?;
+        let space = ui.spaces.get(idx)?;
+        let prev = AGENT_WINDOWS.with(|c| {
+            c.borrow()
+                .iter()
+                .find(|w| w.space_id == space_id)
+                .and_then(|w| w.shown_tab)
+        });
+        let prev_view = prev.and_then(|pid| {
+            ui.spaces
+                .iter()
+                .flat_map(|s| s.tabs.iter())
+                .find(|t| t.id == pid)
+                .map(|t| t.browser_view.clone())
+        });
+        let new_view = tab_id.and_then(|id| {
+            space
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| (t.id, t.browser_view.clone(), t.zoom))
+        });
+        Some((prev, prev_view, new_view))
+    });
+    let Some((prev, prev_view, new_view)) = found else {
+        return;
+    };
+    AGENT_WINDOWS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(w) = guard.iter_mut().find(|w| w.space_id == space_id) else {
+            return;
+        };
+        if let Some(pv) = prev_view.as_ref() {
+            let new_id = new_view.as_ref().map(|(id, _, _)| *id);
+            if prev != new_id {
+                let mut v = View::from(pv);
+                w.content.remove_child_view(Some(&mut v));
+            }
+        }
+        match new_view.as_ref() {
+            Some((id, view, zoom)) => {
+                let newly = w.shown_tab != Some(*id);
+                // Publish the shown id BEFORE attaching: `add_child_view` can fire
+                // `on_browser_created` synchronously, which consults `shown_tab`.
+                w.shown_tab = Some(*id);
+                if newly {
+                    let mut v = View::from(view);
+                    w.content.add_child_view(Some(&mut v));
+                    w.content_layout.set_flex_for_view(Some(&mut v), 1);
+                }
+                if let Some(host) = view.browser().and_then(|b| b.host()) {
+                    if (host.zoom_level() - *zoom).abs() > 0.001 {
+                        host.set_zoom_level(*zoom);
+                    }
+                }
+                if view.browser().is_some() {
+                    View::from(view).request_focus();
+                }
+            }
+            None => {
+                w.shown_tab = None;
+            }
+        }
+        View::from(&w.content).invalidate_layout();
+    });
+    dbg_ui!("[rmb-agent] shown tab={tab_id:?} space={space_id}");
+}
+
+/// Register a BrowserView as a tab in `space_id` (an Agent Space) without touching the main
+/// window's tab bar / active Space, then show it in that Space's Agent window.
+fn register_agent_tab(space_id: u64, browser_view: BrowserView, url: &str) -> Option<u64> {
+    let (id, incognito, title) = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let ui = borrow.as_mut()?;
+        let idx = ui.space_index_of(space_id)?;
+        ui.next_tab_id += 1;
+        let id = ui.next_tab_id;
+        let incognito = ui.spaces[idx].incognito;
+        Some((id, incognito, title_from_url(url)))
+    })?;
+    let browser_id = browser_view.browser().map(|b| b.identifier());
+    let initial_title = tab_label(&title, false);
+    let (tab_panel, icon_button, title_button, audio_button, close_button) =
+        make_tab_widgets(id, &initial_title, false)?;
+    let entry = TabEntry {
+        id,
+        browser_view,
+        browser_id,
+        tab_panel,
+        icon_button,
+        title_button,
+        audio_button,
+        close_button,
+        title,
+        url: url.to_string(),
+        incognito,
+        zoom: 0.0,
+        pinned: false,
+        audible: false,
+        muted: false,
+    };
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let ui = borrow.as_mut()?;
+        let idx = ui.space_index_of(space_id)?;
+        let space = &mut ui.spaces[idx];
+        space.tabs.push(entry);
+        space.active_id = Some(id);
+        Some(())
+    })?;
+    dbg_ui!("[rmb-agent] tab id={id} added space={space_id} browser={browser_id:?} url={url}");
+    show_tab_in_agent_window(space_id, Some(id));
+    favicon::apply_cached_to_tab(id);
+    session_save();
+    Some(id)
+}
+
+wrap_task! {
+    struct RmbRetryAgentTabTask {
+        space_id: u64,
+        url: String,
+        attempts: u32,
+    }
+    impl Task {
+        fn execute(&self) {
+            open_new_tab_in_agent_space(self.space_id, &self.url, self.attempts + 1);
+        }
+    }
+}
+
+fn open_new_tab_in_agent_space(space_id: u64, url: &str, attempts: u32) -> Option<u64> {
+    if !ensure_agent_window_for(space_id) {
+        return None;
+    }
+    let context = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let idx = ui.space_index_of(space_id)?;
+        let space = ui.spaces.get(idx)?;
+        if space.incognito {
+            space.incognito_ctx.clone().or_else(create_incognito_context)
+        } else {
+            space.context.clone()
+        }
+    });
+    let load_url = ntp::resolve_nav_url(url);
+    match create_browser_view(&load_url, context.as_ref()) {
+        Some(browser_view) => register_agent_tab(space_id, browser_view, url),
+        None => {
+            dbg_ui!(
+                "[rmb-agent] browser not ready (attempt {attempts}) space={space_id} url={url}; retrying"
+            );
+            if attempts < 100 {
+                let mut retry = RmbRetryAgentTabTask::new(space_id, url.to_string(), attempts);
+                match task_runner_get_for_thread(ThreadId::UI) {
+                    Some(runner) => {
+                        runner.post_delayed_task(Some(&mut retry), 100);
+                    }
+                    None => {
+                        post_task(ThreadId::UI, Some(&mut retry));
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Switch the shown tab inside an Agent Space (its own window). UI thread only.
+fn activate_agent_tab(space_id: u64, tab_id: u64) {
+    let ok = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return false;
+        };
+        let Some(idx) = ui.space_index_of(space_id) else {
+            return false;
+        };
+        let space = &mut ui.spaces[idx];
+        if !space.tabs.iter().any(|t| t.id == tab_id) {
+            return false;
+        }
+        space.active_id = Some(tab_id);
+        true
+    });
+    if ok {
+        show_tab_in_agent_window(space_id, Some(tab_id));
+    }
+}
+
+/// Drive every Agent window's bottom bar from the current control state (persistent while the
+/// task Space is AI-owned — not tied to individual MCP calls). UI thread only.
+fn sync_agent_windows() {
+    let snap = control_snapshot();
+    let mode: u8 = if snap.stopped {
+        2
+    } else if snap.taken_over {
+        3
+    } else if snap.completed && !snap.task_active && !snap.busy {
+        4
+    } else {
+        1
+    };
+    let active = snap.task_active || snap.busy || snap.stopped || snap.taken_over || snap.completed;
+    let (status, primary, stop_visible) = match mode {
+        2 => ("任务已终止", "恢复 AI", false),
+        3 => ("你正在控制", "交还给 Agent", true),
+        4 => ("任务已完成", "", false),
+        _ => ("Agent 正在控制", "接管", true),
+    };
+    AGENT_WINDOWS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        for w in guard.iter_mut() {
+            let info = UI.with(|u| {
+                let borrow = u.borrow();
+                let ui = borrow.as_ref()?;
+                let idx = ui.space_index_of(w.space_id)?;
+                let s = &ui.spaces[idx];
+                Some((s.name.clone(), s.ownership == "agent"))
+            });
+            let (name, agent_owned) = match info {
+                Some(v) => v,
+                None => continue,
+            };
+            if w.shown_title != name {
+                w.shown_title = name.clone();
+                if let Some(win) = w.window.as_ref() {
+                    win.set_title(Some(&CefString::from(name.as_str())));
+                }
+            }
+            let visible = active && agent_owned;
+            let key = (
+                mode,
+                if visible { primary.to_string() } else { String::new() },
+                if visible { status.to_string() } else { String::new() },
+                visible,
+            );
+            if w.synced.as_ref() == Some(&key) {
+                continue;
+            }
+            w.synced = Some(key);
+            w.bar.set_visible(if visible { 1 } else { 0 });
+            if visible {
+                w.status_label.set_text(Some(&CefString::from(status)));
+                w.primary_button
+                    .set_text(Some(&CefString::from(primary)));
+                w.primary_button.set_visible(if primary.is_empty() { 0 } else { 1 });
+                w.stop_button
+                    .set_visible(if stop_visible { 1 } else { 0 });
+            }
+            style_agent_window(w, mode);
+            View::from(&w.bar).invalidate_layout();
+            View::from(&w.root).invalidate_layout();
+        }
+    });
+}
+
 /// Stamp our own application icon (resource id 1 in rmb-shell.exe) onto the main window's
 /// title bar / Alt+Tab. The taskbar already picks the exe icon automatically, but CEF's
 /// top-level window keeps its built-in Chrome icon in the caption unless we set it here.
@@ -2196,7 +2940,9 @@ fn init_control_ui(window: &mut Window) -> Option<()> {
 }
 
 /// Rect of the page content (below the tab bar) in physical pixels relative to the main
-/// window's client area — where the input shield sits while the AI controls the page.
+/// window's client area — where the input shield used to sit for the old main-window task bar.
+/// Kept for reference only: 0.7.28 never locks the user's mouse (see `apply_control_ui`).
+#[allow(dead_code)]
 #[cfg(windows)]
 fn control_shield_rect() -> Option<(i32, i32, i32, i32)> {
     let (client_w, _client_h) = pill::client_size()?;
@@ -2229,38 +2975,16 @@ fn control_shield_rect() -> Option<(i32, i32, i32, i32)> {
 /// Sync the task bar + input shield + Space icon with the control state. UI thread only.
 fn apply_control_ui() {
     let snap = control_snapshot();
-    let visible =
-        snap.busy || snap.taken_over || snap.stopped || snap.task_active || snap.completed;
-    let mode = if snap.stopped {
-        pill::PillMode::Stopped
-    } else if snap.taken_over {
-        pill::PillMode::Taken
-    } else if snap.completed && !snap.task_active && !snap.busy {
-        pill::PillMode::Completed
-    } else {
-        pill::PillMode::Busy
-    };
-    let title = if snap.title.trim().is_empty() { pill::TITLE_BUSY } else { snap.title.as_str() };
-    let status = match mode {
-        pill::PillMode::Busy => pill::STATUS_BUSY,
-        pill::PillMode::Taken => pill::STATUS_TAKEN,
-        pill::PillMode::Stopped => pill::STATUS_STOPPED,
-        pill::PillMode::Completed => pill::STATUS_COMPLETED,
-    };
-    pill::update(visible, mode, title, status);
-    // The page only ignores the user's mouse while the AI is really in control (Busy);
-    // 接管 / 终止 / 完成 all release it immediately.
+    // 0.7.28: AI tasks own a separate Agent window with a persistent bottom ownership bar.
+    // The user's main window never shows a floating task bar or an input shield, so nothing
+    // pops in/out on every MCP call and the user can always keep browsing.
+    pill::update(false, pill::PillMode::Busy, "", "");
     #[cfg(windows)]
-    {
-        let locked = visible && mode == pill::PillMode::Busy;
-        shield::update(locked, if locked { control_shield_rect() } else { None });
-    }
-    if visible {
-        // The shield was just raised to HWND_TOP; bring the task bar back above it.
-        pill::raise();
-    } else {
+    shield::update(false, None);
+    if !(snap.busy || snap.taken_over || snap.stopped || snap.task_active || snap.completed) {
         bubble::hide();
     }
+    sync_agent_windows();
     // The ▦ Space button mirrors the AI state (blue pulse / grey / red / green).
     UI.with(|cell| {
         if let Some(ui) = cell.borrow().as_ref() {
@@ -2271,6 +2995,13 @@ fn apply_control_ui() {
 
 /// Place the action bubble next to the target element (viewport CSS px) inside the page view.
 fn show_pointer_bubble(vx: f64, vy: f64, label: &str) {
+    // 0.7.28: AI pages live in their own Agent window; the caption bubble is a child of the
+    // user's main window and cannot be positioned over another top-level window, so skip it
+    // there (never draw it at a wrong spot over the user's page).
+    let task_space = control_state().lock().unwrap().task_space;
+    if task_space != 0 && agent_window_exists(task_space) {
+        return;
+    }
     let geo = UI.with(|cell| {
         let borrow = cell.borrow();
         let ui = borrow.as_ref()?;
@@ -5214,6 +5945,7 @@ wrap_task! {
                     update_tab_styles(ui);
                 }
             });
+            restyle_agent_windows();
             refresh_hover_now();
         }
     }
@@ -7419,10 +8151,23 @@ fn open_new_tab(url: &str) -> Option<u64> {
     open_new_tab_attempt(url, 0)
 }
 
-/// Open a new tab in the Space `space_id` (the AI task Space): make that Space active first,
-/// then run the normal new-tab path. Falls back to the active Space when the id is unknown
-/// (e.g. the Space was closed or the id came from another profile).
+/// Open a new tab in the Space `space_id`. AI task Spaces route to their own Agent window
+/// (never touching the user's active Space); other Spaces keep the old switch-then-open path.
+/// Falls back to None when the id is unknown.
 fn open_new_tab_in_space(space_id: u64, url: &str) -> Option<u64> {
+    let is_agent = UI.with(|cell| {
+        let borrow = cell.borrow();
+        borrow
+            .as_ref()
+            .and_then(|ui| {
+                ui.space_index_of(space_id)
+                    .map(|i| ui.spaces[i].origin == "agent" || agent_window_exists(space_id))
+            })
+            .unwrap_or(false)
+    });
+    if is_agent {
+        return open_new_tab_in_agent_space(space_id, url, 0);
+    }
     let switched = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let ui = borrow.as_mut()?;
@@ -7436,7 +8181,8 @@ fn open_new_tab_in_space(space_id: u64, url: &str) -> Option<u64> {
         Some(())
     });
     if switched.is_none() {
-        dbg_ui!("[rmb-space] open in space {space_id} failed; falling back to active space");
+        dbg_ui!("[rmb-space] open in space {space_id} failed: unknown space");
+        return None;
     }
     open_new_tab(url)
 }
@@ -8211,6 +8957,12 @@ fn activate_tab(id: u64) {
 }
 
 fn switch_space_now(id: u64) {
+    // AI task Spaces live in their own Agent window: choosing one brings that window forward
+    // instead of loading its tabs into the user's main window.
+    if focus_agent_window(id) {
+        dbg_ui!("[rmb-space] space {id} has an agent window: focused it instead of switching main");
+        return;
+    }
     let (need_tab, pending): (bool, Option<(u64, Vec<session::Tab>, usize)>) = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ui) = borrow.as_mut() else {
@@ -8380,20 +9132,21 @@ fn clamp_space_name(name: &str, fallback: &str) -> String {
     }
 }
 
-/// Create the AI task Space (ego-style TaskSpace, 0.7.20): a fresh Space with its own name
-/// (the AI task title), accent colour and isolated request context, made active so the AI's
-/// tabs are visible in the normal browser window. No new-tab page is opened: the first
-/// `/control/open?space=<id>` fills it right away. UI thread only.
+/// Create the AI task Space (ego-style TaskSpace, 0.7.28): a fresh Space with its own name
+/// (the AI task title), accent colour and isolated request context, **plus its own top-level
+/// Agent window** — the user's main window / active Space is never switched or disturbed.
+/// No new-tab page is opened: the first `/control/open?space=<id>` fills it right away.
+/// UI thread only.
 fn create_ai_space_now(name: &str) -> Option<(u64, String)> {
     let title = clamp_space_name(name, "Agent 任务");
-    UI.with(|cell| {
+    let made = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let ui = borrow.as_mut()?;
         ui.next_space_id += 1;
         let id = ui.next_space_id;
         let color = SPACE_COLORS[ui.spaces.len() % SPACE_COLORS.len()].0;
         let context = create_space_context(&ui.profile_dir, id);
-        dbg_ui!("[rmb-space] ai task space created id={id} name={title}");
+        dbg_ui!("[rmb-space] ai task space created id={id} name={title} (dedicated agent window)");
         ui.spaces.push(SpaceState {
             id,
             name: title.clone(),
@@ -8406,98 +9159,131 @@ fn create_ai_space_now(name: &str) -> Option<(u64, String)> {
             incognito: false,
             incognito_ctx: None,
         });
-        ui.active_space = ui.spaces.len() - 1;
+        // Deliberately NOT switching ui.active_space / touching the main window's content.
         save_spaces(ui);
-        rebuild_tab_bar(ui);
-        update_tab_styles(ui);
-        // The new Space has no tab yet: detach whatever the previous Space was showing so the
-        // window doesn't keep displaying another Space's page under the new Space's name.
-        show_tab_in_content(ui, None);
+        update_space_button(ui);
         Some((id, title))
-    })
+    })?;
+    {
+        let now = control_now_ms();
+        let mut st = control_state().lock().unwrap();
+        tick_completed(&mut st, now);
+        st.task_space = made.0;
+        // An implicitly created task Space (first AI call without browser_task start) is still
+        // an AI task: mark it active so the Agent window's ownership bar persists instead of
+        // vanishing when the activity lease expires while the window is still there.
+        if !st.stopped && !st.taken_over {
+            st.task_active = true;
+            st.completed_until_ms = None;
+            st.last_activity_ms = Some(now);
+            st.tool = "browser_task".to_string();
+            if st.task_title.trim().is_empty() {
+                st.task_title = made.1.clone();
+            }
+        }
+    }
+    if !create_agent_window_now(made.0, &made.1) {
+        dbg_ui!("[rmb-agent] create agent window failed space={}", made.0);
+    }
+    // A new task replaces any stale AI-owned task Space/window from a previous task that was
+    // never finished (single global control state; only one AI task can be driven at a time).
+    let stale: Vec<u64> = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ui| {
+                ui.spaces
+                    .iter()
+                    .filter(|s| {
+                        s.id != made.0
+                            && s.origin == "agent"
+                            && s.ownership == "agent"
+                            && agent_window_exists(s.id)
+                    })
+                    .map(|s| s.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    for sid in stale {
+        let _ = close_space_now(sid);
+    }
+    Some(made)
 }
 
 /// Finish helper: remove an AI task Space after its task ended (ego-style `finish({keep: []})`).
-/// Any tabs still in it are closed; another Space is guaranteed to remain (with a tab), so the
-/// window never closes. Refuses when `id` is missing or is the only Space left. UI thread only.
+/// Tabs in any Space are closed in place (no active-Space switching), its dedicated Agent
+/// window is destroyed and the Space entry is dropped; the user's main window is untouched.
+/// Refuses when `id` is missing or is the only Space left. UI thread only.
 fn close_space_now(id: u64) -> bool {
-    // 1) Pick a surviving Space and make sure it has a tab so closing ours can't close the window.
-    let other = UI.with(|cell| {
+    let plan = UI.with(|cell| {
         let borrow = cell.borrow();
         let ui = borrow.as_ref()?;
         if ui.spaces.len() <= 1 {
             return None;
         }
         let idx = ui.space_index_of(id)?;
-        let (other_id, other_tabs) = ui
-            .spaces
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != idx)
-            .map(|(_, s)| (s.id, s.tabs.len()))
-            .next()?;
-        Some((other_id, other_tabs))
+        let tabs: Vec<u64> = ui.spaces[idx].tabs.iter().map(|t| t.id).collect();
+        let origin = ui.spaces[idx].origin.clone();
+        Some((idx, tabs, origin))
     });
-    let Some((other_id, other_tabs)) = other else {
+    let Some((_idx, tabs, origin)) = plan else {
         return false;
     };
-    if other_tabs == 0 {
-        // `switch_space_now` opens one New Tab page itself when the target Space is empty;
-        // opening another one here left two blank tabs behind every finished task.
-        switch_space_now(other_id);
-    }
-    // 2) Close the tabs still in the Space being removed (tab removal works on the active Space).
-    let tabs: Vec<u64> = UI.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(ui) = borrow.as_ref() else {
-            return Vec::new();
-        };
-        ui.space_index_of(id)
-            .map(|i| ui.spaces[i].tabs.iter().map(|t| t.id).collect())
-            .unwrap_or_default()
+    // 1) Destroy the dedicated Agent window first (if any) so its bar stops reacting and the
+    //    tab views detach cleanly; popping the entry means on_window_destroyed is a no-op.
+    let win = AGENT_WINDOWS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard
+            .iter()
+            .position(|w| w.space_id == id)
+            .map(|pos| guard.remove(pos).window)
+            .flatten()
     });
-    if !tabs.is_empty() {
-        let already_active = UI.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .map(|ui| ui.active_space_ref().map(|s| s.id) == Some(id))
-                .unwrap_or(false)
-        });
-        if !already_active {
-            switch_space_now(id);
+    if let Some(w) = win {
+        if w.is_closed() == 0 {
+            w.close();
         }
-        for tid in &tabs {
-            close_tab_now(*tid);
-        }
+    }
+    // 2) Close every tab in this Space (remove_tab works for any Space now).
+    for tid in &tabs {
+        close_tab_now(*tid);
     }
     // 3) Drop the now-empty Space entry (never the last one).
     let removed = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ui) = borrow.as_mut() else {
-            return false;
+            return None;
         };
         let Some(idx) = ui.space_index_of(id) else {
-            return false;
+            return None;
         };
         if ui.spaces.len() <= 1 || !ui.spaces[idx].tabs.is_empty() {
-            return false;
+            return None;
         }
+        let was_active = idx == ui.active_space;
         ui.spaces.remove(idx);
         if idx < ui.active_space {
             ui.active_space -= 1;
         }
         if ui.active_space >= ui.spaces.len() {
-            ui.active_space = ui.spaces.len() - 1;
+            ui.active_space = ui.spaces.len().saturating_sub(1);
         }
         save_spaces(ui);
-        rebuild_tab_bar(ui);
-        update_tab_styles(ui);
+        if was_active {
+            // Only a main-window Space can be active there; show the surviving one's tab.
+            let active = ui.active_space_ref().and_then(|s| s.active_id);
+            rebuild_tab_bar(ui);
+            update_tab_styles(ui);
+            show_tab_in_content(ui, active);
+        }
         session_save_now(ui);
-        dbg_ui!("[rmb-space] removed finished AI task space id={id}");
-        true
+        dbg_ui!("[rmb-space] removed finished AI task space id={id} origin={origin}");
+        Some(was_active)
     });
-    if removed {
-        // Make the window show the surviving Space's tab (switch_space_now is a no-op when shown).
+    let Some(was_active) = removed else {
+        return false;
+    };
+    if was_active {
         let next_id = UI.with(|cell| {
             cell.borrow()
                 .as_ref()
@@ -8507,7 +9293,14 @@ fn close_space_now(id: u64) -> bool {
             switch_space_now(next_id);
         }
     }
-    removed
+    {
+        let mut st = control_state().lock().unwrap();
+        if st.task_space == id {
+            st.task_space = 0;
+        }
+    }
+    apply_control_ui();
+    true
 }
 
 /// Rename Space `id` (used when an AI task announces its title). UI thread only.
@@ -8516,7 +9309,7 @@ fn rename_space_now(id: u64, name: &str) -> Option<String> {
     if title.is_empty() {
         return None;
     }
-    UI.with(|cell| {
+    let renamed = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let ui = borrow.as_mut()?;
         let idx = ui.space_index_of(id)?;
@@ -8527,7 +9320,9 @@ fn rename_space_now(id: u64, name: &str) -> Option<String> {
         session_save_now(ui);
         dbg_ui!("[rmb-space] renamed space id={id} name={title}");
         Some(title)
-    })
+    });
+    sync_agent_windows();
+    renamed
 }
 
 struct RemovePlan {
@@ -8541,6 +9336,8 @@ struct RemovePlan {
     fallback_space: Option<u64>,
     window: Option<Window>,
     all_empty: bool,
+    /// Tab removed from a non-active (Agent) Space: (space_id, next tab id to show).
+    agent_next: Option<(u64, u64)>,
 }
 
 fn remove_tab(id: u64) -> Option<RemovePlan> {
@@ -8548,14 +9345,23 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
         let mut borrow = cell.borrow_mut();
         let ui = borrow.as_mut()?;
         let profile_dir = ui.profile_dir.clone();
-        let si = ui.active_space;
-        let ti = ui.tab_index_of(id)?;
-        let was_active = ui
-            .active_space_ref()
-            .map(|s| s.active_id == Some(id))
-            .unwrap_or(false);
+        // Tabs can live in ANY Space (AI task tabs sit in their own Space/Agent window), so
+        // look the tab up across all Spaces instead of assuming the main active one.
+        let (si, ti) = {
+            let mut found = None;
+            for (sidx, s) in ui.spaces.iter().enumerate() {
+                if let Some(tidx) = s.tabs.iter().position(|t| t.id == id) {
+                    found = Some((sidx, tidx));
+                    break;
+                }
+            }
+            found?
+        };
+        let si_is_main = si == ui.active_space;
+        let space_id = ui.spaces[si].id;
+        let was_active = ui.spaces[si].active_id == Some(id);
         let tab = {
-            let space = ui.active_space_mut()?;
+            let space = ui.spaces.get_mut(si)?;
             space.tabs.remove(ti)
         };
         if !tab.incognito && history::is_recordable(&tab.url) {
@@ -8568,20 +9374,32 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
         let browser = tab.browser_view.browser();
         let window = tab.browser_view.window();
 
-        {
+        if si_is_main {
             let mut pv = View::from(&tab.tab_panel);
             ui.tab_bar.remove_child_view(Some(&mut pv));
-        }
-        // The closed tab's pill is gone: drop its hover target with it.
-        HOVER_FIXED.with(|cell| cell.borrow_mut().retain(|h| h.tab != id));
-        if was_active || ui.shown_tab == Some(id) {
-            let mut bv = View::from(&tab.browser_view);
-            ui.content.remove_child_view(Some(&mut bv));
-            if ui.shown_tab == Some(id) {
-                ui.shown_tab = None;
+            // The closed tab's pill is gone: drop its hover target with it.
+            HOVER_FIXED.with(|cell| cell.borrow_mut().retain(|h| h.tab != id));
+            if was_active || ui.shown_tab == Some(id) {
+                let mut bv = View::from(&tab.browser_view);
+                ui.content.remove_child_view(Some(&mut bv));
+                if ui.shown_tab == Some(id) {
+                    ui.shown_tab = None;
+                }
             }
+        } else if was_active {
+            // Agent window: detach this tab's view from that window's content host (if shown).
+            AGENT_WINDOWS.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if let Some(w) = guard.iter_mut().find(|w| w.space_id == space_id) {
+                    if w.shown_tab == Some(id) {
+                        let mut bv = View::from(&tab.browser_view);
+                        w.content.remove_child_view(Some(&mut bv));
+                        w.shown_tab = None;
+                    }
+                }
+            });
         }
-        let (next_active, next_space, fallback_space, all_empty) = {
+        let (next_active, next_space, fallback_space, all_empty, agent_next) = if si_is_main {
             let len = ui.active_space_ref().map(|s| s.tabs.len()).unwrap_or(0);
             let next_active = if was_active && len > 0 {
                 match ui.active_space_ref() {
@@ -8612,14 +9430,32 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
                 None
             };
             let all_empty = ui.spaces.iter().all(|s| s.tabs.is_empty());
-            (next_active, next_space, fallback_space, all_empty)
+            (next_active, next_space, fallback_space, all_empty, None)
+        } else {
+            // Agent Space: pick the next tab to show inside its own window.
+            let agent_next = if was_active {
+                let space = ui.spaces.get_mut(si)?;
+                if space.tabs.is_empty() {
+                    space.active_id = None;
+                    None
+                } else {
+                    let nid = space.tabs[ti.min(space.tabs.len() - 1)].id;
+                    space.active_id = Some(nid);
+                    Some((space_id, nid))
+                }
+            } else {
+                None
+            };
+            (None, None, None, false, agent_next)
         };
-        if was_active && next_active.is_none() {
+        if was_active && si_is_main && next_active.is_none() {
             if let Some(space) = ui.active_space_mut() {
                 space.active_id = None;
             }
         }
-        update_tab_styles(ui);
+        if si_is_main {
+            update_tab_styles(ui);
+        }
         session_save_now(ui);
         Some(RemovePlan {
             _browser_view: tab.browser_view,
@@ -8629,6 +9465,7 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
             fallback_space,
             window,
             all_empty,
+            agent_next,
         })
     })
 }
@@ -8648,6 +9485,11 @@ fn finish_removed_tab(plan: RemovePlan, close_browser: bool) {
             }
         }
         dbg_ui!("[rmb-tab] finish_removed close={close_browser} has_browser={has_browser} host={} tried={tried} forced={forced}", host.is_some());
+    }
+    if let Some((sid, tid)) = plan.agent_next {
+        // Agent Space tab closed: show its next tab in the same Agent window.
+        activate_agent_tab(sid, tid);
+        return;
     }
     if let Some(next) = plan.next_active {
         activate_tab(next);
@@ -10846,9 +11688,24 @@ fn browser_created_now(ui: &mut UiHandles, browser_id: i32, view: &BrowserView) 
     };
     let active_space = ui.active_space;
     let active_id = ui.spaces[si].active_id;
+    let tab_id = ui.spaces[si].tabs[ti].id;
+    let space_id = ui.spaces[si].id;
+    let mut in_agent = false;
+    if !(si == active_space && active_id == Some(tab_id) && ui.shown_tab == Some(tab_id)) {
+        // Agent task window: the new BrowserView is the active tab shown in its own window.
+        // May run synchronously from inside `show_tab_in_agent_window` while AGENT_WINDOWS
+        // is mutably borrowed: a failed try_borrow simply means "not detected here" and the
+        // caller already knows which tab it is attaching.
+        in_agent = AGENT_WINDOWS.with(|c| {
+            c.try_borrow()
+                .map(|g| g.iter().any(|w| w.space_id == space_id && w.shown_tab == Some(tab_id)))
+                .unwrap_or(false)
+        });
+    }
     let tab = &mut ui.spaces[si].tabs[ti];
     tab.browser_id = Some(browser_id);
-    let shown = si == active_space && active_id == Some(tab.id) && ui.shown_tab == Some(tab.id);
+    let shown = in_agent
+        || (si == active_space && active_id == Some(tab_id) && ui.shown_tab == Some(tab_id));
     dbg_ui!("[rmb-tab] browser_created tab={} shown={shown}", tab.id);
     if shown && !hidden_launch() {
         View::from(&tab.browser_view).request_focus();
@@ -12431,16 +13288,39 @@ wrap_browser_process_handler! {
             let mut next_space_id = 1u64;
             for s in &saved_spaces {
                 next_space_id = next_space_id.max(s.id);
+                let origin = s.origin.clone().unwrap_or_else(|| "user".to_string());
+                let ownership = s.ownership.clone().unwrap_or_else(|| "user".to_string());
+                // AI-owned task Spaces are runtime-only (their tabs live in an Agent window
+                // that does not survive a restart / crash): drop stale ones instead of
+                // leaving empty ghost cards in the user's Space overview. A Space finished
+                // with keep() has ownership agentDelegatedToUser and is kept as a user Space.
+                if origin == "agent" && ownership == "agent" {
+                    continue;
+                }
                 let context = create_space_context(&profile_dir, s.id);
                 spaces.push(SpaceState {
                     id: s.id,
                     name: s.name.clone(),
-                    origin: s.origin.clone().unwrap_or_else(|| "user".to_string()),
-                    ownership: s.ownership.clone().unwrap_or_else(|| "user".to_string()),
+                    origin,
+                    ownership,
                     color: s.color,
                     tabs: Vec::new(),
                     active_id: None,
                     context,
+                    incognito: false,
+                    incognito_ctx: None,
+                });
+            }
+            if spaces.is_empty() {
+                spaces.push(SpaceState {
+                    id: 1,
+                    name: "Space 1".to_string(),
+                    origin: "user".to_string(),
+                    ownership: "user".to_string(),
+                    color: SPACE_COLORS[0].0,
+                    tabs: Vec::new(),
+                    active_id: None,
+                    context: create_space_context(&profile_dir, 1),
                     incognito: false,
                     incognito_ctx: None,
                 });
@@ -13546,6 +14426,30 @@ fn sanitize_crash_exit_state(data_dir: &std::path::Path) {
     }
 }
 
+/// Remove proxy variables an MCP host / dev shell injected into this process. Chromium's
+/// network stack honours `HTTP(S)_PROXY` / `ALL_PROXY` env vars on Windows too, and the
+/// WorkBuddy tool sandbox exports an unreachable local proxy: every https page then dies
+/// with `SSL handshake failed net_error -101` and renders as a blank white tab. A desktop
+/// browser should follow the Windows system proxy (WinINET) instead. `RMB_KEEP_PROXY_ENV=1`
+/// opts back in for anyone who really wants env proxies.
+fn sanitize_proxy_env() {
+    if std::env::var_os("RMB_KEEP_PROXY_ENV").is_some() {
+        return;
+    }
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ] {
+        std::env::remove_var(key);
+    }
+}
+
 fn main() {
     // Utility CLI actions (`--write-mcp-config`, `--version`, `--help`) exit before any
     // CEF/browser startup: the installer calls `--write-mcp-config` right after copying
@@ -13554,6 +14458,8 @@ fn main() {
     if let Some(code) = mcp_config::handle_cli(&argv, APP_VERSION) {
         std::process::exit(code);
     }
+    // Never inherit the tool host's dead proxy env (white pages, net_error -101).
+    sanitize_proxy_env();
     // Keep `http://` addresses on http: must run before CEF starts (see the function docs).
     #[cfg(target_os = "windows")]
     ensure_no_https_upgrade_flags_on_command_line();
