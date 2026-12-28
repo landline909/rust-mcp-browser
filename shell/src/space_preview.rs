@@ -66,6 +66,8 @@ pub const FB_GAP: f32 = 6.0;
 /// Capture budget: a frame slower than this is discarded and the card degrades to the site
 /// card, so a hover can never sit blocked on a slow `PrintWindow`.
 pub const SLOW_CAPTURE_MS: u64 = 150;
+/// Label of a new-tab page in the site card (and the fallback title of a tab with none).
+pub const NEWTAB_TITLE: &str = "新标签页";
 /// Longest strings drawn before GDI clips with an ellipsis.
 pub const NAME_MAX_CHARS: usize = 18;
 pub const TITLE_MAX_CHARS: usize = 24;
@@ -486,11 +488,11 @@ pub struct Fallback {
 pub fn fallback_for(host: &str, title: &str, is_ntp: bool, has_favicon: bool) -> Fallback {
     if is_ntp || host.is_empty() {
         let label = if is_ntp {
-            "新标签页".to_string()
+            NEWTAB_TITLE.to_string()
         } else if !title.trim().is_empty() {
             truncate_chars(title.trim(), FB_LABEL_MAX_CHARS)
         } else {
-            "新标签页".to_string()
+            NEWTAB_TITLE.to_string()
         };
         return Fallback { kind: FallbackKind::Globe, label };
     }
@@ -786,8 +788,9 @@ mod win {
     };
 
     const CLASS_NAME: &str = "RmbSpacePreview";
-    /// How many candidate page windows are tried for one capture.
-    const CAPTURE_TRIES: usize = 3;
+    /// How many candidate windows are tried for one capture (the main window itself is the
+    /// last resort: a whole-window `PrintWindow` always produces a picture, chrome included).
+    const CAPTURE_TRIES: usize = 4;
 
     struct Card {
         hwnd: HWND,
@@ -1017,20 +1020,27 @@ mod win {
         cands: Vec<PageCandidate>,
     }
 
+    unsafe fn window_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r) != 0 {
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        } else {
+            (0, 0, 0, 0)
+        }
+    }
+
     unsafe extern "system" fn enum_child(hwnd: HWND, lparam: LPARAM) -> i32 {
         let st = &mut *(lparam as *mut EnumState);
         let mut buf = [0u16; 64];
         let n = GetClassNameW(hwnd, buf.as_mut_ptr(), 64).max(0) as usize;
         let class = String::from_utf16_lossy(&buf[..n]);
         if let Some(rank) = class_rank(&class) {
-            let mut r = RECT::default();
-            let rect = if GetWindowRect(hwnd, &mut r) != 0 {
-                (r.left, r.top, r.right - r.left, r.bottom - r.top)
-            } else {
-                (0, 0, 0, 0)
-            };
             st.hwnds.push(hwnd);
-            st.cands.push(PageCandidate { rank, rect, visible: IsWindowVisible(hwnd) != 0 });
+            st.cands.push(PageCandidate {
+                rank,
+                rect: window_rect(hwnd),
+                visible: IsWindowVisible(hwnd) != 0,
+            });
         }
         1
     }
@@ -1096,6 +1106,14 @@ mod win {
         }
         let mut st = EnumState { hwnds: Vec::new(), cands: Vec::new() };
         EnumChildWindows(main, Some(enum_child), &mut st as *mut EnumState as LPARAM);
+        // Last resort (rank 4): the main window itself — a whole-window capture also carries
+        // the page, chrome included, and top-level `PrintWindow` is the best supported case.
+        st.hwnds.push(main);
+        st.cands.push(PageCandidate {
+            rank: 4,
+            rect: window_rect(main),
+            visible: IsWindowVisible(main) != 0,
+        });
         let order = rank_capture_targets(&st.cands, page_rect);
         if order.is_empty() {
             return (None, "no_candidate");

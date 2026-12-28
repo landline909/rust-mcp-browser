@@ -490,7 +490,7 @@ python tests/task_semantics.py \
 
 ### 12.3 缩略图抓取（仅 windows）
 
-- 候选：`EnumChildWindows(主窗)` 收集类名在 `Chrome_RenderWidgetHostHWND`(0) / `Chrome_WidgetWin_0`(1) / `Chrome_WidgetWin_1`(2) / `Intermediate D3D Window`(3) 的可见子窗；`rank_capture_targets` 过滤「与页面内容区重叠不足一半」（排除工具栏/tab 条），按 (类名优先级, 重叠面积) 排序，最多试 3 个。
+- 候选：`EnumChildWindows(主窗)` 收集类名在 `Chrome_RenderWidgetHostHWND`(0) / `Chrome_WidgetWin_0`(1) / `Chrome_WidgetWin_1`(2) / `Intermediate D3D Window`(3) 的可见子窗，再把**主窗本身**作为 (4) 兜底（整窗抓图连同顶栏，但好过没有）；`rank_capture_targets` 过滤「与页面内容区重叠不足一半」（排除工具栏/tab 条），按 (类名优先级, 重叠面积) 排序，最多试 4 个。
 - 抓帧：`PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT=2)`（失败再试 flags=0），DIB 32 位自上而下；`PrintWindow` 不动 alpha，统一按不透明处理。
 - 黑图判定 `frame_is_blank`：7×5 采样网格 → 最亮 ≤12（全黑）/ 最亮-最暗 ≤3（单色未绘制）/ 平均 <6（几乎全黑）任一成立即视为失败，换下一个候选。
 - 缩放：`downscale_bgra` box 滤波到 `thumb_target_px(scale)`（1x 150×88、1.25x 188×110、1.5x 225×132、2x 300×176，封顶 2x）。

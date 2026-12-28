@@ -6,7 +6,7 @@
 
 - **Space 悬停预览卡改成 ego 样式（0.7.35）**：
   - **大圆角卡片 + 真实缩略图**：Space 按钮（▦）悬停 110 ms 弹出的预览卡不再是 CEF Views 的「直角白卡 + 纯色方块」——改由新模块 `shell/src/space_preview.rs` 用 Win32 分层弹窗自绘（`WS_POPUP` + `WS_EX_LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW | TOPMOST`，`UpdateLayeredWindow` 逐像素 alpha，点击穿透、不抢焦点、不进任务栏/Alt-Tab）：440×108 DIP 白色大圆角卡片（22 DIP）+ 柔和投影，左侧 150×88 DIP 圆角缩略图（10 DIP 圆角 + 1 px 浅色描边），右侧 16 px 粗体空间名 + 13 px 灰色「站点图标 + 当前标签标题」。浅/深主题沿用 `ui_theme`。
-  - **缩略图怎么来的**：对当前空间活动标签页的 CEF 视图窗口（枚举主窗子窗，按 `Chrome_RenderWidgetHostHWND` → `Chrome_WidgetWin_0` → `Chrome_WidgetWin_1` → `Intermediate D3D Window` 排序、并要求与页面内容区重叠过半）调 `PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT)`，采样 7×5 网格判黑图/单色（失败就试下一个候选），按 DPI 缩放后 box 下采样（1x 150×88、2x 300×176）缓存；缓存键 `(space_id, tab_id, url, title)`，换空间/换标签/换 URL 或标题才重抓。
+  - **缩略图怎么来的**：对当前空间活动标签页的 CEF 视图窗口（枚举主窗子窗，按 `Chrome_RenderWidgetHostHWND` → `Chrome_WidgetWin_0` → `Chrome_WidgetWin_1` → `Intermediate D3D Window` 排序、要求与页面内容区重叠过半；都不行再整窗抓主窗兜底）调 `PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT)`，采样 7×5 网格判黑图/单色（失败就试下一个候选），按 DPI 缩放后 box 下采样（1x 150×88、2x 300×176）缓存；缓存键 `(space_id, tab_id, url, title)`，换空间/换标签/换 URL 或标题才重抓。
   - **降级（必须）**：抓不到、全黑、超 150 ms 预算都不退回纯色方块——圆角缩略图框内画「空间色 14%→4% 渐变底 + 放大 favicon（没有就用地球图标）+ host 小字」，新标签页显示地球图标 + 「新标签页」；同一页面失败后不再重试（卡住不闪）。
   - **兼容**：hover 触发/隐藏时序（`SPACE_PREVIEW_SINCE` 110 ms / 130 ms、移出隐藏）与卡片定位逻辑照旧；0.7.33 输入盾/键盘锁/接管状态机、0.7.34 胶囊/光环/动作气泡一条没动；弃用的 `RmbPreviewBox` / `RmbPreviewWindowDelegate` / `ensure_space_preview` / `apply_space_preview_content` 已删干净。
   - **验证**：`shell/src/space_preview.rs` 自带 11 条纯逻辑单测（几何与 DPI 换算、缓存键与失效、黑图判定、降级内容选择、box 下采样、抓图候选排序、整卡栅格化/圆角/描边/缩略图）。真机验收见 0.7.35 回报清单。

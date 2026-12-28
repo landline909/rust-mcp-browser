@@ -7636,11 +7636,11 @@ fn space_preview_info() -> Option<space_preview::PreviewInfo> {
                 } else if !t.url.is_empty() {
                     t.url.clone()
                 } else {
-                    "新标签页".to_string()
+                    space_preview::NEWTAB_TITLE.to_string()
                 };
                 (t.id, title, t.url.clone())
             }
-            None => (0u64, "新标签页".to_string(), String::new()),
+            None => (0u64, space_preview::NEWTAB_TITLE.to_string(), String::new()),
         };
         let is_ntp = url.is_empty() || ntp::is_newtab_url(&url);
         let host = favicon::host_key(&url);
