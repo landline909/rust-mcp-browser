@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "rmb-shell"
-version = "0.7.33"
+version = "0.7.34"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

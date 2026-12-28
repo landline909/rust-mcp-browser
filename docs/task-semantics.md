@@ -406,3 +406,67 @@ python tests/task_semantics.py \
 | `shell/src/main.rs` | `task_mode` / `agent_mode` / `control_mode` / `agent_owns_input` / `space_of_browser` / `page_key_locked` / `apply_takeover` / `apply_primary_action`；`ControlState.shield_hint_until_ms`、`ControlSnap.shield_hint`；`agent_shield_target`、`SHIELD_TARGET_HWND`、`shield_target_window_rect`、poller 变更键、`apply_control_ui` arm/disarm、`sync_agent_windows` hint 状态；`note_shield_block` + `RmbShieldBlockedTask`；`pill_primary_action` / `/control/takeover` 走纯函数；`agent_chrome_takeover` + `RmbAgentChromeTakeoverTask`（地址栏回车/后退/前进/刷新）；`on_pre_key_event` 按 `browser.identifier()` 判 `page_key_locked`；删除 `control_input_locked()` 与 `control_shield_rect()`；`GET /control/dev/shield`；3 条新单测 |
 | `tests/agent_input_lock.py`（新） | Windows 真机端到端：A 设防/rect 边界、B 锁定时点页面无效+日志、C 接管 +1 / 交还再锁、D 键盘锁（含焦点输入框）、E handoff 页面可点 + 接管进 mode 3 + `start` 被拒 `user_takeover` + 交还后成功、F 主窗不锁、G 移动窗口 rect 跟随、Z end 解防 |
 | `README.md` / `shell/README.md` / `docs/agent-invocation.md` / `docs/RMB浏览器-安装与使用.txt` / `skills/rmb-browser/SKILL.md` | 0.7.33 人机互斥口径同步 |
+
+## 11. 补章（0.7.34，2026-12-28）：原生胶囊任务条接回 + 窗口光效 + 动作气泡
+
+> 依据：`任务书-0.7.34-任务条恢复原样式-20261228.md`（用户 0.7.32/0.7.33 真机对比 ego：① 底栏不如 0.7.27 的悬浮胶囊好看；② ego 有窗口光效和动作气泡，RM 太素）。
+> 口径：0.7.33 的状态机、输入锁结论一条不改；只是把「画在哪」换回原生胶囊，并补上纯视觉的特效。
+
+### 11.1 任务条回到原生 GDI 胶囊（`shell/src/pill.rs`）
+
+- Agent 任务窗里 0.7.28 起用的 CEF Views 通栏平条（`AGENT_BAR_*` / `RmbAgent*Button` / `RmbAgentStatusLabel` / `post_agent_action` / `style_agent_window` / `post_agent_restyle`）已删除；`root` 只剩 `chrome.root`，页面占满窗底。
+- 胶囊是 `WS_CHILD` 子窗，`pill::init(agent_hwnd, pill_action)` 由 Agent 窗的 `on_window_created` 调用（重复 init 会先销毁旧子窗再绑新父窗）；窗口销毁时 `pill::detach(hwnd)` 解绑并 `rebind_pill_to_main()` 把隐藏胶囊挂回主窗（保持 `pill::dpi_scale()` 有值）。
+- 位置：父窗口客户区底部居中、14 DIP 边距（原样式，会盖住页面最底一小条）；`sync_agent_windows()` 每次同步按客户区重算，`pill::update` 只在几何/文案真变时才 `SetWindowPos`。
+- z-order：CEF 渲染子窗会压住胶囊 → `update` 里 `SetWindowPos(HWND_TOP)`，`apply_control_ui()` 在盾之后补 `pill::raise()`；poller 仍用 `pill::covered_by_sibling()` 兜底。
+- 唯一真源：状态文案/颜色 token 在 `pill.rs`（`STATUS_*` / `status_color()` / `primary_label()` / `primary_accent()`）；`STATUS_SHIELD_HINT`（0.7.33 的「点「接管」解锁」）也搬进 `pill.rs`，Busy 布局按它预留宽度，闪示时胶囊不跳位。
+
+### 11.2 五态映射（纯函数 `agent_pill_view(snap) -> (visible, PillMode, title, status)`）
+
+| 状态 | visible | PillMode | title | status（配色） | 按钮 |
+|---|---|---|---|---|---|
+| 无任务 / 空闲 | 隐藏 | — | — | — | — |
+| Busy（mode 1） | 显示 | Busy | `snap.title`，空 → `Agent 任务` | `Agent 正在控制` 蓝 #8AB4F8（闪示时改 `Agent 正在控制 · 点「接管」解锁`） | [接管] 中性 → `apply_primary_action`；[终止任务] 暗红描边 → `pill_stop_action` |
+| Taken（mode 3） | 显示 | Taken | 同上 | `你正在控制` 灰 #A0A8B2 | [交还给 Agent] 蓝 → `apply_primary_action`；[终止任务] |
+| Stopped（mode 2） | 显示 | Stopped | 同上 | `任务已终止` 红 #F28B82 | [恢复 AI] 蓝 → `apply_primary_action`；[结束任务] 灰 → `pill_dismiss_action` |
+| Completed（mode 4） | 显示（4 s 闪示） | Completed | 同上 | `任务已完成` 绿 #81C995 | 无（闪示，不可点） |
+| NeedsUser（mode 5） | 显示 | **NeedsUser** | 同上 | `需要你处理` 琥珀 #FDD663（环/星同色） | [接管] 中性 → `apply_primary_action`（mode 5 → `taken_over=true, needs_user=false` = mode 3）；[终止任务] |
+
+- 胶囊只绑 `task_space` 那个 Agent 窗（`sync_agent_windows` 里按 `w.space_id == snap.task_space && ownership == "agent"` 判定），其它 Agent 窗不显示任务条。
+- 按钮回调仍是 `pill_action` → `apply_primary_action` / `pill_stop_action` / `pill_dismiss_action`，不另起状态机；`agent_owns_input` / `page_key_locked` 完全没动。
+
+### 11.3 窗口光效（`shell/src/aura.rs`，仅 windows）
+
+- 形态：`WS_POPUP` 分层窗（`WS_EX_LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW`，`WM_NCHITTEST → HTTRANSPARENT`），`UpdateLayeredWindow` 逐像素 alpha；覆盖 Agent 窗 `content` 视图的物理屏幕矩形并外扩 4px（外沿亮边）。内容是**贴四边的蓝雾**（底部最厚最亮、左右次之、顶部最薄）+ **底部 3 条 / 左右各 1 条起伏亮带**（正弦中心线 + 高斯截面，像极光/水波），页面中心 alpha 0 保证文字清晰。
+- 配色/动效 `aura_state(snap) -> Option<AuraStyle>`（= `agent_pill_view` 可见时取 `aura::style_for_mode(agent_mode(snap))`）：
+
+| 状态 | 光环色 | 动效 |
+|---|---|---|
+| Busy | 蓝 #4C9AFF（亮带 #8CBEFF） | 3.6 s 循环：亮带游走 1 圈 + 呼吸 2 次（1.8 s，0.45↔0.92） |
+| Taken | 冷灰蓝 #7C8CF8，低亮度 | 静止（不重绘） |
+| NeedsUser | 琥珀 #FDD663 | 2.8 s 循环（呼吸 1.4 s） |
+| Stopped | 红 #F28B82 | 静止 |
+| Completed | 绿 #81C995 | 静止，随胶囊一起收起 |
+
+- z-order：**不 topmost**，由 `SetWindowPos(hwnd, agent_hwnd, ..)` 插在 Agent 窗正上方（主窗盖住 Agent 窗时一起被盖住，不会把光晕画到主窗上）；0.7.33/0.7.34 的提示气泡与动作气泡是 `HWND_TOPMOST`，永远在光效之上。胶囊是 Agent 窗的子窗、位于光效之下，所以合成时在胶囊矩形处开**羽化孔**（10px），胶囊颜色和点击都不受影响（光效本身 `WS_EX_TRANSPARENT` 点击穿透）。
+- 跟随：60 ms tick 用 `GetClientRect` + `ClientToScreen` + 缓存的 content 内边距重算位置（不碰 CEF），移动/缩放/最大化/还原/DPI 实时跟随；最小化/隐藏即隐藏，恢复后由 `apply_control_ui` 重新 `sync`。缩放拖动时先拉伸旧 alpha 图，停手 180 ms 后按新尺寸重算。
+- 成本：alpha 图（8 帧动画 + 1 帧静止）按窗口尺寸降采样（≤960×720）一次生成；状态切换只重建 256 项颜色 LUT；每帧只是「查表 → 写 32 位 DIB → UpdateLayeredWindow」。静止状态不重绘，只有 60 ms 的位置 tick。纯 `windows-sys`，无 GDI+ 依赖。
+- 与输入盾：aura 是独立顶层窗（`GetAncestor(WindowFromPoint) != owner`）且类名不在 `shield::PAGE_CLASSES`，`blocks_point` 永不挡它；它也不参与任何输入判定。
+
+### 11.4 动作气泡接回 Agent 窗
+
+- `show_pointer_bubble` 去掉「Agent 窗直接 return」；走 `show_agent_pointer_bubble(space_id, vx, vy, label)`：页面内容区取 `agent_shield_target(space_id)`（物理屏幕像素），坐标换算 `屏幕 = 内容区原点 + (vx,vy) × (窗口 DPI / 96)`，右下 +16/+20 并收进页面区。
+- 绘制用 `bubble::show_action`（第三个顶层可穿透弹窗，类名 `RmbAgentBubble`，与 `RmbAgentHint` 同款配色/圆角/箭头/字体）：`WS_POPUP + WS_EX_TOOLWINDOW|NOACTIVATE|TOPMOST|TRANSPARENT|LAYERED`，不抢焦点、不挡点击、不进盾的 page 类。
+- 与盾提示（`RmbAgentHint`）并存：两者若重叠，动作气泡向下（放不下则向上）让 8px，不叠罗汉。
+- 时长沿用 `POINTER_BUBBLE_MS`（1.8 s）；`RmbPointerHideTask` 同时 `hide()` 与 `hide_action()`；连续动作替换文案不闪烁；Agent 窗最小化/隐藏时直接跳过；`/control/pointer` 空 label 兜底改为「正在浏览网页」。
+
+### 11.5 变更文件（0.7.34）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/pill.rs` | 纯函数部分提到跨平台顶层（`PillMode` / `PillAction` / `STATUS_*` / `primary_label` / `status_color` / `primary_accent`），Win32 实现包进 `mod win`；新增 `PillMode::NeedsUser`；`init` 可重绑（先销毁旧子窗）、新增 `detach` / `parent_hwnd` / `screen_rect` / `refresh`；`update` 记住上次几何、无变化不重贴；Busy 预留闪示文案宽度 |
+| `shell/src/aura.rs`（新） | 跨平台 `AuraStyle` / `style_for_mode` / `is_animated`；Windows 分层窗 + alpha 图生成 + LUT 合成 + 胶囊羽化孔 + 60 ms 跟随/动画 tick + `sync` / `hide` / `detach` / `debug_state` |
+| `shell/src/bubble.rs` | 三个弹窗槽位（`Slot::Child / Hint / Action`）共用一套绘制；新增 `show_action` / `hide_action` / `measure_px`；`state_for` 认三个窗口；动作气泡与提示重叠时让位 |
+| `shell/src/main.rs` | `mod aura;`；`agent_pill_view` / `aura_state` 纯函数；`sync_agent_windows` 改驱动胶囊；`apply_control_ui` 增 `pill::raise()` + aura sync/hide + `hide_action`；删 CEF 平条相关代码（`AGENT_BAR_*` / `RmbAgent*Button` / `RmbAgentStatusLabel` / `post_agent_action` / `style_agent_window` / `post_agent_restyle`）；`RmbAgentWindowDelegate` 存 hwnd、创建时 `pill::init`、销毁时 `pill::detach` + `aura::detach` + `rebind_pill_to_main`；`show_pointer_bubble` 走 `show_agent_pointer_bubble`；`/control/pointer` 空 label 兜底；`GET /control/dev/aura`；2 条新单测 + `shield_blocks_point_rules` 补断言 |
+| `tests/agent_harness.py` | `agent_button_xy` 改为找 `RmbControlPill` 子窗 + `/control/dev/pill` 真按钮坐标（旧平条公式留作回退） |
+| `tests/agent_input_lock.py` / `tests/agent_window_lifecycle.py` | 底栏断言按「页面占满到窗底」更新；点击按钮传 `ctl_port` |
+| `README.md` / `shell/README.md` / `docs/agent-invocation.md` / `docs/RMB浏览器-安装与使用.txt` / `skills/rmb-browser/SKILL.md` | 0.7.34 口径同步 |

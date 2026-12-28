@@ -19,11 +19,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "RMB"
             VALUE "FileDescription", "RMBrowser"
-            VALUE "FileVersion", "0.7.33"
+            VALUE "FileVersion", "0.7.34"
             VALUE "InternalName", "rmb-shell"
             VALUE "OriginalFilename", "rmb-shell.exe"
             VALUE "ProductName", "RMBrowser"
-            VALUE "ProductVersion", "0.7.33"
+            VALUE "ProductVersion", "0.7.34"
         END
     END
     BLOCK "VarFileInfo"
