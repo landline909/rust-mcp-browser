@@ -310,9 +310,26 @@ def find_child_window(hwnd, class_name):
 # again (docked bottom-centre of the Agent window), so the button centres come from the
 # debug-only `/control/dev/pill` route (pill-client px) plus the pill's screen origin — that
 # follows the real layout, DPI and state. Without the route, fall back to the 0.7.33 flat-bar
-# formula in DIPs (primary 112x30, stop 92x30, right padding 12, gap 8, bar insets 8 -> button
-# centres 23 DIP above the bottom of the client area), scaled by the window DPI and measured
-# from the client rect (GetWindowRect includes the ~7 DIP invisible resize border at 150%).
+# formula (primary 112x30, stop 92x30, right padding 12, gap 8, 23 DIP above the bottom),
+# 0.7.36: measured from the *client* area's bottom-right corner and scaled by
+# `GetDpiForWindow/96` — the old raw window-rect pixels missed the buttons at 150% DPI.
+def _dpi_scale(hwnd):
+    try:
+        dpi = user32.GetDpiForWindow(hwnd)
+    except Exception:
+        dpi = 96
+    return (dpi or 96) / 96.0
+
+
+def _client_bottom_right(hwnd):
+    """Screen coords of the client area's bottom-right corner (GetClientRect + ClientToScreen)."""
+    rc = wt.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(rc))
+    origin = wt.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(origin))
+    return origin.x + (rc.right - rc.left), origin.y + (rc.bottom - rc.top)
+
+
 def agent_button_xy(hwnd, which, solo=False, ctl_port=None):
     pill = find_child_window(hwnd, "RmbControlPill")
     if pill and ctl_port:
@@ -324,19 +341,10 @@ def agent_button_xy(hwnd, which, solo=False, ctl_port=None):
             cx, cy = body[which]
             rc = window_rect(pill)
             return rc.left + cx, rc.top + cy
-    try:
-        scale = (user32.GetDpiForWindow(hwnd) or 96) / 96.0
-    except Exception:
-        scale = 1.0
-    crect = wt.RECT()
-    user32.GetClientRect(hwnd, ctypes.byref(crect))
-    origin = wt.POINT(0, 0)
-    user32.ClientToScreen(hwnd, ctypes.byref(origin))
-    right = origin.x + crect.right
-    bottom = origin.y + crect.bottom
+    scale = _dpi_scale(hwnd)
+    right, bottom = _client_bottom_right(hwnd)
     if which == "primary":
-        x = right - (12 + 56) * scale if solo else right - (12 + 92 + 8 + 56) * scale
+        dx = 12 + 56 if solo else 12 + 92 + 8 + 56
     else:
-        x = right - (12 + 46) * scale
-    y = bottom - 23 * scale
-    return int(round(x)), int(round(y))
+        dx = 12 + 46
+    return right - int(round(dx * scale)), bottom - int(round(23 * scale))

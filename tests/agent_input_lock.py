@@ -65,8 +65,9 @@ CDP_PORT = int(os.environ.get("RMB_TEST_CDP_PORT", "9353"))
 CTL_PORT = int(os.environ.get("RMB_TEST_CTL_PORT", "9354"))
 OUT = ROOT / "tests" / "out"
 TITLE = f"input-lock-{os.getpid()}"
-# Main-window caption is the active tab title itself (`handle_title_change` sets `full`),
-# so match the locked page title instead of the detached-window " - RMBrowser" suffix.
+# 0.7.36: the main window's title IS the active tab's title (`handle_title_change` ->
+# `window.set_title(full)`), with no " - RMBrowser" suffix (that suffix is only used for
+# torn-off windows and the Ctrl+N popup). Matching the page title finds the main window.
 MAIN_TITLE_HINT = "LOCK:main"
 
 # One page for both windows: a full-page button (increments N), an input on top (V = value)

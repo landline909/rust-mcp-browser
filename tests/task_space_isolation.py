@@ -29,7 +29,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -167,11 +166,11 @@ def main() -> int:
         encoding="utf-8",
     )
     (profile / "Default").mkdir()
-    # Marker files the migration must leave untouched. (A fake `Default/Cookies` is NOT a
-    # valid fixture: Chromium deletes a non-SQLite Cookies file on startup, which is unrelated
-    # to our migration.)
-    (profile / "Default" / "rmb-main-profile-marker.txt").write_bytes(b"main-profile-cookie")
-    (profile / "rmb-main-profile-marker.txt").write_bytes(b"main-profile-cookie")
+    # 0.7.36: a hand-made `Default/Cookies` file is deleted by Chromium itself on startup (it
+    # treats it as a corrupt DB), which says nothing about the Space migration — use marker
+    # files to prove the main profile was not moved away.
+    (profile / "Default" / "rmb-main-profile-marker.txt").write_text("main-profile-marker", encoding="utf-8")
+    (profile / "rmb-main-profile-marker.txt").write_text("main-profile-marker", encoding="utf-8")
     for legacy in ("space-1", "space-2"):
         (profile / legacy).mkdir()
         (profile / legacy / "Preferences").write_text("{}", encoding="utf-8")
@@ -218,15 +217,15 @@ def main() -> int:
         assert (bak / "spaces" / "space-3" / "Cache").exists()
         assert not (profile / "space-1").exists()
         assert not (profile / "spaces").exists()
-        assert (profile / "Default").is_dir()
-        assert (profile / "Default" / "rmb-main-profile-marker.txt").read_bytes() == b"main-profile-cookie"
-        assert (profile / "rmb-main-profile-marker.txt").read_bytes() == b"main-profile-cookie"
+        assert (profile / "Default").is_dir(), "main profile Default/ was moved away"
+        assert (profile / "Default" / "rmb-main-profile-marker.txt").read_text(encoding="utf-8") == "main-profile-marker"
+        assert (profile / "rmb-main-profile-marker.txt").read_text(encoding="utf-8") == "main-profile-marker"
         st1 = ctl_request(CTL_PORT, "GET", "/control/tabs?space=1")
         assert st1.get("ok") is True, st1
-        # ctl_request() returns the parsed body for 4xx too; /control/tabs answers
-        # {"ok":false,"error":"space not found"} (served as 404) when the id is gone.
+        # 0.7.36: ctl_request returns the parsed body for 4xx too (no HTTPError raised), so
+        # the dropped agent Space is asserted on the body itself.
         gone = ctl_request(CTL_PORT, "GET", "/control/tabs?space=13")
-        assert gone.get("ok") is False and "not found" in str(gone.get("error", "")), gone
+        assert gone.get("ok") is False and "not found" in (gone.get("error") or ""), gone
         print("[A] migration ok: empty Spaces dropped, legacy dirs moved, backup written")
 
         def start_mcp(tag):
@@ -255,6 +254,8 @@ def main() -> int:
         mcp_client.tool_ok("browser_open", {"url": opener})
         mcp_client.tool_ok(
             "browser_eval",
+            # Return a string: the Window object of `window.open` trips
+            # "Object reference chain is too long" in the CDP result serialiser.
             {"expression": f"(() => {{ window.open('{popup_url}', '_blank'); return 'opened'; }})()"},
         )
         tabs = wait_until(
