@@ -292,12 +292,23 @@ def grab_window(hwnd, path):
 
 
 # Agent-window bottom bar geometry (shell/src/main.rs: primary 112x30, stop 92x30,
-# right padding 12, gap 8, bar-height 48 -> button centres 24 px above the bottom edge).
+# right padding 12, gap 8, bar insets top 8 / bottom 8 -> button centres 23 DIP above the
+# bottom of the client area). All values are DIPs: scale them by the window DPI and measure
+# from the client rect (GetWindowRect includes the ~7 DIP invisible resize border at 150%).
 def agent_button_xy(hwnd, which, solo=False):
-    rc = window_rect(hwnd)
+    try:
+        scale = (user32.GetDpiForWindow(hwnd) or 96) / 96.0
+    except Exception:
+        scale = 1.0
+    crect = wt.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(crect))
+    origin = wt.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(origin))
+    right = origin.x + crect.right
+    bottom = origin.y + crect.bottom
     if which == "primary":
-        x = rc.right - 12 - 56 if solo else rc.right - 12 - 92 - 8 - 56
+        x = right - (12 + 56) * scale if solo else right - (12 + 92 + 8 + 56) * scale
     else:
-        x = rc.right - 12 - 46
-    y = rc.bottom - 24
-    return x, y
+        x = right - (12 + 46) * scale
+    y = bottom - 23 * scale
+    return int(round(x)), int(round(y))

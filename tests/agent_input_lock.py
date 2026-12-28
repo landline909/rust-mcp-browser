@@ -64,7 +64,9 @@ CDP_PORT = int(os.environ.get("RMB_TEST_CDP_PORT", "9353"))
 CTL_PORT = int(os.environ.get("RMB_TEST_CTL_PORT", "9354"))
 OUT = ROOT / "tests" / "out"
 TITLE = f"input-lock-{os.getpid()}"
-MAIN_TITLE_HINT = " - RMBrowser"
+# Main-window caption is the active tab title itself (`handle_title_change` sets `full`),
+# so match the locked page title instead of the detached-window " - RMBrowser" suffix.
+MAIN_TITLE_HINT = "LOCK:main"
 
 # One page for both windows: a full-page button (increments N), an input on top (V = value)
 # and a keydown counter (K). Everything is mirrored into document.title so the test can read

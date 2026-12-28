@@ -167,7 +167,11 @@ def main() -> int:
         encoding="utf-8",
     )
     (profile / "Default").mkdir()
-    (profile / "Default" / "Cookies").write_bytes(b"main-profile-cookie")
+    # Marker files the migration must leave untouched. (A fake `Default/Cookies` is NOT a
+    # valid fixture: Chromium deletes a non-SQLite Cookies file on startup, which is unrelated
+    # to our migration.)
+    (profile / "Default" / "rmb-main-profile-marker.txt").write_bytes(b"main-profile-cookie")
+    (profile / "rmb-main-profile-marker.txt").write_bytes(b"main-profile-cookie")
     for legacy in ("space-1", "space-2"):
         (profile / legacy).mkdir()
         (profile / legacy / "Preferences").write_text("{}", encoding="utf-8")
@@ -214,14 +218,15 @@ def main() -> int:
         assert (bak / "spaces" / "space-3" / "Cache").exists()
         assert not (profile / "space-1").exists()
         assert not (profile / "spaces").exists()
-        assert (profile / "Default" / "Cookies").read_bytes() == b"main-profile-cookie"
+        assert (profile / "Default").is_dir()
+        assert (profile / "Default" / "rmb-main-profile-marker.txt").read_bytes() == b"main-profile-cookie"
+        assert (profile / "rmb-main-profile-marker.txt").read_bytes() == b"main-profile-cookie"
         st1 = ctl_request(CTL_PORT, "GET", "/control/tabs?space=1")
         assert st1.get("ok") is True, st1
-        try:
-            ctl_request(CTL_PORT, "GET", "/control/tabs?space=13")
-            raise AssertionError("agent&&agent Space 13 should be dropped at restore")
-        except urllib.error.HTTPError as e:
-            assert e.code == 404, e.code
+        # ctl_request() returns the parsed body for 4xx too; /control/tabs answers
+        # {"ok":false,"error":"space not found"} (served as 404) when the id is gone.
+        gone = ctl_request(CTL_PORT, "GET", "/control/tabs?space=13")
+        assert gone.get("ok") is False and "not found" in str(gone.get("error", "")), gone
         print("[A] migration ok: empty Spaces dropped, legacy dirs moved, backup written")
 
         def start_mcp(tag):
@@ -248,7 +253,10 @@ def main() -> int:
         opener = f"http://127.0.0.1:{http_port}/opener"
         popup_url = f"http://127.0.0.1:{http_port}/popup"
         mcp_client.tool_ok("browser_open", {"url": opener})
-        mcp_client.tool_ok("browser_eval", {"expression": f"window.open('{popup_url}', '_blank')"})
+        mcp_client.tool_ok(
+            "browser_eval",
+            {"expression": f"(() => {{ window.open('{popup_url}', '_blank'); return 'opened'; }})()"},
+        )
         tabs = wait_until(
             lambda: (lambda r: r if len(r.get("tabs", [])) >= 2 else None)(
                 ctl_request(CTL_PORT, "GET", f"/control/tabs?space={sid}")
