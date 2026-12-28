@@ -3,7 +3,8 @@
 Covers the task book §5 scenarios for the Agent task window input lock:
   A. setup: an AI task opens its own Agent window with a local counter page (a full-page
      button + an input + a keydown counter in `document.title`); the shield is armed with
-     the page content rect (bottom bar / top chrome excluded) and owned by that window
+     the page content rect (top chrome excluded; 0.7.34: no bottom bar any more, the native
+     pill task bar floats over the page) and owned by that window
   B. while the AI owns input (mode 1 Busy) a real mouse click on the Agent page button is
      swallowed (counter unchanged) and the shell logs `[rmb-shield] blocked at`
   C. clicking the bottom-bar 「接管」 unlocks (mode 3) → the same click now counts +1;
@@ -276,7 +277,7 @@ def main() -> int:
             hwnd = agent_hwnd()
             assert hwnd, f"Agent window {TITLE!r} not visible ({desc})"
             focus_window(hwnd)
-            x, y = agent_button_xy(hwnd, "primary", False)
+            x, y = agent_button_xy(hwnd, "primary", False, ctl_port=CTL_PORT)
             click(x, y)
             try:
                 wait_until(pred, 3.0, desc=desc)
@@ -375,10 +376,12 @@ def main() -> int:
         sh = dev_shield()
         rx, ry, rw, rh = sh["rect"]
         assert sh["owner"] == hwnd, (sh, hwnd)
-        # The rect is the page content only: inside the window, below the chrome and above
-        # the bottom ownership bar (which must stay clickable).
+        # The rect is the page content only: inside the window, below the top chrome. 0.7.34
+        # dropped the CEF bottom bar (the native pill task bar floats over the page), so the
+        # page content now runs down to the client bottom.
         assert rc.left <= rx and rc.top < ry, (rc.left, rc.top, sh)
-        assert rx + rw <= rc.right + 2 and ry + rh <= rc.bottom - 30, (sh, rc.bottom)
+        assert rx + rw <= rc.right + 2 and ry + rh <= rc.bottom, (sh, rc.bottom)
+        assert ry + rh >= rc.bottom - 40, (sh, rc.bottom)
         assert ry >= rc.top + 40, (sh, rc.top)
         assert rw > 300 and rh > 200, sh
         content["rect"] = (rx, ry, rw, rh)

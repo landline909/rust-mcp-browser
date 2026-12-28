@@ -8,3 +8,4 @@
 /shell/dist
 /target-xwin
 /ocr/*.pdb
+__pycache__/

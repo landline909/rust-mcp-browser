@@ -291,11 +291,39 @@ def grab_window(hwnd, path):
     user32.ReleaseDC(hwnd, hdc)
 
 
-# Agent-window bottom bar geometry (shell/src/main.rs: primary 112x30, stop 92x30,
-# right padding 12, gap 8, bar insets top 8 / bottom 8 -> button centres 23 DIP above the
-# bottom of the client area). All values are DIPs: scale them by the window DPI and measure
+def find_child_window(hwnd, class_name):
+    """First child window of `hwnd` with the given Win32 class name (e.g. `RmbControlPill`)."""
+    try:
+        user32.FindWindowExW.restype = ctypes.c_void_p
+        user32.FindWindowExW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+        ]
+    except Exception:
+        pass
+    return user32.FindWindowExW(hwnd, None, class_name, None) or None
+
+
+# Agent-window task bar geometry. 0.7.34: the bar is the native `RmbControlPill` child window
+# again (docked bottom-centre of the Agent window), so the button centres come from the
+# debug-only `/control/dev/pill` route (pill-client px) plus the pill's screen origin — that
+# follows the real layout, DPI and state. Without the route, fall back to the 0.7.33 flat-bar
+# formula in DIPs (primary 112x30, stop 92x30, right padding 12, gap 8, bar insets 8 -> button
+# centres 23 DIP above the bottom of the client area), scaled by the window DPI and measured
 # from the client rect (GetWindowRect includes the ~7 DIP invisible resize border at 150%).
-def agent_button_xy(hwnd, which, solo=False):
+def agent_button_xy(hwnd, which, solo=False, ctl_port=None):
+    pill = find_child_window(hwnd, "RmbControlPill")
+    if pill and ctl_port:
+        try:
+            body = ctl_request(ctl_port, "GET", "/control/dev/pill")
+        except Exception:
+            body = {}
+        if body.get("ok") and which in body:
+            cx, cy = body[which]
+            rc = window_rect(pill)
+            return rc.left + cx, rc.top + cy
     try:
         scale = (user32.GetDpiForWindow(hwnd) or 96) / 96.0
     except Exception:

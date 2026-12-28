@@ -3,8 +3,9 @@
 Covers the ego-aligned contract added in 0.7.28, driven the way a real user drives it:
   A. one AI task lives in its own Agent window + its own task Space; the main window's
      active Space and the user's page stay untouched (no switch, no covering, no focus steal)
-  B. the bottom bar is persistent while the task exists and walks the four states by
-     clicking its real buttons: busy -> 接管 (user_takeover) -> 交还给 Agent -> 终止任务
+  B. the task bar (0.7.34: the native pill child window `RmbControlPill`) is persistent
+     while the task exists and walks the states by clicking its real buttons:
+     busy -> 接管 (user_takeover) -> 交还给 Agent -> 终止任务 -> 恢复 AI
      (task_stopped) -> 恢复 AI -> busy
   C. browser_task end closes the Agent window, drops the task Space, clears /control/state
      (`space:0`, `taskActive:false`) and still leaves the user's main window untouched
@@ -149,7 +150,7 @@ def main():
         for attempt in range(2):
             hwnd, _ = find_visible_window(TITLE)
             assert hwnd, f"Agent window {TITLE!r} is not visible (clicking {desc})"
-            x, y = agent_button_xy(hwnd, which, solo)
+            x, y = agent_button_xy(hwnd, which, solo, ctl_port=CTL_PORT)
             click(x, y)
             try:
                 wait_until(pred, 3.0, desc=desc)
