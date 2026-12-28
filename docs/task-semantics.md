@@ -332,3 +332,77 @@ python tests/task_semantics.py \
 | `src/main.rs` | `guard_takeover` needs_user；`browser_task action=handoff`；`start` 默认标题与复用不重置标签；描述/instructions 同步 |
 | `tests/task_space_isolation.py` | 新端到端回归（A 迁移 / B 弹窗同空间 / C cookie 共享 / D handoff / E MCP 重启 adopt） |
 | `README.md` / `shell/README.md` / `docs/agent-invocation.md` / `docs/RMB浏览器-安装与使用.txt` / `skills/rmb-browser/SKILL.md` | 空间模型、共享登录态、弹窗同空间、空空间回收、handoff/needsUser 口径同步 |
+
+---
+
+## 10. 补章（0.7.33，2026-12-28）：人机互斥（输入锁）与「需要你处理」真接管
+
+> 依据：`任务书-0.7.33-人机互斥与真接管-20261228.md`、`回报-0.7.32-任务空间对齐ego-20261228.md`（用户验收 0.7.32 指出 Agent 窗底栏写着「Agent 正在控制」但人照样能点页面/打字/滚轮）。
+> 口径：ego TaskSpace ownership —— 同一时刻只有一个控制者；`user_control` 期间 Agent 必须等用户交还。
+
+### 10.1 锁定条件（纯函数 `agent_owns_input(snap)`）
+
+`ControlSnap` 五态（`task_mode` 单一来源：2 Stopped / 3 Taken / 5 NeedsUser / 4 Completed / 1 Busy）：
+
+| mode | 判据 | 底栏 | 页面输入 |
+|---|---|---|---|
+| 1 Busy | 默认（`task_active` 或租约热，且未 taken/stopped/needs_user/completed） | Agent 正在控制｜接管｜终止任务 | **锁**（仅 `task_space` 的 Agent 窗页面区） |
+| 2 Stopped | `stopped` | 任务已终止｜恢复 AI | 不锁 |
+| 3 Taken | `taken_over` | 你正在控制｜交还给 Agent｜终止任务 | 不锁 |
+| 4 Completed | `completed && !task_active && !busy` | 任务已完成（无按钮） | 不锁 |
+| 5 NeedsUser | `needs_user` | 需要你处理｜接管｜终止任务 | **不锁**（要能扫码/填表/选复选框） |
+
+`agent_owns_input(snap) = task_space != 0 && (task_active || busy) && !taken_over && !stopped && !needs_user && !(completed && !task_active && !busy)`；**无 Agent 任务窗（`task_space == 0`）时不锁任何窗口**。
+
+### 10.2 鼠标盾（`shell/src/shield.rs`，0.7.27 复活但限定 Agent 窗）
+
+- **作用范围**：只锁 `task_space` 对应 Agent 窗的**页面内容区** —— 该窗 `content` 视图的 `bounds_in_screen()` 换算成物理屏幕像素（每次 `apply_control_ui()` 现算；控制 poller 把该窗物理矩形纳入变更键，移动/缩放/最大化/DPI 变化 ≤1 tick 跟随；窗口销毁/最小化即 disarm）。**底栏「接管 / 终止任务」、顶栏标签条/地址栏、主窗、其它应用一律不挡。**
+- **命中判定**（纯函数 `shield::blocks_point(pt, rect, owner, hit_root, hit_class)`，Linux 也可单测）：`pt` 在 rect 内 **且** `GetAncestor(WindowFromPoint(pt), GA_ROOT) == owner`（命中属于被锁 Agent 窗的顶层 HWND，主窗命中永不拦）**且** class ∈ `PAGE_CLASSES`（`Chrome_RenderWidgetHostHWND` / `Chrome_WidgetWin_1` / `Chrome_WidgetWin_0` / `Intermediate D3D Window`）。
+- **拦截范围**：左/右/中键 down/up/dblclick、横/纵滚轮、X 键 → 返回 1 丢弃；`WM_MOUSEMOVE` 放行（hint 跟随）。
+- **反馈（不静默）**：
+  1. 顶层可穿透提示气泡（`bubble::show_hint` / `hide_hint`，独立 `RmbAgentHint` 顶层 `WS_POPUP` + `WS_EX_TOOLWINDOW|NOACTIVATE|TOPMOST|TRANSPARENT|LAYERED`，`WM_NCHITTEST → HTTRANSPARENT`）跟随光标显示 `Agent 正在控制 · 点「接管」可自己操作`（主窗子气泡跨不了顶层窗，故新建独立弹窗；不是会吞整窗输入的 CEF Views overlay）；
+  2. 同时 Agent 底栏状态闪示 `Agent 正在控制 · 点「接管」解锁` 约 1.6 s（`note_shield_block` → `ControlState.shield_hint_until_ms`，同一波点击不续期）。
+  （0.7.33 未做「禁止光标」：CEF 页面每次移动会发 `WM_SETCURSOR` 覆盖 hook 里的 `SetCursor`，不可靠；改用 1+2。）
+- **日志**：`[rmb-shield] arm rect=(x,y,w,h) owner=0x…`（变化时限频）、`[rmb-shield] disarm`、`[rmb-shield] blocked at (x,y) msg=0x…`（≤1 次/秒）。调试口 `GET /control/dev/shield`（仅 `RMB_DEBUG_UI=1`）返回 `{ok, armed, rect, owner}`。
+- **即时切换**：`apply_control_ui()` 每次动作后调用（接管/终止/交还/handoff/resume/end/关窗/关空间），状态一变立即 arm/disarm。
+
+### 10.3 键盘锁（按 browser 归属）
+
+- `page_key_locked(browser_id) = agent_owns_input(snap) && space_of_browser(browser_id) == snap.task_space`；`RmbKeyboardHandler::on_pre_key_event` 用事件 `browser.identifier()` 判定，锁定时 `return 1`。
+- **主窗页面永远不吞**；地址栏 / 标签栏 / 底栏按钮是 CEF Views 控件，不受页面 keyboard handler 影响，锁定时照常可用（能点「接管」、Tab 焦点可走到底栏）。
+- 壳快捷键仍先处理：`Esc` 关总览、`Ctrl+F/H/J/P/N`、`Ctrl+Shift+T`、缩放 `Ctrl+=/-/0`、`F11`。**锁定时连 `F5` / `Ctrl+R` / `F12` / `Ctrl+Shift+I` 一起吞**（防止误刷新冲掉 Agent 正在填的表单）。
+
+### 10.4 接管状态矩阵（纯函数 `apply_primary_action(st, busy, now)`）
+
+| 当前 mode | 状态文字 / 主按钮 | 点主按钮后 |
+|---|---|---|
+| 1 Busy | Agent 正在控制 / 接管 | `taken_over=true` → mode 3「你正在控制｜交还给 Agent」；AI 调用拒 `user_takeover` |
+| 3 Taken | 你正在控制 / 交还给 Agent | `taken_over=false` → 回 mode 1（任务仍 active，租约刷新）；AI 可继续 |
+| 5 NeedsUser | 需要你处理 / 接管 | **`taken_over=true, needs_user=false` → mode 3「你正在控制」**；AI 调用拒 `user_takeover`（修 0.7.32 缺陷：曾清 needsUser 回到 Busy） |
+| 2 Stopped | 任务已终止 / 恢复 AI | 清 `stopped`，任务仍 active → 回 Busy 并刷新租约；无任务 → 清标题/租约 |
+| 4 Completed | 任务已完成 / 无主按钮 | 无操作 |
+
+- `POST /control/takeover` 与底栏「接管」共用 `apply_takeover(st, busy)`（`!stopped && (task_active || busy)` → `taken_over=true, needs_user=false`）。
+- `POST /control/task?op=resume` 仍清 `needs_user` 回 Busy（MCP 语义不变，用于恢复路径 A）。
+
+### 10.5 两条恢复路径（handoff → 继续）
+
+- **A. 用户直接操作后 AI 同标题 `start`**：Agent `browser_task action=handoff`（`needsUser=true`，页面**不锁**）→ 用户直接操作页面（扫码/填表/点选）→ 用户告诉 AI 好了 → AI `browser_task action=start`（同标题）→ 壳清 `needs_user` 回 Busy，原页面保留。`/control/task?op=resume` 等价于壳侧这条路径。
+- **B. 用户点底栏「接管」**：Agent `handoff` → 用户点底栏「接管」→ **mode 3「你正在控制」**（`takenOver=true, needsUser=false`）→ AI 的 `start`（以及其它工具）被拒 `user_takeover` → 用户点「交还给 Agent」→ 回 Busy → AI 才能继续（ego 口径：用户接管的控制权要用户自己交还）。
+
+### 10.6 绕过盾的入口（P1）
+
+- 锁定期间用户在 Agent 窗**地址栏回车导航 / 点后退、前进、刷新** → `agent_chrome_takeover(dw_id)` 视为用户接管：置 `taken_over`（mode 3），盾立刻解除，AI 调用拒 `user_takeover`（直到用户点「交还给 Agent」）。地址栏不会绕过盾让 Agent 盲跑。
+- Agent 窗只有一个标签 chip（`build_detached_chrome` 单标签条，无「+」/多标签切换），点它只把焦点还给页面视图，不构成绕过；右键菜单（页面内）被盾/键盘锁挡住。
+- 用户点 Agent 窗关闭按钮 / 主窗 ▦ Space 总览：允许（最终控制权在用户）；关 Agent 窗按既有逻辑清任务/解锁。
+- 多 Agent 窗（历史遗留）：只锁 `task_space` 对应的那个；无痕窗 / 普通用户空间不受影响。
+
+### 10.7 变更文件（0.7.33）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/shield.rs` | 去掉 `#![allow(dead_code)]` 与「kept for reference」注释；跨平台纯函数 `blocks_point` + `PAGE_CLASSES` / `HINT_TEXT`；Windows 实现改为「物理屏幕 rect + 归属顶层 HWND」的 `WH_MOUSE_LL` 钩子（`armed()` / `update(show, rect, owner)`）、限频日志、hint 跟随与 `note_shield_block` |
+| `shell/src/bubble.rs` | 顶层可穿透提示弹窗 `RmbAgentHint`（`show_hint` / `hide_hint` / `ensure_hint`，`state_for` 同时服务主窗子气泡与顶层 hint） |
+| `shell/src/main.rs` | `task_mode` / `agent_mode` / `control_mode` / `agent_owns_input` / `space_of_browser` / `page_key_locked` / `apply_takeover` / `apply_primary_action`；`ControlState.shield_hint_until_ms`、`ControlSnap.shield_hint`；`agent_shield_target`、`SHIELD_TARGET_HWND`、`shield_target_window_rect`、poller 变更键、`apply_control_ui` arm/disarm、`sync_agent_windows` hint 状态；`note_shield_block` + `RmbShieldBlockedTask`；`pill_primary_action` / `/control/takeover` 走纯函数；`agent_chrome_takeover` + `RmbAgentChromeTakeoverTask`（地址栏回车/后退/前进/刷新）；`on_pre_key_event` 按 `browser.identifier()` 判 `page_key_locked`；删除 `control_input_locked()` 与 `control_shield_rect()`；`GET /control/dev/shield`；3 条新单测 |
+| `tests/agent_input_lock.py`（新） | Windows 真机端到端：A 设防/rect 边界、B 锁定时点页面无效+日志、C 接管 +1 / 交还再锁、D 键盘锁（含焦点输入框）、E handoff 页面可点 + 接管进 mode 3 + `start` 被拒 `user_takeover` + 交还后成功、F 主窗不锁、G 移动窗口 rect 跟随、Z end 解防 |
+| `README.md` / `shell/README.md` / `docs/agent-invocation.md` / `docs/RMB浏览器-安装与使用.txt` / `skills/rmb-browser/SKILL.md` | 0.7.33 人机互斥口径同步 |

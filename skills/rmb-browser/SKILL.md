@@ -12,6 +12,11 @@ description: 用 RM浏览器（rmb-shell）打开网页、截图、视觉走查�
    - 然后 `browser_open` / `browser_snapshot` / `browser_screenshot` / `browser_act` 等照常使用。
    - 需要用户手动完成一步（扫码登录、短信验证等）时调用 `browser_task action=handoff`：空间卡片显示「需要你处理」、主窗 ▦ 出现红点、Agent 底栏写「需要你处理」；此后除同标题 `action=start` 外的工具调用与 `action=end` 都会被拒 `user_handoff`。用户处理完后用**同一个标题** `browser_task action=start` 恢复（复用原空间，页面还在）。
    - 结束时调用 `browser_task action=end`：默认关掉本任务开的标签并移除任务空间；要让用户接着看某几页，传 `keep: [下标…]`（下标看 `browser_tabs`，0 起）保留这些标签与空间。不要用 `browser_tabs close` 逐个关，也不要去动用户自己的空间。
+   - 0.7.33 起 AI 控制期间（Busy）Agent 任务窗的页面区对人上锁（点击/滚轮/页面键盘输入被吞，主窗和底栏/地址栏/标签栏不锁）：
+     用户点「接管」后所有工具返回 `user_takeover`，必须等用户点「交还给 Agent」才能继续，别绕过；
+     `browser_task action=handoff` 后页面**不锁**（用户可直接扫码/填表/点选）；用户此时点「接管」会进入「你正在控制」（`takenOver=true, needsUser=false`），
+     同标题 `start` 被拒 `user_takeover`；用户直接操作完页面后让你继续时，同标题 `start` 清 `needsUser` 回 Busy（两条恢复路径见 `docs/task-semantics.md` §10）。
+     锁定期间用户在 Agent 窗地址栏导航/后退/前进/刷新也算用户接管。
    - 每个工具结果都带 `state` 一行（如 `[space 2 "查天气" ready; tabs 1 active 0]`）：`user_control` = 用户已接手、`stopped` = 用户已终止、`finished` = 任务已结束。看到 `user_control` / `stopped` 就停下报告，不要绕过去重试（工具会返回 `user_takeover` / `task_stopped` 拒绝）。
    - 快照 `ref` 是**快照作用域**的：只对产出它的那次 `browser_snapshot` 有效，再拍快照或 `browser_eval` 之后旧 ref 全部作废；动作返回 `stale_ref` / `unknown_ref` 就重新 `browser_snapshot` 取新 ref，不要猜下标或沿用旧 ref。
 2. **没有 MCP 时用本目录脚本**：
