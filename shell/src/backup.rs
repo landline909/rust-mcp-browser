@@ -318,6 +318,21 @@ pub fn filename_now() -> String {
     filename_for(local_now())
 }
 
+/// Local timestamp `YYYYMMDD-HHMMSS` (profile backup folder / file names, 0.7.32).
+pub fn local_stamp() -> String {
+    let t = local_now();
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+/// Local `HH:MM` (default AI task Space name when no title is given, 0.7.32).
+pub fn local_hhmm() -> String {
+    let t = local_now();
+    format!("{:02}:{:02}", t.hour, t.minute)
+}
+
 /// Write `data` to `dir/filename` without overwriting: adds `-2`, `-3`, … before the extension.
 pub fn write_unique(dir: &Path, filename: &str, data: &[u8]) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建目录 {}：{e}", dir.display()))?;

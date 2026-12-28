@@ -300,6 +300,116 @@ fn save_spaces(ui: &UiHandles) {
     }
 }
 
+/// Write a one-off backup of `<profile>/spaces.json` before a startup migration touches it.
+/// Returns the backup path when the file existed and was copied.
+fn backup_spaces_json(profile_dir: &std::path::Path, stamp: &str) -> Option<PathBuf> {
+    let src = profile_dir.join("spaces.json");
+    let raw = std::fs::read(&src).ok()?;
+    let dst = profile_dir.join(format!("spaces.json.bak-{stamp}"));
+    std::fs::write(&dst, &raw).ok()?;
+    Some(dst)
+}
+
+fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for e in entries.flatten() {
+            total = total.saturating_add(dir_size_bytes(&e.path()));
+        }
+    }
+    total
+}
+
+/// Name of a legacy per-Space Chromium profile directory: `space-<digits>`.
+fn is_legacy_space_dir_name(name: &str) -> bool {
+    match name.strip_prefix("space-") {
+        Some(rest) => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
+fn legacy_space_dirs(profile_dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut legacy: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(profile_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !e.path().is_dir() {
+                continue;
+            }
+            if is_legacy_space_dir_name(&name) || name == "spaces" {
+                legacy.push(e.path());
+            }
+        }
+    }
+    legacy.sort();
+    legacy
+}
+
+#[derive(Default, Debug)]
+struct SpaceDirMigration {
+    moved: Vec<String>,
+    dirs: usize,
+    bytes: u64,
+    backup_dir: Option<PathBuf>,
+}
+
+/// 0.7.32: every Space now shares the profile's global CEF request context (one cookie jar).
+/// Legacy per-Space Chromium profiles (`<profile>/space-<id>`, plus any `<profile>/spaces/`
+/// directory) are moved aside into `<profile>/spaces.bak-<stamp>/` instead of deleted, so the
+/// user's main profile (cookies, logins, bookmarks) is never touched and the owner can clean
+/// the backup up manually after verifying the upgrade.
+fn migrate_space_dirs(profile_dir: &std::path::Path, stamp: &str) -> SpaceDirMigration {
+    let mut report = SpaceDirMigration::default();
+    let legacy = legacy_space_dirs(profile_dir);
+    if legacy.is_empty() {
+        return report;
+    }
+    let backup_dir = profile_dir.join(format!("spaces.bak-{stamp}"));
+    if std::fs::create_dir_all(&backup_dir).is_err() {
+        rmb_log!(
+            "[rmb-migrate] could not create {}; legacy Space dirs left in place",
+            backup_dir.display()
+        );
+        return report;
+    }
+    for dir in legacy {
+        let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let bytes = dir_size_bytes(&dir);
+        let dst = backup_dir.join(&name);
+        if std::fs::rename(&dir, &dst).is_ok() {
+            report.moved.push(name);
+            report.dirs += 1;
+            report.bytes = report.bytes.saturating_add(bytes);
+        } else {
+            rmb_log!(
+                "[rmb-migrate] failed to move {} -> {}",
+                dir.display(),
+                dst.display()
+            );
+        }
+    }
+    report.backup_dir = Some(backup_dir);
+    rmb_log!(
+        "[rmb-migrate] moved {} legacy Space dir(s), {} MB -> {}",
+        report.dirs,
+        report.bytes / (1024 * 1024),
+        report
+            .backup_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    );
+    report
+}
+
 struct UiHandles {
     /// Space overview button at the right of the tab bar (ego's grid glyph), tinted on hover.
     space_button: LabelButton,
@@ -8553,12 +8663,6 @@ wrap_button_delegate! {
     }
 }
 
-/// CEF only accepts a per-context cache path that is a *direct child* of the root cache path,
-/// and treats each one as a separate Chromium profile (own cookies, storage and cache).
-fn space_cache_dir(profile_dir: &std::path::Path, space_id: u64) -> PathBuf {
-    profile_dir.join(format!("space-{space_id}"))
-}
-
 /// CEF compares the cache path against the root cache path component-wise, so separators must
 /// match the ones CEF uses (backslashes on Windows) no matter how the user wrote the data dir.
 fn normalized_dir(p: &std::path::Path) -> String {
@@ -8580,22 +8684,6 @@ fn grant_loopback_network(ctx: &RequestContext) {
     for ty in [ContentSettingTypes::LOOPBACK_NETWORK] {
         ctx.set_content_setting(Some(&empty), Some(&empty), ty, ContentSettingValues::ALLOW);
     }
-}
-
-fn create_space_context(profile_dir: &std::path::Path, space_id: u64) -> Option<RequestContext> {
-    let dir = space_cache_dir(profile_dir, space_id);
-    let dir_str = normalized_dir(&dir);
-    let settings = RequestContextSettings {
-        cache_path: CefString::from(dir_str.as_str()),
-        persist_session_cookies: 1,
-        ..Default::default()
-    };
-    let ctx = request_context_create_context(Some(&settings), None);
-    if let Some(c) = &ctx {
-        grant_loopback_network(c);
-    }
-    dbg_ui!("[rmb-space] request context for space {space_id} at {dir_str}: {}", ctx.is_some());
-    ctx
 }
 
 /// In-memory request context for incognito tabs: empty cache path => cookies, localStorage and
@@ -10792,7 +10880,6 @@ fn add_space_now_named(name: String, color: u32) {
         };
         ui.next_space_id += 1;
         let id = ui.next_space_id;
-        let context = create_space_context(&ui.profile_dir, id);
         dbg_ui!("[rmb-space] add space id={id} name={name} color={color:08x}");
         ui.spaces.push(SpaceState {
             id,
@@ -10802,7 +10889,7 @@ fn add_space_now_named(name: String, color: u32) {
             color,
             tabs: Vec::new(),
             active_id: None,
-            context,
+            context: None,
             incognito: false,
             incognito_ctx: None,
         });
@@ -10840,7 +10927,6 @@ fn create_ai_space_now(name: &str) -> Option<(u64, String)> {
         ui.next_space_id += 1;
         let id = ui.next_space_id;
         let color = SPACE_COLORS[ui.spaces.len() % SPACE_COLORS.len()].0;
-        let context = create_space_context(&ui.profile_dir, id);
         dbg_ui!("[rmb-space] ai task space created id={id} name={title} (dedicated agent window)");
         ui.spaces.push(SpaceState {
             id,
@@ -10850,7 +10936,7 @@ fn create_ai_space_now(name: &str) -> Option<(u64, String)> {
             color,
             tabs: Vec::new(),
             active_id: None,
-            context,
+            context: None,
             incognito: false,
             incognito_ctx: None,
         });
@@ -14763,6 +14849,23 @@ wrap_browser_process_handler! {
                 *cell.borrow_mut() = settings::load(&profile_dir);
             });
 
+            // 0.7.32: normal Spaces share CEF's global request context (one cookie jar for the
+            // whole profile); allow loopback access for it too (WeChat quick login etc.).
+            if let Some(global_ctx) = request_context_get_global_context() {
+                grant_loopback_network(&global_ctx);
+            }
+            // 0.7.32 startup migration: legacy per-Space Chromium profiles are moved aside
+            // into spaces.bak-<stamp>/ (never deleted); spaces.json is backed up first.
+            {
+                let stamp = backup::local_stamp();
+                if !legacy_space_dirs(&profile_dir).is_empty() {
+                    if let Some(bak) = backup_spaces_json(&profile_dir, &stamp) {
+                        rmb_log!("[rmb-migrate] backed up spaces.json -> {}", bak.display());
+                    }
+                    let _ = migrate_space_dirs(&profile_dir, &stamp);
+                }
+            }
+
             // --- tab-bar controls (ego layout) ---
             // Left: [mode ▾] tabs… [+]   Right: [tab ▾][drag][藏][▦][—][□][×]
             let mut mode_delegate = RmbModeButton::new();
@@ -15060,7 +15163,6 @@ wrap_browser_process_handler! {
                 if origin == "agent" && ownership == "agent" {
                     continue;
                 }
-                let context = create_space_context(&profile_dir, s.id);
                 spaces.push(SpaceState {
                     id: s.id,
                     name: s.name.clone(),
@@ -15069,7 +15171,7 @@ wrap_browser_process_handler! {
                     color: s.color,
                     tabs: Vec::new(),
                     active_id: None,
-                    context,
+                    context: None,
                     incognito: false,
                     incognito_ctx: None,
                 });
@@ -15083,7 +15185,7 @@ wrap_browser_process_handler! {
                     color: SPACE_COLORS[0].0,
                     tabs: Vec::new(),
                     active_id: None,
-                    context: create_space_context(&profile_dir, 1),
+                    context: None,
                     incognito: false,
                     incognito_ctx: None,
                 });
