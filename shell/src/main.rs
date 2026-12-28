@@ -1957,6 +1957,20 @@ fn page_key_locked(browser_id: i32) -> bool {
     space_of_browser(browser_id) == Some(snap.task_space)
 }
 
+/// 0.7.36: true when an Agent task window's chrome text field (its address bar) has focus.
+/// Called from the `WH_KEYBOARD_LL` hook on the UI thread: it lets keys through so the
+/// chrome keeps its IME, while keystrokes aimed at the locked page are swallowed before the
+/// IME (TSF) can commit them as text into the page.
+pub(crate) fn agent_chrome_text_focused() -> bool {
+    DETACHED.with(|cell| match cell.try_borrow() {
+        Ok(dw) => dw
+            .iter()
+            .filter(|d| d.agent_space.is_some())
+            .any(|d| View::from(&d.address).has_focus() != 0),
+        Err(_) => false,
+    })
+}
+
 /// 接管 transition shared by the bottom-bar button (mode 1 / mode 5) and
 /// `POST /control/takeover`: an in-flight task becomes user-controlled (mode 3) and the AI
 /// is refused `user_takeover` until the user clicks 「交还给 Agent」.

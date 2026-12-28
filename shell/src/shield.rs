@@ -63,6 +63,28 @@ pub fn blocks_point(
     PAGE_CLASSES.contains(&hit_class)
 }
 
+/// 0.7.36: keyboard shield decision for keys aimed at the locked Agent window's page.
+///
+/// While the AI owns the Agent page the renderer must not receive keystrokes — but with an
+/// input method active (Windows TSF: Chinese IME / `VK_PROCESSKEY` 0xE5) the IME turns the raw
+/// keystrokes into committed text **before** any window procedure or CEF key handler sees
+/// them, so a CEF-level lock cannot stop it (measured: locked typing leaked `abc` → `abcxyz`).
+/// Swallowing the key in the `WH_KEYBOARD_LL` hook stops it before the IME gets it.
+///
+/// Never swallowed: modifier keys themselves, Esc, F1–F24, and any key held with Ctrl or Alt
+/// (shell shortcuts such as Ctrl+F/H/J/P/N, Ctrl+Shift+T, zoom, F11, Alt+F4 keep working, and
+/// the CEF key handler still decides what happens to them on the locked page). `ctrl_or_alt`
+/// is true when either modifier is down; `vk` is the virtual-key code.
+pub fn key_swallowed_on_locked_page(vk: u32, ctrl_or_alt: bool) -> bool {
+    // modifiers, Esc, F1..F24 and Ctrl/Alt combos pass through to the CEF key handler
+    let passthrough = ctrl_or_alt
+        || matches!(
+            vk,
+            0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0x1B | 0x70..=0x87
+        );
+    !passthrough
+}
+
 #[cfg(not(windows))]
 pub fn update(_show: bool, _rect: Option<(i32, i32, i32, i32)>, _owner: Option<isize>) {}
 
@@ -78,10 +100,17 @@ mod win {
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetAncestor, GetClassNameW, SetWindowsHookExW, UnhookWindowsHookEx,
-        WindowFromPoint, GA_ROOT, MSLLHOOKSTRUCT, WH_MOUSE_LL,
+        CallNextHookEx, GetAncestor, GetClassNameW, GetForegroundWindow, SetWindowsHookExW,
+        UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
+        WH_KEYBOARD_LL, WH_MOUSE_LL,
     };
+
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
 
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -105,6 +134,7 @@ mod win {
 
     struct Shield {
         hook: isize,
+        kbd_hook: isize,
         visible: bool,
         /// Physical-pixel screen rect of the locked Agent window's page content area.
         rect: (i32, i32, i32, i32),
@@ -136,6 +166,7 @@ mod win {
             let mut guard = SHIELD.lock().unwrap();
             let s = guard.get_or_insert_with(|| Shield {
                 hook: 0,
+                kbd_hook: 0,
                 visible: false,
                 rect: (0, 0, 0, 0),
                 owner: 0,
@@ -166,6 +197,20 @@ mod win {
                         crate::rmb_log!("[rmb-shield] SetWindowsHookExW(WH_MOUSE_LL) failed");
                     }
                 }
+                if s.kbd_hook == 0 {
+                    let h = unsafe {
+                        SetWindowsHookExW(
+                            WH_KEYBOARD_LL,
+                            Some(keyboard_hook),
+                            GetModuleHandleW(std::ptr::null()),
+                            0,
+                        )
+                    };
+                    s.kbd_hook = h as isize;
+                    if s.kbd_hook == 0 {
+                        crate::rmb_log!("[rmb-shield] SetWindowsHookExW(WH_KEYBOARD_LL) failed");
+                    }
+                }
                 if !was_visible || owner_changed || (moved && now.saturating_sub(s.last_log_ms) >= 500) {
                     s.last_log_ms = now;
                     crate::rmb_log!("[rmb-shield] arm rect=({x},{y},{w},{h}) owner=0x{owner:x}");
@@ -181,6 +226,12 @@ mod win {
                         UnhookWindowsHookEx(s.hook as _);
                     }
                     s.hook = 0;
+                }
+                if s.kbd_hook != 0 {
+                    unsafe {
+                        UnhookWindowsHookEx(s.kbd_hook as _);
+                    }
+                    s.kbd_hook = 0;
                 }
                 if was {
                     crate::rmb_log!("[rmb-shield] disarm");
@@ -323,7 +374,103 @@ mod win {
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
+
+    /// 0.7.36: `WH_KEYBOARD_LL` — swallow keystrokes aimed at the locked Agent page before the
+    /// IME (TSF) can turn them into text. Passes everything that is not aimed at the locked
+    /// window, and everything typed into the Agent window's address bar (`View::has_focus`),
+    /// so the chrome keeps its IME while the page is locked.
+    unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code < 0 || lparam == 0 {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+        let msg = wparam as u32;
+        if !matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+        let (visible, owner) = {
+            let guard = SHIELD.lock().unwrap();
+            match guard.as_ref() {
+                Some(s) if s.visible && s.kbd_hook != 0 => (true, s.owner),
+                _ => (false, 0),
+            }
+        };
+        if !visible || owner == 0 {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() || fg as isize != owner {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+        // The address bar (or another CEF Views text field in that window) has focus: let the
+        // keys through so the chrome keeps its IME.
+        if crate::agent_chrome_text_focused() {
+            // Keys typed into the Agent window's chrome (address bar) while its page is locked:
+            // pass them through, and say so (rate-limited) so the真机 log shows the red line
+            // "地址栏照常可用" is honoured.
+            let now = now_ms();
+            let vk = (*(lparam as *const KBDLLHOOKSTRUCT)).vkCode;
+            let log = {
+                let mut guard = SHIELD.lock().unwrap();
+                match guard.as_mut() {
+                    Some(s) if now.saturating_sub(s.last_log_ms) >= BLOCK_LOG_MS => {
+                        s.last_log_ms = now;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if log {
+                crate::rmb_log!("[rmb-shield] key passed to chrome focus vk=0x{vk:02x} msg=0x{msg:04x}");
+            }
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+        let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+        let vk = info.vkCode;
+        let ctrl_or_alt = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
+        if !key_swallowed_on_locked_page(vk, ctrl_or_alt) {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+        let now = now_ms();
+        let log = {
+            let mut guard = SHIELD.lock().unwrap();
+            match guard.as_mut() {
+                Some(s) if now.saturating_sub(s.last_log_ms) >= BLOCK_LOG_MS => {
+                    s.last_log_ms = now;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if log {
+            crate::rmb_log!("[rmb-shield] key blocked at locked page vk=0x{vk:02x} msg=0x{msg:04x}");
+            // Never a silent swallow: flash the hint on the Agent window's pill (≤ once a
+            // second, so key repeat cannot flood the UI task queue).
+            crate::note_shield_block();
+        }
+        // Swallow before the message is posted: no WM_KEYDOWN / WM_CHAR / IME composition.
+        1
+    }
 }
 
 #[cfg(windows)]
 pub use win::{armed, update};
+
+#[cfg(test)]
+mod tests {
+    use super::key_swallowed_on_locked_page;
+
+    #[test]
+    fn keyboard_shield_swallows_text_keys_but_keeps_shortcuts_and_modifiers() {
+        // printable keys, space, enter, backspace, tab, arrows, numpad: swallowed
+        for vk in [0x41, 0x5A, 0x30, 0x20, 0x0D, 0x08, 0x09, 0x25, 0x28, 0x60, 0xE5] {
+            assert!(key_swallowed_on_locked_page(vk, false), "vk=0x{vk:02x}");
+            // Ctrl/Alt combos pass to the CEF key handler (shortcuts first, then the lock)
+            assert!(!key_swallowed_on_locked_page(vk, true), "vk=0x{vk:02x} with ctrl/alt");
+        }
+        // modifiers themselves, Esc and F1..F24 always pass
+        for vk in [0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA4, 0x1B, 0x70, 0x7A, 0x87] {
+            assert!(!key_swallowed_on_locked_page(vk, false), "vk=0x{vk:02x}");
+        }
+    }
+}

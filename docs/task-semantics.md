@@ -590,3 +590,16 @@ python tests/task_semantics.py \
 | `tests/task_space_isolation.py` | marker 文件、404 body 断言、`window.open` 表达式返回字符串；移除已不用的 `urllib.error` 导入 |
 | `README.md` / `shell/README.md` / `docs/RMB浏览器-安装与使用.txt` / `skills/rmb-browser/SKILL.md` | 0.7.36 口径同步（输入锁含字符输入 / IME / 粘贴） |
 | `Cargo.toml` / `Cargo.lock` / `shell/Cargo.toml` / `shell/Cargo.lock` / `shell/rmb.rc` | 0.7.35 → 0.7.36 |
+
+### 13.7 Windows 真机补正（0.7.36-fix）：输入法（TSF）路径漏字符 → 第三层 `WH_KEYBOARD_LL`
+
+13.2 的两层在 Windows 真机上只拦住了「无输入法」的按键。实测（150% DPI，输入框有焦点、系统中文输入法激活）：
+
+- 锁定下输入 `abc`（页面页签获焦、无文本输入框）：`RmbKeyboardHandler` 拿到 `RAWKEYDOWN vk=0x41..0x43` 返回 1 → 页面 `K`/`V` 都不变（13.2 两层有效）。
+- 输入框获焦后再锁定输入 `xyz`：CEF 各回调只收到 `RAWKEYDOWN vk=0xE5`（`VK_PROCESSKEY`），没有 `WM_CHAR`、`WM_IME_*`；Agent 顶层窗只收到 `WM_KEYUP`（keydown 没到窗口过程），`input.value` 仍然多出 `xyz`。
+- 结论：Windows TSF（中文输入法）在浏览器进程里就把按键直接提交成文本送进渲染器（`ImeCommitText` / `TextInputClient::InsertText` 路径），**既不经过 CEF 的键盘回调，也不经过任何窗口消息**，所以 CEF 层与子类化都够不到。
+- 试过且无效（不要再走）：① `RmbInputHandler` 对 `RAWKEYDOWN` 也返回 1（文本已由 TSF 提交）；② `ImmAssociateContextEx(hwnd, NULL, 0)`（TSF 不看 IMM 上下文）。不可取：线程级 `ITfThreadMgr::Deactivate`（会连带主窗/地址栏中文输入一起坏）；锁定时 `blur` 焦点或把 views 焦点移出页面（会破坏 AI 自己的 CDP 输入与 `document.hasFocus()`）。
+
+**第三层（`shell/src/shield.rs` 的 `WH_KEYBOARD_LL`）**：与鼠标盾同一处布防/撤防（`shield::update`，UI 线程）。布防期间、前台窗口就是被锁的 Agent 顶层窗、且 Agent 窗的 CEF 文本控件（地址栏）**没有**焦点（`main.rs::agent_chrome_text_focused()` → `View::from(&dw.address).has_focus()`）时：在消息投递前吞掉按键（`key_swallowed_on_locked_page(vk, ctrl_or_alt)`），输入法根本收不到，也就不会提交文本。放行规则：修饰键本身、`Esc`、`F1–F24`、任何带 Ctrl/Alt 的组合键（壳快捷键照旧先处理，再由 CEF 键盘锁决定页面是否接收）；其余按键（字母/数字/空格/回车/退格/Tab/方向/小键盘/`VK_PROCESSKEY` 等）一律吞掉。**地址栏有焦点时全部放行**——锁定期间在 Agent 窗地址栏打字（含中文输入法）照常。
+
+日志（节流 1 秒/条）：`[rmb-shield] key blocked at locked page vk=0x.. msg=0x..`、`[rmb-shield] key passed to chrome focus vk=0x.. msg=0x..`；被吞按键同时闪一次胶囊提示（复用 `note_shield_block`）。单测 `keyboard_shield_swallows_text_keys_but_keeps_shortcuts_and_modifiers`（`shield.rs` 内 1 条）。`tests/agent_input_lock.py` 新增 **[D2]**：锁定期间点 Agent 窗地址栏打字必须放行（日志出现 `key passed to chrome focus`，找不到地址栏或按键被吞即失败）；`[D]` 要求 `K` 与 `V` 都不变。Windows 真机：`AGENT INPUT LOCK OK`（A–G、D2、Z 全过），shell `cargo test` 104 passed。

@@ -449,6 +449,28 @@ def main() -> int:
         assert st_b[1] == 3 and st_b[2] == "abc", f"locked typing leaked into the page: {st_b}"
         print("[D] keyboard lock ok: locked keys dropped, unlocked typing fills the input, re-locked keys dropped")
 
+        # ---- D2. the Agent window's address bar keeps its keys while the page is locked ----
+        # (0.7.36 IME fix: the WH_KEYBOARD_LL shield swallows page-targeted keys before the
+        # IME can commit them, but must let the chrome through — address bar typing / IME
+        # keeps working while the page is locked.)
+        hwnd = agent_hwnd()
+        rc = window_rect(hwnd)
+        s = scale_of(hwnd)
+        address_bar = None
+        for (xd, yd) in [(300, 72), (300, 66), (300, 78), (400, 72), (240, 72), (500, 72)]:
+            focus_window(hwnd)
+            click(rc.left + int(xd * s), rc.top + int(yd * s))
+            time.sleep(0.4)
+            type_text("a")
+            time.sleep(0.35)
+            if "[rmb-shield] key passed to chrome focus vk=0x41" in log_text():
+                address_bar = (xd, yd)
+                break
+        assert address_bar, "address bar keys were swallowed (or the address bar was not found)"
+        click_agent_tab_chip()
+        time.sleep(0.3)
+        print("[D2] address bar keeps keys while the page is locked at", address_bar)
+
         # ---- E. handoff (mode 5): page clickable, 接管 is a real takeover ----
         h = mcp.tool_ok("browser_task", {"action": "handoff"})
         assert h.get("needsUser") is True, h

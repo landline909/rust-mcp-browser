@@ -259,7 +259,11 @@ def main() -> int:
             {"expression": f"(() => {{ window.open('{popup_url}', '_blank'); return 'opened'; }})()"},
         )
         tabs = wait_until(
-            lambda: (lambda r: r if len(r.get("tabs", [])) >= 2 else None)(
+            # Wait for the popup tab to be registered *and* have loaded its title: the tab can
+            # appear as "New Tab" with an empty url for a moment before the popup's document
+            # commits (observed flake on a slow cold start).
+            lambda: (lambda r: r if len(r.get("tabs", [])) >= 2
+                     and any("POPUP" in (t.get("title") or "") for t in r.get("tabs", [])) else None)(
                 ctl_request(CTL_PORT, "GET", f"/control/tabs?space={sid}")
             ),
             15,
