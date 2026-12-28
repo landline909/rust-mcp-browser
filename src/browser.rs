@@ -91,8 +91,8 @@ static ACTIVE_CONTROL_PORT: AtomicU16 = AtomicU16::new(0);
 /// the user's own tabs, and the user can watch / take over in the normal browser window.
 static AI_SPACE_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Title of the current AI task (also the Space name). Empty = use RMB_TASK_TITLE or the
-/// default "Agent 任务".
+/// Title of the current AI task (also the Space name). Empty = use RMB_TASK_TITLE, the
+/// shell's taskTitle, or the timestamped default (never "Agent 任务", 0.7.32).
 static AI_TASK_TITLE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// True after `browser_task action=end` finished the current task (until the next `start`).
@@ -420,7 +420,7 @@ fn tab_urls_match(a: &str, b: &str) -> bool {
 
 /// Create a new AI task Space (ego-style TaskSpace) in the attached rmb-shell through
 /// `POST /control/space?op=new&title=...` and remember it as the destination for all following
-/// tabs of this task. `title` None = the current task title / RMB_TASK_TITLE / "Agent 任务".
+/// tabs of this task. `title` None = the current task title / RMB_TASK_TITLE / shell taskTitle.
 pub fn new_ai_space(title: Option<&str>) -> Option<(u64, String)> {
     let port = control_port()?;
     let explicit = title

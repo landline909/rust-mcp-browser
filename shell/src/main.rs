@@ -1768,7 +1768,7 @@ struct ControlState {
     /// User pressed 「终止任务」: every AI call is refused until 「恢复 AI」.
     stopped: bool,
     tool: String,
-    /// Title shown on the task bar (empty = default "Agent 任务").
+    /// Title shown on the task bar (empty = no title).
     task_title: String,
     pointer: Option<PointerMark>,
     pointer_seq: u64,
@@ -2187,7 +2187,7 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             }
         }
         // AI task Space management (ego-style TaskSpace): `op=new` creates a fresh Space
-        // named `title` (default "Agent 任务") for the AI task and switches to it; `op=rename`
+        // named `title` (empty -> "AI 任务 HH:MM") for the AI task and switches to it; `op=rename`
         // renames the Space `id`; `op=use` switches to `id`; `op=close` removes the Space `id`
         // after closing its tabs (finish; never the last Space). Answers with {ok, id, name}
         // or {ok, id, closed}.

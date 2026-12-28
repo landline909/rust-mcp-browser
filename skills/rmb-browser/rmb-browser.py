@@ -4,7 +4,7 @@
 Wraps rmb-shell's loopback control port (POST /control/open, /control/space) and CDP port.
 Like ego-browser, the agent works in a visible window inside its own task Space: `ensure`
 reuses the agent instance started by this CLI (recorded in the state file) or launches a
-visible one and creates a fresh Space named after the task (default "Agent 任务"); `open`
+visible one and creates a fresh Space named after the task (default: RMB_TASK_TITLE, else AI 任务 <date time>); `open`
 opens a URL as a tab in that Space. There is no hidden mode. It never auto-attaches to the
 user's own 9222 instance; pass RMB_CDP_PROBE_PORTS / --cdp-port only when you mean to reuse
 another rmb-shell.
@@ -393,7 +393,7 @@ def wait_ready(proc, cdp_port, control_port):
 
 def create_task_space(control_port, title=None):
     """Create a fresh Space for this AI task (ego-style TaskSpace) and make it active."""
-    name = (title or os.environ.get("RMB_TASK_TITLE", "") or "Agent 任务").strip() or "Agent 任务"
+    name = (title or os.environ.get("RMB_TASK_TITLE", "")).strip()
     q = urllib.parse.quote(name, safe="")
     status, body = http_json(
         "http://127.0.0.1:%d/control/space?op=new&title=%s" % (control_port, q),
@@ -699,7 +699,7 @@ def build_parser():
             "Unified CLI for agents/scripts to drive RMBrowser (rmb-shell) in a visible "
             "window, ego-style: `ensure` reuses the agent instance recorded in its state file "
             "(or a port given via RMB_CDP_PROBE_PORTS / --cdp-port) or starts a visible one "
-            "and creates a task Space (default name \"Agent 任务\", override with --title or "
+            "and creates a task Space (default name from RMB_TASK_TITLE or AI 任务 <date time>, override with --title or "
             "RMB_TASK_TITLE); `open` opens a URL as a tab inside that Space over the loopback "
             "control port. There is no hidden mode. It never auto-attaches to the user's own "
             "9222 instance."
@@ -724,7 +724,7 @@ def build_parser():
         "ensure",
         help="reuse the agent instance or start a visible one (creates a task Space)",
     )
-    p_ensure.add_argument("--title", help="task Space name when launching (default Agent 任务)")
+    p_ensure.add_argument("--title", help="task Space name when launching (default RMB_TASK_TITLE / AI 任务 <date time>)")
     p_ensure.add_argument("--exe", metavar="PATH", help="path to rmb-shell(.exe)")
     p_ensure.add_argument(
         "--cdp-port", type=int, metavar="N", help="use CDP port N (control port is N+1)"
@@ -734,7 +734,7 @@ def build_parser():
 
     p_open = sub.add_parser("open", help="ensure an instance and open URL in its task Space")
     p_open.add_argument("url", help="URL to open (missing scheme defaults to https://)")
-    p_open.add_argument("--title", help="task Space name when launching (default Agent 任务)")
+    p_open.add_argument("--title", help="task Space name when launching (default RMB_TASK_TITLE / AI 任务 <date time>)")
     p_open.add_argument(
         "--new-window",
         action="store_true",
