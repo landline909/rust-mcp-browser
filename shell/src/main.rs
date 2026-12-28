@@ -17,6 +17,7 @@
 // `not(test)` keeps the unit-test harness attached to the console so `cargo test` can print.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod aura;
 mod backup;
 mod backup_ui;
 mod bookmarks;
@@ -67,13 +68,16 @@ use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, SetW
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetCursorPos,
-    GetWindowPlacement, GetWindowRect, IsZoomed, MessageBoxW, SetWindowLongPtrW, SetWindowPos,
+    GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, MessageBoxW,
+    SetWindowLongPtrW, SetWindowPos,
     ShowWindow,
     GWL_EXSTYLE, HWND_TOPMOST, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
     MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPLACEMENT,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
+#[cfg(windows)]
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
 fn debug_ui() -> bool {
     std::env::var_os("RMB_DEBUG_UI").is_some()
@@ -1172,24 +1176,18 @@ struct ExtraWindow {
     _view: BrowserView,
 }
 
-/// Native (CEF Views) chrome of one Agent task window: tab strip on top, the page in the
-/// middle, and a persistent ownership bar at the bottom (接管 / 交还给 Agent / 终止任务).
-/// The bar lives as long as the task Space (not just while an MCP call is in flight).
+/// Native (CEF Views) chrome of one Agent task window: tab strip on top and the page below,
+/// filling the whole window (0.7.34: the bottom ownership bar is the native Win32 pill again,
+/// `pill.rs`, floating over the page — no CEF Views strip any more).
 struct AgentWindowUi {
     space_id: u64,
     window: Option<Window>,
     root: Panel,
     content: Panel,
     content_layout: BoxLayout,
-    bar: Panel,
-    status_label: LabelButton,
-    primary_button: LabelButton,
-    stop_button: LabelButton,
     shown_tab: Option<u64>,
     /// Last window title written (the Space name), to avoid redundant Win32 title updates.
     shown_title: String,
-    /// Last applied (mode, primary text, status text, visible) to skip redundant view work.
-    synced: Option<(u8, String, String, bool)>,
 }
 
 fn settings_now() -> settings::Settings {
@@ -2175,6 +2173,28 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             };
             ("200 OK", body)
         }
+        // Debug-only: window aura state (0.7.34) — placed rect in physical screen px, the
+        // animated flag, loop period, current frame and the generated alpha-map size, for
+        // the isolated desktop probe.
+        ("GET", "/control/dev/aura") if debug_ui() => {
+            #[cfg(windows)]
+            let body = match aura::debug_state() {
+                Some((x, y, w, h, visible, period_ms, frame, gen_w, gen_h)) => serde_json::json!({
+                    "ok": true,
+                    "visible": visible,
+                    "rect": [x, y, w, h],
+                    "animated": period_ms > 0,
+                    "periodMs": period_ms,
+                    "frame": frame,
+                    "gen": [gen_w, gen_h],
+                })
+                .to_string(),
+                None => "{\"ok\":true,\"visible\":false}".to_string(),
+            };
+            #[cfg(not(windows))]
+            let body = "{\"ok\":true,\"visible\":false}".to_string();
+            ("200 OK", body)
+        }
         // Read-only: the tabs owned by one Space (`space` omitted/0 = the active Space).
         // The MCP server uses this as the ownership whitelist for CDP page targets: CDP has
         // no Space concept, so a global `Target.getTargets` diff would also pick up the
@@ -2253,7 +2273,11 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
                                 seq: st.pointer_seq,
                                 x,
                                 y,
-                                label: if label.is_empty() { "Working".to_string() } else { label },
+                                label: if label.is_empty() {
+                                    "正在浏览网页".to_string()
+                                } else {
+                                    label
+                                },
                             };
                             st.pointer = Some(m.clone());
                             Some(m)
@@ -2915,100 +2939,79 @@ wrap_task! {
 // main window and its active Space are never switched, covered or mouse-locked by the AI;
 // closing the Agent window (or finishing the task) releases its Space cleanly.
 
-const AGENT_BAR_BG: u32 = 0xFF1F232B;
-const AGENT_BUTTON_BG: u32 = 0xFF3A4150;
-const AGENT_BUTTON_STOP_BG: u32 = 0xFF4A2A30;
-const AGENT_TEXT: u32 = 0xFFF3F5F8;
-const AGENT_TEXT_BUSY: u32 = 0xFF8AB4F8;
-const AGENT_TEXT_TAKEN: u32 = 0xFFA0A8B2;
-const AGENT_TEXT_STOPPED: u32 = 0xFFF28B82;
-const AGENT_TEXT_DONE: u32 = 0xFF81C995;
-const AGENT_TEXT_NEEDS: u32 = 0xFFFDD663;
-/// 0.7.33: bottom-bar status flashed for ~1.6 s after the mouse shield swallowed a click on
-/// the locked page (kept short enough to fit the 260 DIP status label).
-const SHIELD_STATUS_HINT: &str = "Agent 正在控制 · 点「接管」解锁";
+/// 0.7.33: how long the blocked-click hint replaces the Busy status line (~1.6 s) after the
+/// mouse shield swallowed a click on the locked page.
 const SHIELD_HINT_MS: u64 = 1600;
 
-fn agent_label_colors(button: &LabelButton, normal: u32, hover: u32, pressed: u32) {
-    for (state, color) in [
-        (ButtonState::NORMAL, normal),
-        (ButtonState::HOVERED, hover),
-        (ButtonState::PRESSED, pressed),
-    ] {
-        button.set_text_color(state, color);
-    }
-}
-
-wrap_button_delegate! {
-    struct RmbAgentPrimaryButton {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 112, height: 30 }
-        }
-        fn on_theme_changed(&self, _view: Option<&mut View>) {
-            post_agent_restyle();
-        }
-    }
-    impl ButtonDelegate {
-        fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            post_agent_action(0);
-        }
-    }
-}
-
-wrap_button_delegate! {
-    struct RmbAgentStopButton {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 92, height: 30 }
-        }
-        fn on_theme_changed(&self, _view: Option<&mut View>) {
-            post_agent_restyle();
-        }
-    }
-    impl ButtonDelegate {
-        fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            post_agent_action(1);
-        }
-    }
-}
-
-wrap_button_delegate! {
-    struct RmbAgentStatusLabel {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 260, height: 30 }
-        }
-        fn on_theme_changed(&self, _view: Option<&mut View>) {
-            post_agent_restyle();
-        }
-    }
-    impl ButtonDelegate {}
-}
-
-wrap_task! {
-    struct RmbAgentActionTask {
-        which: u8,
-    }
-    impl Task {
-        fn execute(&self) {
-            match self.which {
-                0 => pill_primary_action(),
-                _ => pill_stop_action(),
+/// 0.7.34: what the Agent window's native pill task bar shows for a control snapshot
+/// (pure; unit-tested on every platform). Returns `(visible, mode, title, status)`:
+///
+/// | state             | mode      | status            | buttons                          |
+/// |-------------------|-----------|-------------------|----------------------------------|
+/// | no task / idle    | —         | —                 | hidden                           |
+/// | 1 Busy            | Busy      | Agent 正在控制    | [接管][终止任务]                 |
+/// | 3 Taken           | Taken     | 你正在控制        | [交还给 Agent][终止任务]         |
+/// | 2 Stopped         | Stopped   | 任务已终止        | [恢复 AI][结束任务]              |
+/// | 4 Completed       | Completed | 任务已完成        | (none, brief flash)              |
+/// | 5 NeedsUser       | NeedsUser | 需要你处理        | [接管][终止任务]                 |
+///
+/// An empty task title falls back to `pill::TITLE_BUSY`; while the 0.7.33 blocked-click hint
+/// is up (`shield_hint`) the Busy status line shows that hint instead (the pill reserves its
+/// width, so the bar does not jump).
+fn agent_pill_view(snap: &ControlSnap) -> (bool, pill::PillMode, String, String) {
+    let mode = agent_mode(snap);
+    let active = snap.task_active
+        || snap.busy
+        || snap.stopped
+        || snap.taken_over
+        || snap.needs_user
+        || snap.completed;
+    let visible = active && snap.task_space != 0;
+    let title = if snap.title.trim().is_empty() {
+        pill::TITLE_BUSY.to_string()
+    } else {
+        snap.title.clone()
+    };
+    let pmode = match mode {
+        2 => pill::PillMode::Stopped,
+        3 => pill::PillMode::Taken,
+        4 => pill::PillMode::Completed,
+        5 => pill::PillMode::NeedsUser,
+        _ => pill::PillMode::Busy,
+    };
+    let status = match pmode {
+        pill::PillMode::Busy => {
+            if snap.shield_hint {
+                pill::STATUS_SHIELD_HINT
+            } else {
+                pill::STATUS_BUSY
             }
         }
-    }
+        pill::PillMode::Taken => pill::STATUS_TAKEN,
+        pill::PillMode::Stopped => pill::STATUS_STOPPED,
+        pill::PillMode::Completed => pill::STATUS_COMPLETED,
+        pill::PillMode::NeedsUser => pill::STATUS_NEEDS_USER,
+    };
+    (visible, pmode, title, status.to_string())
 }
 
-fn post_agent_action(which: u8) {
-    let mut task = RmbAgentActionTask::new(which);
-    post_task(ThreadId::UI, Some(&mut task));
+/// 0.7.34: the window aura for a control snapshot (pure; unit-tested on every platform).
+/// `None` = no aura: nothing running, or no Agent task Space to draw it around.
+fn aura_state(snap: &ControlSnap) -> Option<aura::AuraStyle> {
+    let (visible, _, _, _) = agent_pill_view(snap);
+    if !visible {
+        return None;
+    }
+    aura::style_for_mode(agent_mode(snap))
 }
 
 wrap_window_delegate! {
     struct RmbAgentWindowDelegate {
         space_id: u64,
         root: RefCell<Option<Panel>>,
+        /// Native HWND of the Agent window (set once created), so the pill + aura can be
+        /// unbound from it when the window goes away.
+        hwnd: Cell<isize>,
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
@@ -3029,10 +3032,16 @@ wrap_window_delegate! {
             #[cfg(windows)]
             let hwnd = window.window_handle().0 as isize;
             #[cfg(windows)]
+            self.hwnd.set(hwnd);
+            #[cfg(windows)]
             let prev_fg = unsafe { GetForegroundWindow() };
             #[cfg(windows)]
             crate::place_agent_window(hwnd);
             window.show();
+            // 0.7.34: the task bar is the native GDI pill again (0.7.24–0.7.27 look), docked
+            // bottom-centre of this window as a child; it follows the window's client size.
+            #[cfg(windows)]
+            crate::pill::init(hwnd, crate::pill_action);
             // Do not steal keyboard focus from whatever the user was doing: the Agent window
             // is visible and clickable, but the user's window keeps focus until they choose
             // to interact with it.
@@ -3045,6 +3054,13 @@ wrap_window_delegate! {
         }
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
             self.root.borrow_mut().take();
+            #[cfg(windows)]
+            {
+                let h = self.hwnd.get();
+                crate::pill::detach(h);
+                crate::aura::detach(h);
+                crate::rebind_pill_to_main();
+            }
             agent_window_gone(self.space_id);
         }
         fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
@@ -3062,41 +3078,26 @@ wrap_window_delegate! {
     }
 }
 
-/// Re-apply the dark ownership-bar palette (CEF resets view backgrounds on theme changes).
-fn style_agent_window(w: &AgentWindowUi, mode: u8) {
-    w.bar.set_background_color(AGENT_BAR_BG);
-    w.status_label.set_background_color(AGENT_BAR_BG);
-    let color = match mode {
-        2 => AGENT_TEXT_STOPPED,
-        3 => AGENT_TEXT_TAKEN,
-        5 => AGENT_TEXT_NEEDS,
-        4 => AGENT_TEXT_DONE,
-        _ => AGENT_TEXT_BUSY,
-    };
-    agent_label_colors(&w.status_label, color, color, color);
-    w.primary_button.set_background_color(AGENT_BUTTON_BG);
-    agent_label_colors(&w.primary_button, AGENT_TEXT, AGENT_TEXT, AGENT_TEXT);
-    w.stop_button.set_background_color(AGENT_BUTTON_STOP_BG);
-    agent_label_colors(&w.stop_button, AGENT_TEXT_STOPPED, AGENT_TEXT_STOPPED, AGENT_TEXT_STOPPED);
-}
-
-/// Force every Agent window to repaint its bar styling and re-sync its labels.
+/// Re-sync the Agent windows after CEF reset the view backgrounds. The pill paints itself
+/// from `ui_theme` on every paint, so it only needs a repaint (no CEF views involved).
 fn restyle_agent_windows() {
-    AGENT_WINDOWS.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        for w in guard.iter_mut() {
-            let mode = w.synced.as_ref().map(|s| s.0).unwrap_or(1);
-            style_agent_window(w, mode);
-            w.synced = None;
-        }
-    });
+    #[cfg(windows)]
+    pill::refresh();
     sync_agent_windows();
 }
 
-fn post_agent_restyle() {
-    let mut task = RmbRestyleTask::new();
-    post_task(ThreadId::UI, Some(&mut task));
+/// After an Agent window is gone the single pill is unbound; re-attach it to the main window
+/// (hidden) so `pill::dpi_scale()` keeps reporting the right scale for coordinate mapping.
+#[cfg(windows)]
+fn rebind_pill_to_main() {
+    let main = MAIN_WINDOW_HWND.load(Ordering::Relaxed) as isize;
+    if main != 0 && pill::parent_hwnd() == 0 {
+        pill::init(main, pill_action);
+    }
 }
+
+#[cfg(not(windows))]
+fn rebind_pill_to_main() {}
 
 /// Cascade a new Agent window off the user's main window (clamped to the screen) so it never
 /// lands exactly on top of the main window at (0,0).
@@ -3156,62 +3157,6 @@ fn create_agent_window_now(space_id: u64, title: &str) -> bool {
     };
     let content = chrome.content.clone();
     let content_layout = chrome.content_layout.clone();
-    let Some(bar) = panel_create(None) else {
-        return false;
-    };
-    bar.set_background_color(AGENT_BAR_BG);
-    let Some(bar_layout) = bar.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 1,
-        between_child_spacing: 8,
-        inside_border_insets: Insets { top: 8, left: 12, bottom: 8, right: 12 },
-        cross_axis_alignment: AxisAlignment::CENTER,
-        default_flex: 0,
-        ..Default::default()
-    })) else {
-        return false;
-    };
-
-    let mut status_delegate = RmbAgentStatusLabel::new();
-    let Some(status_label) = label_button_create(
-        Some(&mut status_delegate),
-        Some(&CefString::from("Agent 正在控制")),
-    ) else {
-        return false;
-    };
-    status_label.set_font_list(Some(&CefString::from(UI_FONT)));
-    status_label.set_background_color(AGENT_BAR_BG);
-    agent_label_colors(&status_label, AGENT_TEXT, AGENT_TEXT, AGENT_TEXT);
-    status_label.set_horizontal_alignment(HorizontalAlignment::LEFT);
-    let mut sv = View::from(&status_label);
-    bar.add_child_view(Some(&mut sv));
-    bar_layout.set_flex_for_view(Some(&mut sv), 1);
-
-    let mut primary_delegate = RmbAgentPrimaryButton::new();
-    let Some(primary_button) = label_button_create(
-        Some(&mut primary_delegate),
-        Some(&CefString::from("接管")),
-    ) else {
-        return false;
-    };
-    primary_button.set_font_list(Some(&CefString::from(UI_FONT)));
-    primary_button.set_background_color(AGENT_BUTTON_BG);
-    agent_label_colors(&primary_button, AGENT_TEXT, AGENT_TEXT, AGENT_TEXT);
-    let mut pv = View::from(&primary_button);
-    bar.add_child_view(Some(&mut pv));
-
-    let mut stop_delegate = RmbAgentStopButton::new();
-    let Some(stop_button) = label_button_create(
-        Some(&mut stop_delegate),
-        Some(&CefString::from("终止任务")),
-    ) else {
-        return false;
-    };
-    stop_button.set_font_list(Some(&CefString::from(UI_FONT)));
-    stop_button.set_background_color(AGENT_BUTTON_STOP_BG);
-    agent_label_colors(&stop_button, AGENT_TEXT_STOPPED, AGENT_TEXT_STOPPED, AGENT_TEXT_STOPPED);
-    let mut tv = View::from(&stop_button);
-    bar.add_child_view(Some(&mut tv));
-
     let Some(root) = panel_create(None) else {
         return false;
     };
@@ -3227,10 +3172,9 @@ fn create_agent_window_now(space_id: u64, title: &str) -> bool {
     let mut crv = View::from(&chrome.root);
     root.add_child_view(Some(&mut crv));
     root_layout.set_flex_for_view(Some(&mut crv), 1);
-    let mut bv = View::from(&bar);
-    root.add_child_view(Some(&mut bv));
 
-    let mut delegate = RmbAgentWindowDelegate::new(space_id, RefCell::new(Some(root.clone())));
+    let mut delegate =
+        RmbAgentWindowDelegate::new(space_id, RefCell::new(Some(root.clone())), Cell::new(0));
     let Some(win) = window_create_top_level(Some(&mut delegate)) else {
         return false;
     };
@@ -3264,29 +3208,23 @@ fn create_agent_window_now(space_id: u64, title: &str) -> bool {
             root,
             content,
             content_layout,
-            bar,
-            status_label,
-            primary_button,
-            stop_button,
             shown_tab: None,
             shown_title: title.to_string(),
-            synced: None,
         });
     });
     dbg_ui!("[rmb-agent] window created space={space_id} title={title}");
     sync_agent_windows();
-    // CEF can reset view backgrounds right after the window is first shown: re-apply the
-    // dark bar palette on the next UI turn too.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(180));
-        post_agent_restyle();
-    });
     true
 }
 
 /// `RmbAgentWindowDelegate::on_window_destroyed`: drop the cached View handles and, when the
 /// Space still exists (the user closed the AI window itself), finish that task cleanly.
 fn agent_window_gone(space_id: u64) {
+    #[cfg(windows)]
+    {
+        bubble::hide_action();
+        bubble::hide_hint();
+    }
     AGENT_WINDOWS.with(|cell| {
         cell.borrow_mut().retain(|w| w.space_id != space_id);
     });
@@ -3578,26 +3516,15 @@ fn activate_agent_tab(space_id: u64, tab_id: u64) {
     }
 }
 
-/// Drive every Agent window's bottom bar from the current control state (persistent while the
-/// task Space is AI-owned — not tied to individual MCP calls). UI thread only.
+/// Drive the Agent task window's native pill task bar from the current control state
+/// (persistent while the task Space is AI-owned — not tied to individual MCP calls), and
+/// keep the Space name in the window title. UI thread only.
 fn sync_agent_windows() {
     let snap = control_snapshot();
-    let mode: u8 = agent_mode(&snap);
-    let active =
-        snap.task_active || snap.busy || snap.stopped || snap.taken_over || snap.needs_user || snap.completed;
-    let (status, primary, stop_visible) = match mode {
-        2 => ("任务已终止", "恢复 AI", false),
-        3 => ("你正在控制", "交还给 Agent", true),
-        5 => ("需要你处理", "接管", true),
-        4 => ("任务已完成", "", false),
-        // 0.7.33: after the mouse shield swallowed a click, the status flashes the hint
-        // briefly so a dead click never looks like a freeze.
-        _ => (
-            if snap.shield_hint { SHIELD_STATUS_HINT } else { "Agent 正在控制" },
-            "接管",
-            true,
-        ),
-    };
+    let (want_visible, mode, title, status) = agent_pill_view(&snap);
+    // The pill is one native child window: bind it to the task Space's Agent window (the
+    // window may have been recreated, so the binding is re-checked on every sync).
+    let mut visible = false;
     AGENT_WINDOWS.with(|cell| {
         let mut guard = cell.borrow_mut();
         for w in guard.iter_mut() {
@@ -3618,31 +3545,19 @@ fn sync_agent_windows() {
                     win.set_title(Some(&CefString::from(name.as_str())));
                 }
             }
-            let visible = active && agent_owned;
-            let key = (
-                mode,
-                if visible { primary.to_string() } else { String::new() },
-                if visible { status.to_string() } else { String::new() },
-                visible,
-            );
-            if w.synced.as_ref() == Some(&key) {
-                continue;
+            if w.space_id == snap.task_space && agent_owned {
+                visible = want_visible;
+                #[cfg(windows)]
+                if let Some(win) = w.window.as_ref() {
+                    let hwnd = win.window_handle().0 as isize;
+                    if hwnd != 0 && win.is_closed() == 0 && pill::parent_hwnd() != hwnd {
+                        pill::init(hwnd, pill_action);
+                    }
+                }
             }
-            w.synced = Some(key);
-            w.bar.set_visible(if visible { 1 } else { 0 });
-            if visible {
-                w.status_label.set_text(Some(&CefString::from(status)));
-                w.primary_button
-                    .set_text(Some(&CefString::from(primary)));
-                w.primary_button.set_visible(if primary.is_empty() { 0 } else { 1 });
-                w.stop_button
-                    .set_visible(if stop_visible { 1 } else { 0 });
-            }
-            style_agent_window(w, mode);
-            View::from(&w.bar).invalidate_layout();
-            View::from(&w.root).invalidate_layout();
         }
     });
+    pill::update(visible, mode, &title, &status);
 }
 
 /// Stamp our own application icon (resource id 1 in rmb-shell.exe) onto the main window's
@@ -3783,14 +3698,14 @@ fn shield_target_window_rect() -> (i32, i32, i32, i32) {
     (0, 0, 0, 0)
 }
 
-/// Sync the Agent window bar + input shield + Space icon with the control state. UI thread only.
+/// Sync the Agent window pill + aura + input shield + Space icon with the control state.
+/// UI thread only.
 fn apply_control_ui() {
     let snap = control_snapshot();
-    // 0.7.28: AI tasks own a separate Agent window with a persistent bottom ownership bar;
-    // the user's main window never shows a floating task bar.
-    pill::update(false, pill::PillMode::Busy, "", "");
+    // 0.7.34: the task bar is the native pill on the Agent task window (driven inside
+    // `sync_agent_windows`); the user's main window never shows one.
     // 0.7.33: the mouse shield guards ONLY the Agent task window's page content area while
-    // the AI owns input (mode 1 Busy). The main window, the bottom bar, the tab strip and
+    // the AI owns input (mode 1 Busy). The main window, the task bar, the tab strip and
     // the address bar are never blocked; mode 2/3/4/5 and "no Agent window" disarm it.
     #[cfg(windows)]
     {
@@ -3810,6 +3725,26 @@ fn apply_control_ui() {
             }
         }
     }
+    sync_agent_windows();
+    // The pill must stay above CEF's render widget (which Chromium re-raises on navigation
+    // and after the shield was armed), so bring it back to the top of the sibling order.
+    #[cfg(windows)]
+    pill::raise();
+    // 0.7.34: the ego-style window aura — same visibility as the pill, colour/animation from
+    // the control state; hidden whenever there is no Agent task window to wrap.
+    #[cfg(windows)]
+    {
+        let style = aura_state(&snap);
+        let target = if style.is_some() {
+            agent_shield_target(snap.task_space)
+        } else {
+            None
+        };
+        match (style, target) {
+            (Some(style), Some((rect, hwnd))) => aura::sync(hwnd, rect, style),
+            _ => aura::hide(),
+        }
+    }
     if !(snap.busy
         || snap.taken_over
         || snap.stopped
@@ -3818,8 +3753,9 @@ fn apply_control_ui() {
         || snap.needs_user)
     {
         bubble::hide();
+        #[cfg(windows)]
+        bubble::hide_action();
     }
-    sync_agent_windows();
     // The ▦ Space button mirrors the AI state (blue pulse / grey / red / green).
     UI.with(|cell| {
         if let Some(ui) = cell.borrow().as_ref() {
@@ -3830,11 +3766,13 @@ fn apply_control_ui() {
 
 /// Place the action bubble next to the target element (viewport CSS px) inside the page view.
 fn show_pointer_bubble(vx: f64, vy: f64, label: &str) {
-    // 0.7.28: AI pages live in their own Agent window; the caption bubble is a child of the
-    // user's main window and cannot be positioned over another top-level window, so skip it
-    // there (never draw it at a wrong spot over the user's page).
+    // 0.7.28–0.7.33: AI pages live in their own Agent window, so the main-window child bubble
+    // could not follow them and the caption was skipped there. 0.7.34 draws it with the
+    // top-level click-through popup instead (same look as the main-window bubble).
     let task_space = control_state().lock().unwrap().task_space;
     if task_space != 0 && agent_window_exists(task_space) {
+        #[cfg(windows)]
+        show_agent_pointer_bubble(task_space, vx, vy, label);
         return;
     }
     let geo = UI.with(|cell| {
@@ -3871,6 +3809,48 @@ fn show_pointer_bubble(vx: f64, vy: f64, label: &str) {
     }
     dbg_ui!("[rmb-pointer] bubble at x={x} y={y} label={label} page=({ox},{oy} {pw}x{ph}) v=({vx},{vy})");
     bubble::show(x, y, label);
+}
+
+/// 0.7.34: the AI action bubble over the Agent task window — the same white caption as on
+/// the user's page, drawn with the top-level click-through popup (`bubble::show_action`) at
+/// the AI pointer's screen position. `(vx, vy)` is the viewport CSS px from `/control/pointer`;
+/// the page content rect comes from the Agent window's live CEF layout (physical screen px),
+/// so moving / resizing / DPI changes keep it glued to the page. A minimised or hidden Agent
+/// window simply shows nothing.
+#[cfg(windows)]
+fn show_agent_pointer_bubble(space_id: u64, vx: f64, vy: f64, label: &str) {
+    let Some((rect, hwnd)) = agent_shield_target(space_id) else {
+        return;
+    };
+    let h = hwnd as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        if IsIconic(h) != 0 || IsWindowVisible(h) == 0 {
+            return;
+        }
+    }
+    let mut dpi = unsafe { GetDpiForWindow(h) };
+    if dpi == 0 {
+        dpi = 96;
+    }
+    let scale = dpi as f32 / 96.0;
+    let (px, py, pw, ph) = rect;
+    let (bw, bh) = bubble::measure_px(label);
+    let mut x = px + (vx as f32 * scale).round() as i32 + 16;
+    let mut y = py + (vy as f32 * scale).round() as i32 + 20;
+    if x > px + pw - bw - 6 {
+        x = px + pw - bw - 6;
+    }
+    if y > py + ph - bh - 6 {
+        y = py + ph - bh - 6;
+    }
+    if x < px + 6 {
+        x = px + 6;
+    }
+    if y < py + 6 {
+        y = py + 6;
+    }
+    dbg_ui!("[rmb-pointer] agent bubble at x={x} y={y} label={label} page=({px},{py} {pw}x{ph}) v=({vx},{vy})");
+    bubble::show_action(x, y, label, Some(rect));
 }
 
 wrap_task! {
@@ -3919,6 +3899,8 @@ wrap_task! {
             };
             if hide {
                 bubble::hide();
+                #[cfg(windows)]
+                bubble::hide_action();
             }
         }
     }
@@ -17499,9 +17481,94 @@ mod tests {
         assert!(!blocks_point((200, 300), rect, owner, 0x9999, "Chrome_RenderWidgetHostHWND"));
         // Owned window but not a page class (e.g. the pill): pass.
         assert!(!blocks_point((200, 300), rect, owner, owner, "RmbControlPill"));
+        // 0.7.34: the pill, the action bubble and the aura are never blocked either.
+        assert!(!blocks_point((200, 300), rect, owner, owner, "RmbAgentBubble"));
+        assert!(!blocks_point((200, 300), rect, owner, owner, "RmbAuraWindow"));
+        // A top-level popup (hint / action bubble) never belongs to the Agent window.
+        assert!(!blocks_point((200, 300), rect, owner, 0x7777, "RmbAgentHint"));
         assert!(!blocks_point((200, 300), rect, owner, owner, ""));
         // Degenerate rect / missing owner: pass.
         assert!(!blocks_point((0, 0), (0, 0, 0, 0), owner, owner, "Chrome_RenderWidgetHostHWND"));
         assert!(!blocks_point((200, 300), rect, 0, 0, "Chrome_RenderWidgetHostHWND"));
+    }
+
+    // ------------------------------------------------ 0.7.34 native pill task bar + aura
+
+    #[test]
+    fn agent_pill_view_matrix() {
+        // Idle: nothing to show.
+        assert!(!agent_pill_view(&snap_of(7, false, false, false, false, false, false)).0);
+        // Busy (mode 1): blue status, empty title falls back to 「Agent 任务」.
+        let busy = snap_of(7, true, true, false, false, false, false);
+        let (vis, mode, title, status) = agent_pill_view(&busy);
+        assert!(vis);
+        assert_eq!(mode, pill::PillMode::Busy);
+        assert_eq!(title, pill::TITLE_BUSY);
+        assert_eq!(status, pill::STATUS_BUSY);
+        assert_eq!(pill::primary_label(mode), "接管");
+        // 0.7.33 blocked-click hint replaces the Busy status line (the pill reserves its width).
+        let mut hinted = busy.clone();
+        hinted.shield_hint = true;
+        let (vis, mode, _, status) = agent_pill_view(&hinted);
+        assert!(vis);
+        assert_eq!(mode, pill::PillMode::Busy);
+        assert_eq!(status, pill::STATUS_SHIELD_HINT);
+        // A real task title is shown as-is.
+        let mut titled = busy.clone();
+        titled.title = "ICP备案".to_string();
+        assert_eq!(agent_pill_view(&titled).2, "ICP备案");
+        // Taken (mode 3).
+        let (vis, mode, _, status) = agent_pill_view(&snap_of(7, true, false, true, false, false, false));
+        assert!(vis && mode == pill::PillMode::Taken && status == pill::STATUS_TAKEN);
+        assert_eq!(pill::primary_label(mode), "交还给 Agent");
+        // Stopped (mode 2).
+        let (vis, mode, _, status) = agent_pill_view(&snap_of(7, true, false, false, true, false, false));
+        assert!(vis && mode == pill::PillMode::Stopped && status == pill::STATUS_STOPPED);
+        assert_eq!(pill::primary_label(mode), "恢复 AI");
+        // NeedsUser (mode 5, 0.7.34): amber 「需要你处理」, the primary button is 接管 again.
+        let (vis, mode, _, status) = agent_pill_view(&snap_of(7, true, true, false, false, true, false));
+        assert!(vis && mode == pill::PillMode::NeedsUser && status == pill::STATUS_NEEDS_USER);
+        assert_eq!(pill::primary_label(mode), "接管");
+        assert!(!pill::primary_accent(mode));
+        // Completed (mode 4) only once the task is over: a warm lease keeps it Busy.
+        let (vis, mode, _, status) = agent_pill_view(&snap_of(7, false, false, false, false, false, true));
+        assert!(vis && mode == pill::PillMode::Completed && status == pill::STATUS_COMPLETED);
+        assert_eq!(pill::primary_label(mode), "");
+        let (_, mode, _, _) = agent_pill_view(&snap_of(7, true, true, false, false, false, true));
+        assert_eq!(mode, pill::PillMode::Busy);
+        // No Agent task Space → hidden (the pill only ever lives on the task window).
+        assert!(!agent_pill_view(&snap_of(0, true, true, false, false, false, false)).0);
+    }
+
+    #[test]
+    fn aura_state_matrix() {
+        // Idle / no Agent task Space: no aura.
+        assert!(aura_state(&snap_of(7, false, false, false, false, false, false)).is_none());
+        assert!(aura_state(&snap_of(0, true, true, false, false, false, false)).is_none());
+        // Busy: blue, breathing + flowing.
+        let busy = aura_state(&snap_of(7, true, true, false, false, false, false)).unwrap();
+        assert_eq!(busy.base, aura::COLOR_BUSY);
+        assert!(aura::is_animated(&busy) && busy.period_ms > 0);
+        // Taken: dim cold grey-blue, static and quieter than Busy.
+        let taken = aura_state(&snap_of(7, true, false, true, false, false, false)).unwrap();
+        assert_eq!(taken.base, aura::COLOR_TAKEN);
+        assert!(!aura::is_animated(&taken));
+        assert!(taken.peak < busy.peak);
+        // Stopped: red, static.
+        let stopped = aura_state(&snap_of(7, true, false, false, true, false, false)).unwrap();
+        assert_eq!(stopped.base, aura::COLOR_STOPPED);
+        assert!(!aura::is_animated(&stopped));
+        // NeedsUser: amber, slow breath (shorter loop than Busy).
+        let needs = aura_state(&snap_of(7, true, true, false, false, true, false)).unwrap();
+        assert_eq!(needs.base, aura::COLOR_NEEDS);
+        assert!(aura::is_animated(&needs) && needs.period_ms > 0 && needs.period_ms < busy.period_ms);
+        // Completed: green, static (shown for the completion flash).
+        let done = aura_state(&snap_of(7, false, false, false, false, false, true)).unwrap();
+        assert_eq!(done.base, aura::COLOR_COMPLETED);
+        assert!(!aura::is_animated(&done));
+        // The hint flash does not change the aura (still Busy blue).
+        let mut hinted = snap_of(7, true, true, false, false, false, false);
+        hinted.shield_hint = true;
+        assert_eq!(aura_state(&hinted).unwrap().base, aura::COLOR_BUSY);
     }
 }

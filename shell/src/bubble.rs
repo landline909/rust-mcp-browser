@@ -10,6 +10,11 @@
 //! popup** (`show_hint` / `hide_hint`) for the input shield's cursor hint over the Agent task
 //! window: the main-window child above cannot be positioned over another top-level window.
 //!
+//! 0.7.34: a third instance (`show_action` / `hide_action`, class `RmbAgentBubble`) is the
+//! AI's **action bubble** over the Agent task window ("正在浏览网页" next to the AI pointer) —
+//! the same top-level click-through popup, separate from the shield hint so the two can be
+//! on screen at once (the action bubble steps aside when it would overlap the hint).
+//!
 //! UI-thread only (created from `on_window_created`, updated from posted tasks).
 
 #![cfg(windows)]
@@ -36,6 +41,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const CLASS_NAME: &str = "RmbAgentBubble";
 /// Top-level popup variant used over the Agent task window (input shield cursor hint).
 const HINT_CLASS_NAME: &str = "RmbAgentHint";
+/// Top-level popup variant for the AI action bubble over the Agent task window (0.7.34).
+const ACTION_CLASS_NAME: &str = "RmbAgentBubble";
 
 // COLORREF = 0x00BBGGRR. Light is the ego-style white caption; dark flips it to a dark card
 // so the caption does not glare over dark pages.
@@ -74,6 +81,10 @@ struct Bubble {
     visible: bool,
     label: String,
     layout: Layout,
+    /// Last placed top-left (physical screen px) for the top-level popups; used to keep the
+    /// action bubble clear of the shield hint.
+    x: i32,
+    y: i32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -94,6 +105,35 @@ unsafe impl Send for Bubble {}
 static BUBBLE: Mutex<Option<Bubble>> = Mutex::new(None);
 /// 0.7.33: top-level click-through hint popup (input shield over the Agent task window).
 static HINT: Mutex<Option<Bubble>> = Mutex::new(None);
+/// 0.7.34: top-level click-through action bubble (AI pointer caption over the Agent window).
+static ACTION: Mutex<Option<Bubble>> = Mutex::new(None);
+
+/// Which of the three bubble windows a call addresses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// Child of the main window (the user's own page).
+    Child,
+    /// Top-level popup: input shield cursor hint.
+    Hint,
+    /// Top-level popup: AI action bubble over the Agent window.
+    Action,
+}
+
+fn slot_mutex(slot: Slot) -> &'static Mutex<Option<Bubble>> {
+    match slot {
+        Slot::Child => &BUBBLE,
+        Slot::Hint => &HINT,
+        Slot::Action => &ACTION,
+    }
+}
+
+fn slot_class(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Child => CLASS_NAME,
+        Slot::Hint => HINT_CLASS_NAME,
+        Slot::Action => ACTION_CLASS_NAME,
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -121,6 +161,11 @@ fn class_registered() -> bool {
 fn hint_class_registered() -> bool {
     static REG: OnceLock<bool> = OnceLock::new();
     *REG.get_or_init(|| register_class(HINT_CLASS_NAME))
+}
+
+fn action_class_registered() -> bool {
+    static REG: OnceLock<bool> = OnceLock::new();
+    *REG.get_or_init(|| register_class(ACTION_CLASS_NAME))
 }
 
 /// Create the (hidden) bubble as a child of `parent`.
@@ -159,6 +204,8 @@ pub fn init(parent: isize) {
             visible: false,
             label: String::new(),
             layout: Layout::default(),
+            x: 0,
+            y: 0,
         });
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
@@ -261,17 +308,24 @@ pub fn hide() {
     }
 }
 
-/// Lazily create the top-level click-through hint popup (no parent window, never activates,
-/// never takes a click: layered + `WS_EX_TRANSPARENT` + `WM_NCHITTEST -> HTTRANSPARENT`).
-fn ensure_hint() -> bool {
-    if HINT.lock().unwrap().is_some() {
+/// Lazily create a top-level click-through popup (no parent window, never activates, never
+/// takes a click: layered + `WS_EX_TRANSPARENT` + `WM_NCHITTEST -> HTTRANSPARENT`).
+fn ensure_popup(slot: Slot) -> bool {
+    let m = slot_mutex(slot);
+    if m.lock().unwrap().is_some() {
         return true;
     }
-    if !hint_class_registered() {
+    let registered = match slot {
+        Slot::Child => class_registered(),
+        Slot::Hint => hint_class_registered(),
+        Slot::Action => action_class_registered(),
+    };
+    if !registered {
         return false;
     }
     unsafe {
-        let name = wide(HINT_CLASS_NAME);
+        let class = slot_class(slot);
+        let name = wide(class);
         let title = wide("");
         let hinst = GetModuleHandleW(std::ptr::null());
         let mut layered = true;
@@ -320,27 +374,30 @@ fn ensure_hint() -> bool {
         if dpi == 0 {
             dpi = 96;
         }
-        *HINT.lock().unwrap() = Some(Bubble {
+        *m.lock().unwrap() = Some(Bubble {
             hwnd,
             dpi,
             visible: false,
             label: String::new(),
             layout: Layout::default(),
+            x: 0,
+            y: 0,
         });
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     true
 }
 
-/// Show the top-level hint popup at physical **screen** pixels `(x, y)` (top-left corner),
-/// clamped to the primary screen so it never drifts off the right/bottom edge. Used by the
-/// input shield over the Agent task window (the main-window child bubble cannot go there).
-pub fn show_hint(x: i32, y: i32, label: &str) {
-    if !ensure_hint() {
+/// Place a top-level popup at physical screen px `(x, y)` (top-left corner), keeping the
+/// topmost z-order. `bounds` (physical screen rect of the page) clamps the bubble inside
+/// that rect with a 6 px margin; without bounds it is clamped to the primary screen.
+fn place_popup(slot: Slot, x: i32, y: i32, label: &str, bounds: Option<(i32, i32, i32, i32)>) {
+    if !ensure_popup(slot) {
         return;
     }
+    let m = slot_mutex(slot);
     let (hwnd, layout) = {
-        let mut guard = HINT.lock().unwrap();
+        let mut guard = m.lock().unwrap();
         let Some(b) = guard.as_mut() else {
             return;
         };
@@ -351,14 +408,40 @@ pub fn show_hint(x: i32, y: i32, label: &str) {
         b.visible = true;
         (b.hwnd, b.layout)
     };
-    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let mut px = x;
-    let mut py = y;
-    if sw > 0 && px + layout.w > sw - 4 {
-        px = (sw - layout.w - 4).max(4);
-    }
-    if sh > 0 && py + layout.h > sh - 4 {
-        py = (sh - layout.h - 4).max(4);
+    let (px, py) = match bounds {
+        Some((bx, by, bw, bh)) => {
+            let mut px = x;
+            let mut py = y;
+            if px + layout.w > bx + bw - 6 {
+                px = bx + bw - layout.w - 6;
+            }
+            if py + layout.h > by + bh - 6 {
+                py = by + bh - layout.h - 6;
+            }
+            if px < bx + 6 {
+                px = bx + 6;
+            }
+            if py < by + 6 {
+                py = by + 6;
+            }
+            (px, py)
+        }
+        None => {
+            let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            let mut px = x;
+            let mut py = y;
+            if sw > 0 && px + layout.w > sw - 4 {
+                px = (sw - layout.w - 4).max(4);
+            }
+            if sh > 0 && py + layout.h > sh - 4 {
+                py = (sh - layout.h - 4).max(4);
+            }
+            (px, py)
+        }
+    };
+    if let Some(b) = m.lock().unwrap().as_mut() {
+        b.x = px;
+        b.y = py;
     }
     unsafe {
         SetWindowPos(
@@ -379,10 +462,10 @@ pub fn show_hint(x: i32, y: i32, label: &str) {
     }
 }
 
-/// Hide the top-level hint popup (no-op when already hidden or not created).
-pub fn hide_hint() {
+/// Hide one popup slot (no-op when already hidden or not created).
+fn hide_slot(slot: Slot) {
     let hwnd = {
-        let mut guard = HINT.lock().unwrap();
+        let mut guard = slot_mutex(slot).lock().unwrap();
         match guard.as_mut() {
             Some(b) if b.visible => {
                 b.visible = false;
@@ -396,6 +479,61 @@ pub fn hide_hint() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+}
+
+/// Show the top-level hint popup at physical **screen** pixels `(x, y)` (top-left corner),
+/// clamped to the primary screen so it never drifts off the right/bottom edge. Used by the
+/// input shield over the Agent task window (the main-window child bubble cannot go there).
+pub fn show_hint(x: i32, y: i32, label: &str) {
+    place_popup(Slot::Hint, x, y, label, None);
+}
+
+/// Hide the top-level hint popup (no-op when already hidden or not created).
+pub fn hide_hint() {
+    hide_slot(Slot::Hint);
+}
+
+/// Physical-pixel size of the action bubble for `label` (measured at the popup's DPI).
+pub fn measure_px(label: &str) -> (i32, i32) {
+    ensure_popup(Slot::Action);
+    let dpi = ACTION.lock().unwrap().as_ref().map(|b| b.dpi).unwrap_or(96);
+    let l = compute_layout(dpi, label);
+    (l.w, l.h)
+}
+
+/// 0.7.34: show the AI action bubble at physical **screen** pixels `(x, y)` over the Agent
+/// task window (its own top-level click-through popup, so it coexists with the 0.7.33 shield
+/// hint: when the two would overlap, the bubble steps below — or above — the hint).
+pub fn show_action(x: i32, y: i32, label: &str, bounds: Option<(i32, i32, i32, i32)>) {
+    ensure_popup(Slot::Action);
+    let (w, h) = measure_px(label);
+    let px = x;
+    let mut py = y;
+    let hint = {
+        let guard = HINT.lock().unwrap();
+        match guard.as_ref() {
+            Some(b) if b.visible && b.layout.w > 0 => Some((b.x, b.y, b.layout.w, b.layout.h)),
+            _ => None,
+        }
+    };
+    if let Some((hx, hy, hw, hh)) = hint {
+        let overlap = px < hx + hw && hx < px + w && py < hy + hh && hy < py + h;
+        if overlap {
+            let down = hy + hh + 8;
+            let up = hy - h - 8;
+            let fits_down = match bounds {
+                Some((_, by, _, bh)) => down + h <= by + bh - 6,
+                None => true,
+            };
+            py = if fits_down { down } else { up };
+        }
+    }
+    place_popup(Slot::Action, px, py, label, bounds);
+}
+
+/// Hide the AI action bubble (no-op when already hidden or not created).
+pub fn hide_action() {
+    hide_slot(Slot::Action);
 }
 
 fn make_font(px: i32, weight: i32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
@@ -419,21 +557,18 @@ fn make_font(px: i32, weight: i32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
     }
 }
 
-/// Layout + label of whichever bubble window (main-window child or top-level hint) is `hwnd`.
+/// Layout + label of whichever bubble window (main-window child, shield hint or action
+/// bubble) is `hwnd`.
 fn state_for(hwnd: HWND) -> Option<(Layout, String)> {
-    {
-        let guard = BUBBLE.lock().unwrap();
+    for slot in [Slot::Child, Slot::Hint, Slot::Action] {
+        let guard = slot_mutex(slot).lock().unwrap();
         if let Some(b) = guard.as_ref() {
             if b.hwnd == hwnd {
                 return Some((b.layout, b.label.clone()));
             }
         }
     }
-    let guard = HINT.lock().unwrap();
-    match guard.as_ref() {
-        Some(b) if b.hwnd == hwnd => Some((b.layout, b.label.clone())),
-        _ => None,
-    }
+    None
 }
 
 unsafe fn paint(hwnd: HWND) {
