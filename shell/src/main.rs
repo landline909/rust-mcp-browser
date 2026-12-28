@@ -410,6 +410,81 @@ fn migrate_space_dirs(profile_dir: &std::path::Path, stamp: &str) -> SpaceDirMig
     report
 }
 
+/// 0.7.32 startup cleanup: drop historical empty Spaces from spaces.json.
+/// Rules:
+///   a) `origin == "user" && name == "Agent 任务"` with no saved tabs (pre-0.7.24 MCP
+///      Spaces, where `origin` did not exist yet and every task Space got that name);
+///   b) any other empty Space that is not the active Space, not agent-owned/delegated and not
+///      the last remaining Space;
+///   c) `agent` / `agentDelegatedToUser` Spaces are kept here (AI-owned task Spaces are still
+///      dropped at restore time, kept ones stay as 「AI 留下」).
+/// Always keeps at least one Space. Returns (kept, removed) with removed = (id, name).
+fn filter_saved_spaces(
+    saved: Vec<SavedSpace>,
+    tab_counts: &std::collections::HashMap<u64, usize>,
+    active_space_id: Option<u64>,
+) -> (Vec<SavedSpace>, Vec<(u64, String)>) {
+    let mut kept: Vec<SavedSpace> = Vec::new();
+    let mut dropped: Vec<SavedSpace> = Vec::new();
+    for s in saved {
+        let origin = s.origin.clone().unwrap_or_else(|| "user".to_string());
+        let ownership = s.ownership.clone().unwrap_or_else(|| "user".to_string());
+        let tabs = *tab_counts.get(&s.id).unwrap_or(&0);
+        if origin == "user" && s.name.trim() == "Agent 任务" && tabs == 0 {
+            dropped.push(s);
+            continue;
+        }
+        let protected = tabs > 0
+            || active_space_id == Some(s.id)
+            || origin == "agent"
+            || ownership == "agent"
+            || ownership == "agentDelegatedToUser";
+        if !protected {
+            dropped.push(s);
+            continue;
+        }
+        kept.push(s);
+    }
+    if kept.is_empty() {
+        if !dropped.is_empty() {
+            kept.push(dropped.remove(0));
+        }
+    }
+    let removed = dropped.into_iter().map(|s| (s.id, s.name)).collect();
+    (kept, removed)
+}
+
+/// Tabs per Space id from `<profile>/session.json` (missing/corrupt file = no counts).
+fn session_tab_counts(profile_dir: &std::path::Path) -> std::collections::HashMap<u64, usize> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(text) = std::fs::read_to_string(profile_dir.join("session.json")) else {
+        return map;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return map;
+    };
+    if let Some(spaces) = v.get("spaces").and_then(|x| x.as_array()) {
+        for sp in spaces {
+            let id = sp.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+            let n = sp
+                .get("tabs")
+                .and_then(|x| x.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if id != 0 {
+                map.insert(id, n);
+            }
+        }
+    }
+    map
+}
+
+fn session_active_space(profile_dir: &std::path::Path) -> Option<u64> {
+    let text = std::fs::read_to_string(profile_dir.join("session.json")).ok()?;
+    let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    v.get("active_space").and_then(|x| x.as_u64())
+}
+
 struct UiHandles {
     /// Space overview button at the right of the tab bar (ego's grid glyph), tinted on hover.
     space_button: LabelButton,
@@ -1705,6 +1780,9 @@ struct ControlState {
     /// Agent task Space this control session is attached to (0 = none). Its dedicated
     /// window owns the task bar + input lock; the user's main window is never touched.
     task_space: u64,
+    /// 0.7.32: the Agent handed a manual step to the user (`/control/task?op=handoff`) and
+    /// waits for them; every other tool call is refused with `user_handoff` until resume.
+    needs_user: bool,
 }
 
 /// Snapshot for the task-bar poller.
@@ -1717,6 +1795,8 @@ struct ControlSnap {
     tool: String,
     task_active: bool,
     completed: bool,
+    task_space: u64,
+    needs_user: bool,
 }
 
 fn control_now_ms() -> u64 {
@@ -1738,6 +1818,7 @@ fn control_state() -> &'static Mutex<ControlState> {
             task_active: false,
             completed_until_ms: None,
             task_space: 0,
+            needs_user: false,
         })
     })
 }
@@ -1782,6 +1863,8 @@ fn control_snapshot() -> ControlSnap {
         tool: st.tool.clone(),
         task_active: st.task_active,
         completed: st.completed_until_ms.is_some(),
+        task_space: st.task_space,
+        needs_user: st.needs_user,
     }
 }
 
@@ -6911,25 +6994,48 @@ fn overview_space_close_blocked() -> Option<String> {
 }
 
 /// Snapshot of all Spaces for the overview page (active tab title / URL per Space).
+/// 0.7.32: only Spaces with content, the live AI task Space, or a delegated (「AI 留下」)
+/// Space are shown; empty ghost Spaces stay hidden. Falls back to the active Space when
+/// everything would be filtered out. `index` keeps the original ui.spaces slot so the
+/// overview links (space/<index> / close/<index>) still point at the right Space.
 fn overview_snapshot() -> Vec<overview_page::OverviewSpace> {
+    let snap = control_snapshot();
+    let task_space = snap.task_space;
+    let task_live = snap.task_active || snap.busy || snap.needs_user || snap.taken_over || snap.stopped;
     UI.with(|cell| {
         let borrow = cell.borrow();
         let Some(ui) = borrow.as_ref() else {
             return Vec::new();
         };
         let current = ui.active_space;
-        ui.spaces
+        let mut visible: Vec<(usize, &SpaceState)> = ui
+            .spaces
             .iter()
             .enumerate()
+            .filter(|(_, s)| {
+                !s.tabs.is_empty()
+                    || (s.id == task_space && task_live)
+                    || s.ownership == "agentDelegatedToUser"
+            })
+            .collect();
+        if visible.is_empty() {
+            if let Some(s) = ui.spaces.get(current) {
+                visible.push((current, s));
+            }
+        }
+        visible
+            .into_iter()
             .map(|(i, s)| {
                 let active_tab = s
                     .active_id
                     .and_then(|id| s.tabs.iter().find(|t| t.id == id))
                     .or_else(|| s.tabs.first());
                 overview_page::OverviewSpace {
+                    index: i,
                     name: s.name.clone(),
                     color: s.color,
                     ownership: s.ownership.clone(),
+                    state: String::new(),
                     tabs: s.tabs.len(),
                     title: active_tab.map(|t| t.title.clone()).unwrap_or_default(),
                     url: active_tab.map(|t| t.url.clone()).unwrap_or_default(),
@@ -11119,6 +11225,8 @@ struct RemovePlan {
     all_empty: bool,
     /// Tab removed from a non-active (Agent) Space: (space_id, next tab id to show).
     agent_next: Option<(u64, u64)>,
+    /// 0.7.32: a non-agent, non-active Space lost its last tab and should be recycled.
+    recycle_space: Option<u64>,
 }
 
 fn remove_tab(id: u64) -> Option<RemovePlan> {
@@ -11234,6 +11342,15 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
                 space.active_id = None;
             }
         }
+        let recycle_space = if ui.spaces[si].tabs.is_empty()
+            && !si_is_main
+            && ui.spaces.len() > 1
+            && ui.spaces[si].origin != "agent"
+        {
+            Some(space_id)
+        } else {
+            None
+        };
         if si_is_main {
             update_tab_styles(ui);
         }
@@ -11247,6 +11364,7 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
             window,
             all_empty,
             agent_next,
+            recycle_space,
         })
     })
 }
@@ -11271,6 +11389,13 @@ fn finish_removed_tab(plan: RemovePlan, close_browser: bool) {
         // Agent Space tab closed: show its next tab in the same Agent window.
         activate_agent_tab(sid, tid);
         return;
+    }
+    if let Some(sid) = plan.recycle_space {
+        // 0.7.32: a non-active user Space lost its last tab: recycle it right away so the
+        // overview never shows empty ghost Spaces.
+        if close_space_now(sid) {
+            dbg_ui!("[rmb-space] recycled empty space id={sid}");
+        }
     }
     if let Some(next) = plan.next_active {
         activate_tab(next);
@@ -14856,14 +14981,14 @@ wrap_browser_process_handler! {
             }
             // 0.7.32 startup migration: legacy per-Space Chromium profiles are moved aside
             // into spaces.bak-<stamp>/ (never deleted); spaces.json is backed up first.
-            {
-                let stamp = backup::local_stamp();
-                if !legacy_space_dirs(&profile_dir).is_empty() {
-                    if let Some(bak) = backup_spaces_json(&profile_dir, &stamp) {
-                        rmb_log!("[rmb-migrate] backed up spaces.json -> {}", bak.display());
-                    }
-                    let _ = migrate_space_dirs(&profile_dir, &stamp);
+            let startup_stamp = backup::local_stamp();
+            let mut spaces_backed_up = false;
+            if !legacy_space_dirs(&profile_dir).is_empty() {
+                if let Some(bak) = backup_spaces_json(&profile_dir, &startup_stamp) {
+                    rmb_log!("[rmb-migrate] backed up spaces.json -> {}", bak.display());
+                    spaces_backed_up = true;
                 }
+                let _ = migrate_space_dirs(&profile_dir, &startup_stamp);
             }
 
             // --- tab-bar controls (ego layout) ---
@@ -15149,7 +15274,33 @@ wrap_browser_process_handler! {
                 .expect("content box layout");
 
             // --- spaces: restore saved names/colours (or start with Space 1) ---
-            let saved_spaces = load_saved_spaces(&profile_dir);
+            // 0.7.32: drop historical empty Spaces once (backing up spaces.json first).
+            let saved_spaces = {
+                let raw = load_saved_spaces(&profile_dir);
+                let counts = session_tab_counts(&profile_dir);
+                let active = session_active_space(&profile_dir);
+                let (kept, removed) = filter_saved_spaces(raw.clone(), &counts, active);
+                if !removed.is_empty() {
+                    if !spaces_backed_up {
+                        if let Some(bak) = backup_spaces_json(&profile_dir, &startup_stamp) {
+                            rmb_log!("[rmb-migrate] backed up spaces.json -> {}", bak.display());
+                        }
+                    }
+                    if let Ok(json) = serde_json::to_string_pretty(&kept) {
+                        let _ = std::fs::write(profile_dir.join("spaces.json"), json);
+                    }
+                    let listed: Vec<String> = removed
+                        .iter()
+                        .map(|(id, name)| format!("{id}:{name}"))
+                        .collect();
+                    rmb_log!(
+                        "[rmb-migrate] dropped {} empty Space(s): {}",
+                        removed.len(),
+                        listed.join(", ")
+                    );
+                }
+                kept
+            };
             let mut spaces: Vec<SpaceState> = Vec::new();
             let mut next_space_id = 1u64;
             for s in &saved_spaces {

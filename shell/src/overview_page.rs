@@ -6,12 +6,17 @@
 //! into an action on the UI thread.
 
 pub struct OverviewSpace {
+    /// Slot of this Space in the shell's `ui.spaces` (links use this, the overview list may
+    /// hide empty Spaces).
+    pub index: usize,
     pub name: String,
     /// ARGB colour of the Space (alpha byte is ignored).
     pub color: u32,
     /// Ownership metadata from `spaces.json`: "user" / "agent" / "agentDelegatedToUser".
     /// Anything other than the user's own Space gets a badge (「AI 留下」 / 「AI 任务」).
     pub ownership: String,
+    /// Per-Space AI state: "" | "needs_user" | "agent".
+    pub state: String,
     pub tabs: usize,
     pub title: String,
     pub url: String,
@@ -368,18 +373,19 @@ pub fn render_with(spaces: &[OverviewSpace], ai_status: &str, notice: &str) -> S
         };
         let close_link = if can_close {
             format!(
-                r#"<a class="x" href="rmb-overview://close/{i}" title="关闭这个空间（会关闭它里面的标签）" aria-label="关闭空间 {name}" draggable="false">{close}</a>"#,
-                i = i, name = name, close = CLOSE_SVG,
+                r#"<a class="x" href="rmb-overview://close/{slot}" title="关闭这个空间（会关闭它里面的标签）" aria-label="关闭空间 {name}" draggable="false">{close}</a>"#,
+                slot = s.index, name = name, close = CLOSE_SVG,
             )
         } else {
             String::new()
         };
         cards.push_str(&format!(
-            r#"<div class="card{empty_cls}{active_cls}" style="--accent:{accent};--i:{i}"><a class="hit" href="rmb-overview://space/{i}" aria-label="切换到空间 {name}" draggable="false"></a>{close_link}<div class="preview"><div class="mock{empty_cls}{owner_cls}"><div class="mock-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">{lock}{host}</span></div>{preview_body}{owner_badge}{current_badge}</div></div><div class="meta"><span class="dot"></span><span class="name">{name}</span><span class="count">{count_label}</span><span class="go">{arrow}</span></div></div>"#,
+            r#"<div class="card{empty_cls}{active_cls}" style="--accent:{accent};--i:{i}"><a class="hit" href="rmb-overview://space/{slot}" aria-label="切换到空间 {name}" draggable="false"></a>{close_link}<div class="preview"><div class="mock{empty_cls}{owner_cls}"><div class="mock-bar"><span class="dots"><i></i><i></i><i></i></span><span class="url">{lock}{host}</span></div>{preview_body}{owner_badge}{current_badge}</div></div><div class="meta"><span class="dot"></span><span class="name">{name}</span><span class="count">{count_label}</span><span class="go">{arrow}</span></div></div>"#,
             empty_cls = if empty { " empty" } else { "" },
             owner_cls = owner_cls,
             active_cls = if s.active { " active" } else { "" },
             i = i,
+            slot = s.index,
             accent = accent,
             name = name,
             close_link = close_link,
@@ -424,18 +430,22 @@ mod tests {
     fn sample() -> Vec<OverviewSpace> {
         vec![
             OverviewSpace {
+                index: 0,
                 name: "工作 <daily>".into(),
                 color: 0xFF_1A73E8,
                 ownership: "user".into(),
+                state: String::new(),
                 tabs: 2,
                 title: "Search - Microsoft Bing".into(),
                 url: "https://www.bing.com/search?q=1".into(),
                 active: true,
             },
             OverviewSpace {
+                index: 1,
                 name: "空闲".into(),
                 color: 0xFF_188038,
                 ownership: "user".into(),
+                state: String::new(),
                 tabs: 0,
                 title: "空空间".into(),
                 url: "about:blank".into(),
