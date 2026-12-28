@@ -1,10 +1,10 @@
-# Agent 调用规范（RMBrowser / rmb-shell · 0.7.27）
+# Agent 调用规范（RMBrowser / rmb-shell · 0.7.29）
 
 给 agent、自动化脚本和视觉走查用的调用约定。0.7.20 起**取消 hidden 模式**：AI 调用和用户一样在可见窗口里工作，仿 ego-browser 的 TaskSpace——**每个任务新建一个独立空间**（按任务命名）并激活，AI 打开的标签全部落在这个空间里，不混进用户当前空间、不碰用户主 profile。0.7.24 起标签列表由壳的 `/control/tabs?space=` 白名单 + CDP page target 唯一匹配双重过滤，AI 只能看到自己任务空间里的标签；启动不再自动导入其它浏览器数据、不再自动联网检查更新。0.7.25 起安装器升级时会把运行中的旧 `rust-mcp-browser.exe` 改名让位，AI 工具开着也能升级。0.7.26 起品牌统一为 RM浏览器 / RMBrowser，安装目录改为 `%LOCALAPPDATA%\Programs\RMBrowser`（旧 `Programs\RMB Browser` 的用户资料自动迁移后清理旧目录）。0.7.27 修复工具栏检查更新图标并给空间总览卡片加关闭按钮（×，AI 操作中拒绝并提示）。0.7.28 起 AI 任务改用汇独立 Agent 窗口：页面上方 + 底部常驻任务条（Agent 正在控制 / 你正在控制 / 任务已终止 / 任务已完成；接管 / 交还给 Agent / 恢复 AI / 终止任务），不再切换用户空间、不遮挡主窗口、不锁鼠标键盘；MCP 改名 RMBrowser（旧键自动迁移）。
 
 ## 安装目录与连接器配置（0.7.21 起，现行 0.7.25）
 
-- 安装包（`RMBrowser-Setup-0.7.28.exe`）把 **`rmb-shell.exe` + `rust-mcp-browser.exe`（MCP 服务端）+ `ocr/`（离线取字）+ CEF runtime** 装在同一个目录：`%LOCALAPPDATA%\Programs\RMBrowser`。
+- 安装包（`RMBrowser-Setup-0.7.29.exe`）把 **`rmb-shell.exe` + `rust-mcp-browser.exe`（MCP 服务端）+ `ocr/`（离线取字）+ CEF runtime** 装在同一个目录：`%LOCALAPPDATA%\Programs\RMBrowser`。
 - 安装器主段末尾自动执行 `rmb-shell.exe --write-mcp-config`：往 `%USERPROFILE%\.workbuddy\mcp.json` 合并 `"RMBrowser": {"command":"<安装目录>\\rust-mcp-browser.exe"}`（保留其它 server / 顶层字段 / 条目其它字段；改前备份 `mcp.json.bak-rmb-<YYYYMMDD-HHMMSS>`、原子写、重跑幂等；没有 `.workbuddy` 目录时打印 `WorkBuddy not found; skip` 并跳过；坏 JSON 不覆盖并报错退出非 0）。
 - 手工重跑（在安装目录或任意位置）：`rmb-shell.exe --write-mcp-config`（`--force` 才在缺失时创建 `.workbuddy` 目录）；`rmb-shell.exe --version` / `--help` 同样在 CEF 启动前处理，不开窗口。
 - MCP 找壳：显式 `RMB_SHELL_PATH` / `RMB_BROWSER_PATH` 之后，**优先取与 `rust-mcp-browser.exe` 同目录的 `rmb-shell.exe`**，同目录没有才回退开发构建候选（取最新修改的）；`browser_ocr` 从 MCP 同目录的 `ocr/` 或 `RMB_OCR_ENGINE` 定位。

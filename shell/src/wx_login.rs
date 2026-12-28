@@ -34,9 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     take_pwstr, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
-    ProcessFailedEventHandler, WindowCloseRequestedEventHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, WindowCloseRequestedEventHandler,
 };
 
 // ---------------------------------------------------------------- CEF bridge
@@ -201,6 +201,10 @@ const WM_WX_ABORT: u32 = 0x8000 + 0x52;
 const WX_FALLBACK_ARGS: &str = "--no-sandbox";
 /// How long an attempt may sit on a blank page before the fallback kicks in.
 const WX_NAV_TIMEOUT_MS: u64 = 8_000;
+/// WeChat's login page keeps a classic scrollbar visible inside this small window even when its
+/// content fits. Hide the page scrollbar (the content still scrolls with the wheel/touch); do not
+/// force `overflow: hidden`, so a taller variant of the page is never clipped by the window.
+const WX_HIDE_SCROLLBAR_JS: &str = "(function(){var s=document.createElement('style');s.id='rmb-wx-noscroll';s.textContent='html,body{scrollbar-width:none !important;-ms-overflow-style:none !important}html::-webkit-scrollbar,body::-webkit-scrollbar,*::-webkit-scrollbar{width:0 !important;height:0 !important;display:none !important}';document.documentElement.appendChild(s);})();";
 
 /// Per-attempt state shared with the WebView2 event closures and the load watchdog thread.
 struct WxAttemptFlags {
@@ -419,8 +423,10 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
     unsafe {
         RegisterClassW(&wc);
     }
-    let width = 500i32;
-    let height = 760i32;
+    // 0.7.29: the slim WeChat login card reads best in a narrow window. 356x563 outer gives a
+    // 334x507 client area: the page fits without scrolling and there is no empty band below it.
+    let width = 356i32;
+    let height = 563i32;
     let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let x = ((sw - width) / 2).max(0);
     let y = ((sh - height) / 2).max(0);
@@ -466,6 +472,12 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
                 }
             }
             Err(e) => {
+                // A controller that cannot even start (e.g. WebView2 host blocked inside a
+                // restricted launcher/job) is exactly what the --no-sandbox fallback is for.
+                if idx + 1 < attempts.len() {
+                    rmb_log!("[rmb-wx] attempt failed ({e}); retrying with fallback");
+                    continue;
+                }
                 failure = Some(e);
                 break;
             }
@@ -674,6 +686,16 @@ fn run_attempt(
                     );
                 }
             } else {
+                // Hide WeChat's page scrollbar before the window is shown (it keeps a classic
+                // scrollbar visible in this small window even when the content fits).
+                let _ = _webview.map(|wv| {
+                    let script = HSTRING::from(WX_HIDE_SCROLLBAR_JS);
+                    let handler =
+                        ExecuteScriptCompletedHandler::create(Box::new(|_res, _json| Ok(())));
+                    unsafe {
+                        let _ = wv.ExecuteScript(PCWSTR(script.as_ptr()), &handler);
+                    }
+                });
                 flags_nav.completed.store(true, Ordering::SeqCst);
                 unsafe {
                     let _ = PostMessageW(

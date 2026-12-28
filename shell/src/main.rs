@@ -654,6 +654,116 @@ fn drag_strip_contains(x: i32, y: i32) -> bool {
     })
 }
 
+/// In-progress press on a tab chip: past the movement threshold it reorders tabs live.
+#[derive(Clone, Copy)]
+struct TabDragState {
+    space_id: u64,
+    tab_id: u64,
+    start_x: i32,
+    start_y: i32,
+    active: bool,
+}
+
+thread_local! {
+    static TAB_DRAG: Cell<Option<TabDragState>> = const { Cell::new(None) };
+}
+
+/// Tab chip under the CEF screen point `(x, y)`, ignoring its close / audio buttons so a
+/// click there keeps its own meaning. Used to start a tab drag.
+fn tab_drag_hit(x: i32, y: i32) -> Option<(u64, u64)> {
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        if ui.overview_open {
+            return None;
+        }
+        let space = ui.spaces.get(ui.active_space)?;
+        let inside = |b: Rect| {
+            b.width > 0 && b.height > 0 && x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
+        };
+        for t in &space.tabs {
+            if !inside(View::from(&t.tab_panel).bounds_in_screen()) {
+                continue;
+            }
+            if inside(View::from(&t.close_button).bounds_in_screen())
+                || inside(View::from(&t.audio_button).bounds_in_screen())
+            {
+                return None;
+            }
+            return Some((space.id, t.id));
+        }
+        None
+    })
+}
+
+/// Target index for a dragged tab among the slot indices `same` of its own kind (pinned vs
+/// normal): the slot after the last other tab whose centre is left of the cursor.
+fn dragged_slot(same: &[usize], from: usize, left_of_cursor: impl Fn(usize) -> bool) -> usize {
+    let mut pos = 0usize;
+    for &i in same {
+        if i != from && left_of_cursor(i) {
+            pos += 1;
+        }
+    }
+    same[pos.min(same.len().saturating_sub(1))]
+}
+
+/// True when the cursor has left the tab strip (dragged down into the page or off the bar):
+/// releasing there tears the tab into its own window instead of reordering it.
+fn tab_drag_outside(x: i32, y: i32) -> bool {
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return false;
+        };
+        let tb = View::from(&ui.tab_bar).bounds_in_screen();
+        if tb.width <= 0 || tb.height <= 0 {
+            return false;
+        }
+        y > tb.y + tb.height + 12 || y < tb.y - 8 || x < tb.x - 8 || x > tb.x + tb.width + 8
+    })
+}
+
+/// Live reorder while a tab chip is dragged: move the dragged tab to the slot under cursor.
+fn drag_tab_to(x: i32) -> bool {
+    let mut moved = false;
+    UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else { return };
+        let Some(state) = TAB_DRAG.with(|c| c.get()) else { return };
+        let Some(si) = ui.spaces.iter().position(|s| s.id == state.space_id) else { return };
+        let Some(from) = ui.spaces[si].tabs.iter().position(|t| t.id == state.tab_id) else {
+            return;
+        };
+        let pinned = ui.spaces[si].tabs[from].pinned;
+        let same: Vec<usize> = ui.spaces[si]
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.pinned == pinned)
+            .map(|(i, _)| i)
+            .collect();
+        let target = {
+            let tabs = &ui.spaces[si].tabs;
+            dragged_slot(&same, from, |i| {
+                let b = View::from(&tabs[i].tab_panel).bounds_in_screen();
+                x > b.x + b.width / 2
+            })
+        };
+        if target == from {
+            return;
+        }
+        let entry = ui.spaces[si].tabs.remove(from);
+        let tid = entry.id;
+        ui.spaces[si].tabs.insert(target, entry);
+        rebuild_tab_bar(ui);
+        update_tab_styles(ui);
+        dbg_ui!("[rmb-tabdrag] move tab={tid} {} -> {}", from, target);
+        moved = true;
+    });
+    moved
+}
+
 thread_local! {
     /// Last press on the drag strip: a quick second press toggles maximize/restore.
     static LAST_DRAG_PRESS: Cell<Option<(Instant, i32, i32)>> = const { Cell::new(None) };
@@ -1146,14 +1256,68 @@ wrap_task! {
             let was_pressed = LAST_CURSOR.with(|c| c.get().2);
             LAST_CURSOR.with(|c| c.set((x, y, pressed)));
             let main_fg = self.main_fg != 0;
-            if main_fg && pressed && !was_pressed && self.inside != 0 && drag_strip_contains(x, y) {
-                #[cfg(windows)]
-                handle_drag_strip_press(x, y);
+            if main_fg && pressed && !was_pressed && self.inside != 0 {
+                TAB_DRAG.with(|c| c.set(None));
+                if drag_strip_contains(x, y) {
+                    #[cfg(windows)]
+                    handle_drag_strip_press(x, y);
+                } else if let Some((space_id, tab_id)) = tab_drag_hit(x, y) {
+                    let single = UI.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .map(|ui| {
+                                ui.spaces
+                                    .get(ui.active_space)
+                                    .map(|s| s.tabs.len() == 1)
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    });
+                    if single {
+                        // Nothing to reorder with one tab: dragging its chip moves the window.
+                        #[cfg(windows)]
+                        handle_drag_strip_press(x, y);
+                    } else {
+                        dbg_ui!("[rmb-tabdrag] press tab={tab_id} at ({x},{y})");
+                        TAB_DRAG.with(|c| {
+                            c.set(Some(TabDragState {
+                                space_id,
+                                tab_id,
+                                start_x: x,
+                                start_y: y,
+                                active: false,
+                            }))
+                        });
+                    }
+                }
             }
             if self.pressed == 0 || !main_fg {
+                let dragged = TAB_DRAG.with(|c| c.take());
+                if let Some(st) = dragged.filter(|s| s.active) {
+                    let tear_off =
+                        self.pressed == 0 && main_fg && self.inside != 0 && tab_drag_outside(x, y);
+                    if tear_off {
+                        detach_tab_now(st.tab_id, self.x, self.y);
+                    } else {
+                        UI.with(|cell| {
+                            if let Some(ui) = cell.borrow().as_ref() {
+                                session_save_now(ui);
+                            }
+                        });
+                    }
+                }
                 PENDING_RESTORE_DRAG.with(|c| c.set(None));
                 #[cfg(windows)]
                 WINDOW_DRAG.with(|c| c.set(None));
+            } else if let Some(mut st) = TAB_DRAG.with(|c| c.get()) {
+                if !st.active && ((x - st.start_x).abs() >= 4 || (y - st.start_y).abs() >= 4) {
+                    st.active = true;
+                    dbg_ui!("[rmb-tabdrag] activate tab={} at ({x},{y})", st.tab_id);
+                    TAB_DRAG.with(|c| c.set(Some(st)));
+                }
+                if st.active && !tab_drag_outside(x, y) {
+                    drag_tab_to(x);
+                }
             } else if let Some((px, py)) = PENDING_RESTORE_DRAG.with(|c| c.get()) {
                 if (px - x).abs() >= 4 || (py - y).abs() >= 4 {
                     PENDING_RESTORE_DRAG.with(|c| c.set(None));
@@ -3486,6 +3650,120 @@ fn clear_children(panel: &Panel) {
     }
 }
 
+thread_local! {
+    /// Title width (px) chosen per tab by `layout_tab_widths`. Empty -> default 160.
+    static TAB_TITLE_W: RefCell<std::collections::HashMap<u64, i32>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Fixed part of one tab chip: favicon slot (20) + close button (24).
+const TAB_CHROME_W: i32 = 44;
+/// Narrowest a tab title may get before the title is dropped entirely.
+const TAB_TITLE_MIN_W: i32 = 0;
+const TAB_TITLE_MAX_W: i32 = 160;
+/// The flex drag strip between the tab chips and the window buttons still keeps this much room.
+const TAB_DRAG_MIN_W: i32 = 100;
+/// Width a pinned tab keeps for itself (icon + pinned chip).
+const TAB_PINNED_W: i32 = 148;
+
+/// Split the tab bar's free width evenly between the (non-pinned) tabs of the active Space.
+/// Every fixed chip (mode, +, menu, hide, Space, window buttons) and the drag strip's minimum
+/// keep their own width; the rest is shared between the tabs. A tab is favicon + title + close,
+/// so its title shrinks (160 -> 0) instead of CEF squeezing a chip and clipping its favicon.
+fn layout_tab_widths(ui: &mut UiHandles) {
+    if ui.overview_open {
+        return;
+    }
+    let bar_w = ui.tab_bar.bounds().width;
+    if bar_w <= 0 {
+        return;
+    }
+    let tabs: Vec<(u64, bool)> = match ui.active_space_ref() {
+        Some(sp) => sp.tabs.iter().map(|t| (t.id, t.pinned)).collect(),
+        None => return,
+    };
+    let n = tabs.len();
+    if n == 0 {
+        return;
+    }
+    let count = ui.tab_bar.child_view_count() as i32;
+    // Normal bar: [mode][tabs x n][+][tab menu][drag][hide bm][Space][-][max][x] => n + 9 views.
+    // Any other child count means the overview bar or a half-rebuilt bar: leave it alone.
+    if count != n as i32 + 9 {
+        return;
+    }
+    let drag_idx = n as i32 + 3;
+    let spacing = 2 * (count - 1);
+    let mut others = TAB_DRAG_MIN_W;
+    for i in 0..count {
+        if (1..=n as i32).contains(&i) || i == drag_idx {
+            continue;
+        }
+        if let Some(v) = ui.tab_bar.child_view_at(i) {
+            others += v.bounds().width;
+        }
+    }
+    let pinned_w = tabs.iter().filter(|(_, p)| *p).count() as i32 * TAB_PINNED_W;
+    let flexible = tabs.iter().filter(|(_, p)| !*p).count() as i32;
+    let title_w = if flexible > 0 {
+        let avail = bar_w - others - spacing - pinned_w;
+        let per = (avail / flexible).max(TAB_CHROME_W);
+        (per - TAB_CHROME_W).clamp(TAB_TITLE_MIN_W, TAB_TITLE_MAX_W)
+    } else {
+        TAB_TITLE_MAX_W
+    };
+    let mut changed = false;
+    for (id, pinned) in &tabs {
+        if *pinned {
+            let prev = TAB_TITLE_W.with(|m| m.borrow_mut().remove(id));
+            if prev.is_some() {
+                changed = true;
+            }
+            continue;
+        }
+        let prev = TAB_TITLE_W.with(|m| m.borrow_mut().insert(*id, title_w));
+        if prev != Some(title_w) {
+            changed = true;
+        }
+    }
+    if changed {
+        if let Some(sp) = ui.active_space_ref() {
+            for t in &sp.tabs {
+                View::from(&t.tab_panel).invalidate_layout();
+                View::from(&t.title_button).invalidate_layout();
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbTabWidthsTask {}
+    impl Task {
+        fn execute(&self) {
+            UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if let Some(ui) = borrow.as_mut() {
+                    layout_tab_widths(ui);
+                }
+            });
+        }
+    }
+}
+
+/// Re-fit tab title widths after the window was resized (CEF re-lays out on its own; give the
+/// new tab-bar bounds a moment to land first).
+fn schedule_tab_widths() {
+    let mut task = RmbTabWidthsTask::new();
+    match task_runner_get_for_thread(ThreadId::UI) {
+        Some(runner) => {
+            runner.post_delayed_task(Some(&mut task), 80);
+        }
+        None => {
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
 /// Number of fixed chips in front of the tabs in the tab bar: the left mode button.
 const TAB_BAR_LEADING: i32 = 1;
 
@@ -3555,6 +3833,7 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
     ui.tab_bar.add_child_view(Some(&mut wmax));
     let mut wclose = View::from(&ui.win_close_chip);
     ui.tab_bar.add_child_view(Some(&mut wclose));
+    layout_tab_widths(ui);
 }
 
 // ---------------------------------------------------------------- bookmarks
@@ -8017,6 +8296,7 @@ fn register_new_tab_ex(
             };
             register_tab_hover(&View::from(&t.tab_panel), &t.tab_panel, t.id, normal);
         }
+        layout_tab_widths(ui);
         true
     });
     if !inserted {
@@ -8258,6 +8538,119 @@ fn open_extra_window(url: &str) {
         })
     });
     dbg_ui!("[rmb-window] extra window browser={browser_id} url={url}");
+}
+
+/// Tear a tab out of the active window: its live BrowserView moves into a new top-level window
+/// dropped at the cursor (screen px), while the Space keeps its other tabs.
+fn detach_tab_now(tab_id: u64, cursor_px: i32, cursor_py: i32) {
+    let plan = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let ui = borrow.as_mut()?;
+        if ui.overview_open {
+            return None;
+        }
+        let si = ui.active_space;
+        let ti = ui.spaces.get(si)?.tabs.iter().position(|t| t.id == tab_id)?;
+        let space_id = ui.spaces[si].id;
+        let was_active = ui.spaces[si].active_id == Some(tab_id);
+        let tab = ui.spaces[si].tabs.remove(ti);
+        let mut pv = View::from(&tab.tab_panel);
+        ui.tab_bar.remove_child_view(Some(&mut pv));
+        HOVER_FIXED.with(|c| c.borrow_mut().retain(|h| h.tab != tab_id));
+        if was_active || ui.shown_tab == Some(tab_id) {
+            let mut bv = View::from(&tab.browser_view);
+            ui.content.remove_child_view(Some(&mut bv));
+            if ui.shown_tab == Some(tab_id) {
+                ui.shown_tab = None;
+            }
+        }
+        let len = ui.spaces[si].tabs.len();
+        let (next_active, next_space) = if len > 0 {
+            let nid = ui.spaces[si].tabs[ti.min(len - 1)].id;
+            ui.spaces[si].active_id = Some(nid);
+            (Some(nid), None)
+        } else {
+            ui.spaces[si].active_id = None;
+            let other = ui
+                .spaces
+                .iter()
+                .enumerate()
+                .find(|(i, s)| *i != si && !s.tabs.is_empty())
+                .map(|(_, s)| s.id);
+            (None, other)
+        };
+        rebuild_tab_bar(ui);
+        update_tab_styles(ui);
+        session_save_now(ui);
+        dbg_ui!("[rmb-tabdrag] detach tab={tab_id} space={space_id} next_active={next_active:?}");
+        Some((tab, next_active, next_space))
+    });
+    let Some((tab, next_active, next_space)) = plan else {
+        return;
+    };
+    if let Some(id) = next_active {
+        activate_tab(id);
+    } else if let Some(sid) = next_space {
+        switch_space_now(sid);
+    } else {
+        open_new_tab(ntp::NEWTAB_URL);
+    }
+    let view = tab.browser_view.clone();
+    let browser_id = view.browser().map(|b| b.identifier()).unwrap_or(-1);
+    let mut wd = RmbWindowDelegate::new(
+        RefCell::new(Some(view.clone())),
+        RefCell::new(None),
+        ShowState::NORMAL,
+    );
+    let Some(win) = window_create_top_level(Some(&mut wd)) else {
+        dbg_ui!("[rmb-tabdrag] tear-off window creation failed; closing moved tab browser");
+        if let Some(b) = view.browser() {
+            if let Some(h) = b.host() {
+                h.close_browser(1);
+            }
+        }
+        return;
+    };
+    if !tab.title.is_empty() {
+        win.set_title(Some(&CefString::from(tab.title.as_str())));
+    }
+    #[cfg(windows)]
+    {
+        // Drop the new window under the cursor so the detached tab appears where it was let go.
+        let hwnd = win.window_handle().0 as isize as windows_sys::Win32::Foundation::HWND;
+        if !hwnd.is_null() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            };
+            unsafe {
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc) != 0 {
+                    let w = (rc.right - rc.left).max(320);
+                    let h = (rc.bottom - rc.top).max(240);
+                    let sw = GetSystemMetrics(SM_CXSCREEN);
+                    let sh = GetSystemMetrics(SM_CYSCREEN);
+                    let x = (cursor_px - w / 4).clamp(0, (sw - w).max(0));
+                    let y = (cursor_py - 16).clamp(0, (sh - h).max(0));
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+    EXTRA_WINDOWS.with(|cell| {
+        cell.borrow_mut().push(ExtraWindow {
+            browser_id,
+            window: Some(win),
+            _view: view,
+        })
+    });
 }
 
 /// Reopen the most recently closed tab (Ctrl+Shift+T / Space menu).
@@ -9888,6 +10281,11 @@ wrap_button_delegate! {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 20, height: 32 }
         }
+        // Never let a crowded tab bar shrink the 16px favicon slot: CEF's box layout
+        // clips the image into a thin strip when the button goes below 16px.
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 20, height: 32 }
+        }
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
@@ -9912,6 +10310,9 @@ wrap_button_delegate! {
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 18, height: 32 }
+        }
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 18, height: 32 }
         }
     }
@@ -9942,8 +10343,19 @@ wrap_button_delegate! {
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            let w = if self.pinned {
+                104
+            } else {
+                TAB_TITLE_W
+                    .with(|m| m.borrow().get(&self.tab_id).copied())
+                    .unwrap_or(160)
+            };
+            Size { width: w, height: 32 }
+        }
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
+            // The title is the part that gives way when tabs get narrow.
             Size {
-                width: if self.pinned { 104 } else { 160 },
+                width: if self.pinned { 104 } else { TAB_TITLE_MIN_W },
                 height: 32,
             }
         }
@@ -9961,6 +10373,9 @@ wrap_button_delegate! {
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 24, height: 32 }
+        }
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 24, height: 32 }
         }
     }
@@ -11466,6 +11881,15 @@ wrap_window_delegate! {
     impl PanelDelegate {}
 
     impl WindowDelegate {
+        fn on_window_bounds_changed(
+            &self,
+            _window: Option<&mut Window>,
+            _new_bounds: Option<&Rect>,
+        ) {
+            if self.root.borrow().is_some() {
+                schedule_tab_widths();
+            }
+        }
         fn on_window_created(&self, window: Option<&mut Window>) {
             let Some(window) = window else {
                 return;
@@ -11568,6 +11992,7 @@ wrap_window_delegate! {
         }
 
         fn on_window_closing(&self, _window: Option<&mut Window>) {
+            dbg_ui!("[rmb-window] on_window_closing main={}", self.root.borrow().is_some());
             if self.root.borrow().is_some() {
                 // Main window is going away; close helper windows and stop tab bookkeeping
                 // before CEF tears browsers down.
@@ -11615,9 +12040,17 @@ wrap_window_delegate! {
             };
             if let Some(browser) = browser_view.browser() {
                 if let Some(browser_host) = browser.host() {
-                    return browser_host.try_close_browser();
+                    let r = browser_host.try_close_browser();
+                    if r == 0 {
+                        // A browser view that was moved into this window (tab tear-off) refuses
+                        // the polite close; force it so the window's X still works.
+                        dbg_ui!("[rmb-window] popup can_close try=0 -> force close_browser");
+                        browser_host.close_browser(1);
+                    }
+                    return 1;
                 }
             }
+            dbg_ui!("[rmb-window] popup can_close no browser");
             1
         }
 
@@ -14759,5 +15192,19 @@ mod tests {
         assert!(has_cmdline_switch(&once, "--test-type"));
         assert!(!has_cmdline_switch(&once, "--test"));
         assert!(has_cmdline_switch("x --test-type=1", "--test-type"));
+    }
+
+    #[test]
+    fn dragged_slot_follows_the_tabs_left_of_the_cursor() {
+        // Two pinned tabs (0, 1) then three normal tabs (2, 3, 4).
+        let same = [2usize, 3, 4];
+        // Dragging tab 2: no other normal tab left of the cursor -> stays at its own slot.
+        assert_eq!(dragged_slot(&same, 2, |_| false), 2);
+        // Past tab 3's centre -> lands in tab 3's slot (after it).
+        assert_eq!(dragged_slot(&same, 2, |i| i == 3), 3);
+        // Past both 3 and 4 -> lands at the end.
+        assert_eq!(dragged_slot(&same, 2, |_| true), 4);
+        // Dragging the last tab to the far left -> first normal slot (pinned stay in front).
+        assert_eq!(dragged_slot(&same, 4, |_| false), 2);
     }
 }

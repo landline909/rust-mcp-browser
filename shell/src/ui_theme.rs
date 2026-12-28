@@ -153,8 +153,9 @@ const fn argb(rgb: u32) -> u32 {
 const LIGHT: Palette = Palette {
     toolbar: argb(0xFF_FFFF),
     tab_bar: argb(0xFF_FFFF),
-    tab_active: argb(0xEBEB_EB),
-    tab_inactive: argb(0xFF_FFFF),
+    // Active tab is the bright pill (same white as the bar); inactive tabs recede to grey.
+    tab_active: argb(0xFF_FFFF),
+    tab_inactive: argb(0xEBEB_EB),
     text_active: argb(0x1F1F_1F),
     text_inactive: argb(0x5F63_68),
     bookmarks_bar: argb(0xFF_FFFF),
@@ -286,7 +287,9 @@ mod tests {
     fn light_palette_keeps_0_7_11_values() {
         // Compares the light table only: `colors()` reads the process-wide launch flag.
         assert_eq!(LIGHT.bg, 0xFFFF_FFFF);
-        assert_eq!(LIGHT.tab_active, 0xFFEB_EBEB);
+        // Active = white, inactive = grey (swapped from the original grey-active / white-inactive).
+        assert_eq!(LIGHT.tab_active, 0xFFFF_FFFF);
+        assert_eq!(LIGHT.tab_inactive, 0xFFEB_EBEB);
         assert_eq!(LIGHT.text_active, 0xFF1F_1F1F);
         assert_eq!(LIGHT.accent, 0xFF1A73_E8);
         assert_eq!(LIGHT.danger, 0xFFC42B_1C);
