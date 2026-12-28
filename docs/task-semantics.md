@@ -371,6 +371,7 @@ python tests/task_semantics.py \
 - `page_key_locked(browser_id) = agent_owns_input(snap) && space_of_browser(browser_id) == snap.task_space`；`RmbKeyboardHandler::on_pre_key_event` 用事件 `browser.identifier()` 判定，锁定时 `return 1`。
 - **主窗页面永远不吞**；地址栏 / 标签栏 / 底栏按钮是 CEF Views 控件，不受页面 keyboard handler 影响，锁定时照常可用（能点「接管」、Tab 焦点可走到底栏）。
 - 壳快捷键仍先处理：`Esc` 关总览、`Ctrl+F/H/J/P/N`、`Ctrl+Shift+T`、缩放 `Ctrl+=/-/0`、`F11`。**锁定时连 `F5` / `Ctrl+R` / `F12` / `Ctrl+Shift+I` 一起吞**（防止误刷新冲掉 Agent 正在填的表单）。
+- **0.7.36 补充**：这条只锁了 keydown。Windows 每个按键另发 `WM_CHAR`（输入法走 `WM_IME_*`），字符仍会漏进页面 —— 字符路径的拦截见 **§13**（CEF 统一输入处理器 + 页面子窗子类化）。
 
 ### 10.4 接管状态矩阵（纯函数 `apply_primary_action(st, busy, now)`）
 
@@ -518,3 +519,74 @@ python tests/task_semantics.py \
 | `shell/Cargo.toml` | `windows-sys` 加 `Win32_Storage_Xps` 特性（`PrintWindow`） |
 | `README.md` / `shell/README.md` / `docs/RMB浏览器-安装与使用.txt` / `skills/rmb-browser/SKILL.md` | 0.7.35 口径同步（Space hover 预览：圆角卡片 + 页面缩略图） |
 | `Cargo.toml` / `Cargo.lock` / `shell/Cargo.toml` / `shell/Cargo.lock` / `shell/rmb.rc` | 0.7.34 → 0.7.35 |
+
+## 13. 补章（0.7.36，2026-12-28）：键盘锁补齐**字符输入**（WM_CHAR / IME / 粘贴）
+
+> 依据：`任务书-0.7.36-键盘锁防字符泄漏-20261228.md`（0.7.33 真机 `tests/agent_input_lock.py` 实测：[A][B][C][E][F][G][Z] 全过，**[D] 失败**）。
+> 口径：0.7.33 的「谁控制输入」结论一条不改——只是把「锁住」从「只锁 keydown」补成「keydown + 字符输入」，作用域仍只有 `task_space` 那个 Agent 窗的页面。
+
+### 13.1 根因（真机数据，不是推测）
+
+锁定（mode 1）下用 `keybd_event` 向 Agent 页面输入 `xyz`：
+
+- 页面标题 `LOCK:agent N=1 K=3 V=abc` → `LOCK:agent N=1 K=3 V=abcxyz`；
+- `K`（页面 `keydown` 计数）**没变** → `on_pre_key_event` 返回 1 确实吞掉了 keydown；
+- `V`（`input.value`）**多了 `xyz`** → Windows 把同一次按键另外翻译成 `WM_CHAR`（中文输入法则是 `WM_IME_*` / 上屏结果），0.7.33 从未拦过这条**字符路径**。
+
+### 13.2 两层拦截（同一次改动，范围都只有 Agent 任务窗页面）
+
+**第一层：CEF 统一输入处理器（`shell/src/main.rs` → `RmbInputHandler`）**
+
+- 接 `cef_input_handler_t`（`input_handler()`，CEF 158 里 `keyboard_handler` 已标 DEPRECATED，文档明确「统一处理器的键盘回调先于 `keyboard_handler` 调用」）。
+- `on_pre_keyboard_event`：`KEYDOWN` / `RAWKEYDOWN` 一律返回 0（继续交给 `RmbKeyboardHandler`，保住 0.7.33「壳快捷键先处理，再上锁」的顺序）；**`CHAR` / `KEYUP` 且 `page_key_locked(browser.identifier())` → 返回 1**，渲染器收不到这条字符事件。
+- `RmbKeyboardHandler::on_pre_key_event` 的早退分支（非 keydown 直接 `return 0`）改成「`page_key_locked` → 1，否则 0」：CHAR 没有壳快捷键，锁定时一律吞。
+- 地址栏 / 标签栏 / 胶囊是 CEF Views 控件，**永远不会被「offered to the renderer」**，因此不进这两个回调，锁定期间照常输入。
+
+**第二层：Win32 页面窗子类化（新 `shell/src/char_lock.rs`）**
+
+- 中文输入法的组合/上屏走 `WM_IME_*` 消息而不是渲染器输入管线，第一层看不到，所以再拦一层原生消息：
+- 每次 `char_lock::sync(locked, target)`（由 `apply_control_ui` 调用，`target` 与鼠标盾**同一个** `(页面内容 rect, Agent 窗 hwnd)` = 「锁住」唯一真源）：
+  - `EnumChildWindows(Agent 窗)` → 类名 ∈ `shield::PAGE_CLASSES`（`Chrome_RenderWidgetHostHWND` / `Chrome_WidgetWin_0` / `Chrome_WidgetWin_1` / `Intermediate D3D Window`）**且** `child_is_page_window(child_rect, page_rect)`（不越过页面内容区顶边、至少一半与页面内容区重叠）的子窗 → 用 `SetWindowLongPtrW(GWLP_WNDPROC)` 装自己的窗口过程，原过程存进 `BOUND: Mutex<Vec<(hwnd, prev)>>`，子类过程用 `CallWindowProcW(prev, …)` 链回去；
+  - 不在目标集合里的（锁解除、窗口已销毁、换标签/导航产生的新子窗、换了 Agent 窗）一律还原原过程并移出表；**幂等**，重复调用只会重新枚举 + 自愈（发现 wndproc 被覆盖就重新挂上）。控制 poller 在任务存活期约每 320 ms 重跑 `apply_control_ui`，所以新窗口最迟约 1/3 秒被绑上。
+- 子类过程判定只有一个纯函数：`drops_char_message(LOCKED, true, msg)` → 锁定时丢弃并 `return 0`（每轮锁定只在日志里报一次 `[rmb-shield] char blocked at page window msg=0x…`）。
+- **丢哪些消息**（`is_char_input_message`）：`WM_CHAR`(0x0102)、`WM_DEADCHAR`(0x0103)、`WM_SYSCHAR`(0x0106)、`WM_SYSDEADCHAR`(0x0107)、`WM_UNICHAR`(0x0109)、`WM_IME_STARTCOMPOSITION`(0x010D)、`WM_IME_ENDCOMPOSITION`(0x010E)、`WM_IME_COMPOSITION`(0x010F)、`WM_IME_CHAR`(0x0286)、`WM_PASTE`(0x0302)。
+- **明确不丢**：keydown/keyup（0.7.33 键盘锁 + 壳快捷键管）、鼠标消息、以及 IME **状态**消息（`WM_IME_SETCONTEXT` / `WM_IME_NOTIFY` / `WM_IME_CONTROL` / `WM_IME_REQUEST` —— 丢了会破坏输入法状态机而不是文本）。
+
+### 13.3 作用域红线（对照 0.7.33）
+
+| 对象 | 锁定时 | 依据 |
+|---|---|---|
+| Agent 窗**页面**（`task_space` 的那个 Agent 窗） | 字符输入丢 | 两层拦截 |
+| Agent 窗**顶层窗口**（地址栏 / 标签栏 / 胶囊所在） | **永不子类化**，字符照常 | 只对「子窗 + page 类 + 落在页面 rect 内」的窗口子类化 |
+| 用户主窗页面 | 永不锁 | `page_key_locked` 按 `browser_id` 所属 Space 判定；Win32 层只枚举 Agent 窗 |
+| mode 2 停止 / mode 3 你正在控制 / mode 5 需要你处理 | 不锁（输入正常） | `char_lock::sync(false, None)` 解除并还原 wndproc |
+| 交还给 Agent 后 | 立即重锁 | `apply_control_ui` 立刻以 `locked=true` 同步 |
+
+### 13.4 纯函数与单测
+
+| 函数 | 语义 |
+|---|---|
+| `char_lock_decision(is_locked, is_agent_page_window)` | 只有「锁定 + Agent 页面窗」为真 |
+| `is_char_input_message(msg)` | 字符/IME 文本/粘贴消息白名单（见 13.2） |
+| `drops_char_message(is_locked, is_agent_page_window, msg)` | 上面两个的合取（子类过程唯一判据） |
+| `child_is_page_window(child_rect, page_rect)` | 子窗是否属于页面（顶边不高于页面顶边 + 至少一半面积重叠） |
+
+`rustc --test shell/src/char_lock.rs` → 4 passed（判定矩阵、字符消息三类组合、非字符消息放行、页面子窗几何规则）。
+
+### 13.5 测试脚本修正（Windows 真机脚本问题）
+
+- `tests/agent_input_lock.py`：`MAIN_TITLE_HINT` 由 `" - RMBrowser"` 改 `"LOCK:main"`（主窗标题就是当前标签页标题，无后缀）。
+- `tests/agent_harness.py::agent_button_xy` 兜底分支（拿不到胶囊 / `/control/dev/pill` 时）：用 `GetDpiForWindow(hwnd)/96` 缩放 + `GetClientRect`/`ClientToScreen` 取客户区右下角；`primary` 距右 `12+92+8+56` DIP（solo `12+56`）、`stop` 距右 `12+46` DIP、y 距底 `23` DIP。
+- `tests/task_space_isolation.py`：① 夹具不再手写 `Default/Cookies`（Chromium 当损坏文件删掉），改 `Default/rmb-main-profile-marker.txt` + profile 根 `rmb-main-profile-marker.txt` 并断言 `Default` 仍是目录；② `/control/tabs?space=13` 不再期望 `HTTPError`（`ctl_request` 对 4xx 返回解析后的 body），改断言 `gone["ok"] is False and "not found" in gone["error"]`；③ `window.open` 的 `browser_eval` 表达式改成返回字符串（Window 对象会触发 `Object reference chain is too long`）。
+
+### 13.6 变更文件（0.7.36）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/char_lock.rs`（新） | 纯函数 `is_char_input_message` / `char_lock_decision` / `drops_char_message` / `child_is_page_window`；`mod win`（枚举页面子窗、`SetWindowLongPtrW`+`CallWindowProcW` 子类化、幂等 `sync`、`[rmb-shield] char lock …` 日志）+ 4 条单测 |
+| `shell/src/main.rs` | `mod char_lock;`；`apply_control_ui` 在盾同址调 `char_lock::sync`；`RmbKeyboardHandler::on_pre_key_event` 非 keydown 分支按 `page_key_locked` 决定返回；新增 `RmbInputHandler`（`wrap_input_handler!`）+ `RmbClient::input_handler()` |
+| `tests/agent_input_lock.py` | `MAIN_TITLE_HINT = "LOCK:main"` |
+| `tests/agent_harness.py` | `agent_button_xy` 兜底分支：DPI 缩放 + 客户区右下角（`_dpi_scale` / `_client_bottom_right`） |
+| `tests/task_space_isolation.py` | marker 文件、404 body 断言、`window.open` 表达式返回字符串；移除已不用的 `urllib.error` 导入 |
+| `README.md` / `shell/README.md` / `docs/RMB浏览器-安装与使用.txt` / `skills/rmb-browser/SKILL.md` | 0.7.36 口径同步（输入锁含字符输入 / IME / 粘贴） |
+| `Cargo.toml` / `Cargo.lock` / `shell/Cargo.toml` / `shell/Cargo.lock` / `shell/rmb.rc` | 0.7.35 → 0.7.36 |
