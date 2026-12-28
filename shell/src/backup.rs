@@ -240,6 +240,7 @@ pub struct LocalTime {
     pub day: u32,
     pub hour: u32,
     pub minute: u32,
+    pub second: u32,
 }
 
 #[cfg(windows)]
@@ -278,6 +279,7 @@ fn local_now() -> LocalTime {
         day: st.w_day as u32,
         hour: st.w_hour as u32,
         minute: st.w_minute as u32,
+        second: st.w_second as u32,
     }
 }
 
@@ -303,6 +305,7 @@ fn local_now() -> LocalTime {
         day: d as u32,
         hour: (rem / 3600) as u32,
         minute: ((rem % 3600) / 60) as u32,
+        second: (rem % 60) as u32,
     }
 }
 
@@ -1027,7 +1030,7 @@ mod tests {
 
     #[test]
     fn filename_and_write_unique() {
-        let name = filename_for(LocalTime { year: 2026, month: 12, day: 22, hour: 22, minute: 45 });
+        let name = filename_for(LocalTime { year: 2026, month: 12, day: 22, hour: 22, minute: 45, second: 0 });
         assert_eq!(name, "RM浏览器账号密码备份-20261222-2245.csv");
         let dir = std::env::temp_dir().join(format!("rmb-backup-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
