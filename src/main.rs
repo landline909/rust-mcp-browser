@@ -95,10 +95,12 @@ impl ActStep {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct TaskParams {
-    /// "start" announces a new task: opens a new AI Space named after the task in the visible
-    /// browser and shows the title on the bottom task bar; "end" finishes the task: closes the
-    /// task's own tabs and removes the task Space, unless `keep` lists tab indexes to leave
-    /// open for the user.
+    /// "start" announces a new task (or resumes one after handoff with the same title): opens
+    /// an AI Space named after the task in the visible browser and shows the title on the
+    /// bottom task bar; "handoff" pauses the Agent and asks the user to handle a manual step
+    /// (「需要你处理」) — other tools are refused with user_handoff until the next start;
+    /// "end" finishes the task: closes the task's own tabs and removes the task Space, unless
+    /// `keep` lists tab indexes to leave open for the user.
     action: String,
     /// Task title, shown on the task bar and used as the new Space's name (start only;
     /// default: RMB_TASK_TITLE env, else the shell's current task title, else
@@ -311,14 +313,52 @@ impl BrowserServer {
     }
 
     #[tool(
-        description = "Start or finish a named AI task in the browser (ego-style TaskSpace). action=start brings up the visible RMBrowser if needed, shows the bottom task bar with the title, \"Agent 正在控制\" and the 接管 / 终止任务 buttons, and opens a NEW Space named after the task (default title \"Agent 任务\") — all following browser_* tabs open in that Space so the user can watch and take over without their own tabs being touched. Returns { ok, action, task, space: { id, name, origin: \"agent\", ownership: \"agent\" } }. Call it again with a new title for a new goal to get another fresh Space. action=end finishes the task like ego finish({ keep }): closes the task's own tabs and removes the task Space unless keep lists tab indexes (0-based, as in browser_tabs) to leave open for the user; returns { ok, action, task, space: { id, closed, ownership }, kept, closed_tabs } — ownership is \"agentDelegatedToUser\" when the Space was kept for the user, \"user\" when it was closed. If the user clicked 接管 or 终止任务, calls are refused with user_takeover / task_stopped."
+        description = "Start, hand off or finish a named AI task in the browser (ego-style TaskSpace). action=start brings up the visible RMBrowser if needed, shows the bottom task bar with the title, \"Agent 正在控制\" and the 接管 / 终止任务 buttons, and opens a Space named after the task (title defaults to RMB_TASK_TITLE, else the shell's current task title, else \"AI 任务 <date time>\" — never \"Agent 任务\"); all following browser_* tabs open in that Space so the user can watch and take over without their own tabs being touched. Starting with the same title as the live task Space reuses it (resumes after handoff, pages intact). Returns { ok, action, task, space: { id, name, origin: \"agent\", ownership: \"agent\" } }. action=handoff pauses the Agent when a manual step needs the user (QR scan, SMS verification, …): the Space card shows 「需要你处理」, the main window's ▦ Space button gets a red dot, and every other tool is refused with user_handoff until you call action=start again with the same title; returns { ok, action:\"handoff\", task, needsUser:true, space:{ id, name } }. action=end finishes the task like ego finish({ keep }): closes the task's own tabs and removes the task Space unless keep lists tab indexes (0-based, as in browser_tabs) to leave open for the user; refused with user_handoff while the user is handling a step. Returns { ok, action, task, space: { id, closed, ownership }, kept, closed_tabs } — ownership is \"agentDelegatedToUser\" when the Space was kept for the user, \"user\" when it was closed. If the user clicked 接管 or 终止任务, calls are refused with user_takeover / task_stopped."
     )]
     async fn browser_task(&self, Parameters(p): Parameters<TaskParams>) -> Result<String, ErrorData> {
         let op = p.action.trim().to_ascii_lowercase();
-        if op != "start" && op != "end" {
-            return Err(ErrorData::invalid_params("action must be start or end", None));
+        if op != "start" && op != "end" && op != "handoff" {
+            return Err(ErrorData::invalid_params(
+                "action must be start, end or handoff",
+                None,
+            ));
         }
         let title = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        if op == "handoff" {
+            // 0.7.32: pause for a manual step (scan QR code, verification...). The task Space
+            // and its pages stay exactly as they are; other tools are refused user_handoff
+            // until the user is done and the Agent calls browser_task action=start again.
+            let ack = browser::control_task("handoff", None);
+            if let Some(a) = ack {
+                if a.stopped {
+                    return Err(ErrorData::invalid_request(browser::TASK_STOPPED_MSG.to_string(), None));
+                }
+                if a.taken_over {
+                    return Err(ErrorData::invalid_request(
+                        browser::USER_TAKEOVER_MSG.to_string(),
+                        None,
+                    ));
+                }
+            }
+            let space_id = browser::current_space_id();
+            let task = browser::current_task_title();
+            let name = browser::shell_task_state()
+                .map(|st| st.title)
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| task.clone());
+            let v = serde_json::json!({
+                "ok": true,
+                "action": "handoff",
+                "task": task,
+                "needsUser": true,
+                "space": if space_id != 0 {
+                    serde_json::json!({ "id": space_id, "name": name })
+                } else {
+                    Value::Null
+                },
+            });
+            return pretty(self.with_state(v).await);
+        }
         if op == "end" {
             // A user takeover / stop must not be worked around: do not close tabs under the user.
             guard_takeover("browser_task")?;
@@ -637,7 +677,7 @@ impl ServerHandler for BrowserServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(who)
             .with_instructions(
-            "Local Chromium browser driven over CDP from Rust. The browser is a normal visible window; AI tabs open in the task's own new Space (ego-style TaskSpace) — call browser_task action=start with a goal title first to name it (all tabs then live in that Space and the user can watch or take over from the bottom bar). Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_upload for file inputs, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_network for request blocking/mocking/headers/offline/logging, browser_import to pull bookmarks and saved passwords from other browsers installed on this PC, browser_eval for custom JS, browser_screenshot for visuals and browser_ocr for offline text recognition (images / canvas / CAPTCHA screenshots / page screenshots).",
+            "Local Chromium browser driven over CDP from Rust. The browser is a normal visible window; AI tabs open in the task's own Space (ego-style TaskSpace) — call browser_task action=start with a goal title first to name it (all tabs then live in that Space and the user can watch or take over from the bottom bar). All Spaces share one login profile (cookies/logins are shared), and popups/window.open stay in the Space that opened them. When a step needs the user (scan a QR code, SMS verification), call browser_task action=handoff — other tools are refused user_handoff until browser_task action=start with the same title resumes. Loop: browser_open -> browser_snapshot -> browser_act (use refs from snapshot) -> browser_snapshot. Use browser_key for keys/typing, browser_upload for file inputs, browser_cookies for cookies, browser_dialog for alert/confirm/prompt, browser_downloads for download files, browser_network for request blocking/mocking/headers/offline/logging, browser_import to pull bookmarks and saved passwords from other browsers installed on this PC, browser_eval for custom JS, browser_screenshot for visuals and browser_ocr for offline text recognition (images / canvas / CAPTCHA screenshots / page screenshots).",
         )
     }
 }

@@ -184,6 +184,13 @@ kbd{
 .badge.owner{
   right:auto;left:11px;background:rgba(12,20,40,.42);border-color:rgba(255,255,255,.42);
 }
+.badge.state.needs{
+  background:#FDD663;border-color:#FDD663;color:#5C3B00;
+  box-shadow:0 2px 8px rgba(3,10,26,.22);
+}
+.badge.state.agent{
+  background:rgba(26,115,232,.88);border-color:rgba(255,255,255,.55);color:#fff;
+}
 .card.active{border-color:color-mix(in oklab,var(--accent) 26%,var(--line));}
 
 .meta{display:flex;align-items:center;gap:9px;padding:12px 14px 13px;background:#fff;}
@@ -292,6 +299,8 @@ html.dark .ai-state.taken{color:#bdc1c6}
 html.dark .ai-state.stopped{color:#f28b82}
 html.dark .ai-state.completed{color:#81c995}
 html.dark .notice{color:#fbd38d;background:rgba(146,64,14,.25);border-color:rgba(251,211,141,.28)}
+html.dark .badge.state.needs{background:#FDD663;border-color:#FDD663;color:#3B2A00}
+html.dark .badge.state.agent{background:rgba(138,180,248,.92);border-color:rgba(32,33,36,.6);color:#202124}
 "#;
 
 const LOCK_SVG: &str = r#"<svg width="9" height="9" viewBox="0 0 10 10" fill="none" aria-hidden="true"><rect x="2" y="4.4" width="6" height="4.6" rx="1.2" stroke="currentColor" stroke-width="1.1"/><path d="M3.4 4.4V3.2a1.6 1.6 0 0 1 3.2 0v1.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>"#;
@@ -299,30 +308,20 @@ const ARROW_SVG: &str = r#"<svg width="12" height="12" viewBox="0 0 12 12" fill=
 const PLUS_SVG: &str = r#"<svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 4.4v11.2M4.4 10h11.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>"#;
 const CLOSE_SVG: &str = r#"<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>"#;
 
-/// Header status chip for the AI control state ("" | busy | taken | stopped | completed).
-fn status_chip(status: &str) -> String {
-    let (cls, label) = match status {
-        "busy" => ("busy", "Agent 正在控制"),
-        "taken" => ("taken", "你正在控制"),
-        "stopped" => ("stopped", "任务已终止"),
-        "completed" => ("completed", "任务已完成"),
-        _ => return String::new(),
-    };
-    format!(r#"<span class="ai-state {cls}"><i></i>{label}</span>"#)
-}
-
 pub fn render(spaces: &[OverviewSpace]) -> String {
     render_with(spaces, "", "")
 }
 
-/// Like `render`, plus a header status chip for the live AI control state (ego-aligned).
+/// Like `render`; `_ai_status` is kept for call compatibility (0.7.32: no header chip).
 pub fn render_with_status(spaces: &[OverviewSpace], ai_status: &str) -> String {
     render_with(spaces, ai_status, "")
 }
 
-/// Full render: status chip + optional one-line notice (e.g. why a close was refused).
-pub fn render_with(spaces: &[OverviewSpace], ai_status: &str, notice: &str) -> String {
-    let status_html = status_chip(ai_status);
+/// Full render: optional one-line notice (e.g. why a close was refused). 0.7.32: the header
+/// no longer shows a global AI status chip — each Space card carries its own state badge
+/// (`state`: "" | "needs_user" | "agent"); `_ai_status` is kept for call compatibility.
+pub fn render_with(spaces: &[OverviewSpace], _ai_status: &str, notice: &str) -> String {
+    let status_html = String::new();
     let notice_html = if notice.trim().is_empty() {
         String::new()
     } else {
@@ -362,15 +361,23 @@ pub fn render_with(spaces: &[OverviewSpace], ai_status: &str, notice: &str) -> S
         } else {
             ""
         };
-        let owner_cls = match s.ownership.as_str() {
-            "agentDelegatedToUser" | "agent" => " has-owner",
+        // Per-Space AI state badge (0.7.32): needs_user → 需要你处理, agent → Agent 正在控制;
+        // otherwise the ownership badge (AI 留下 / AI 任务).
+        let state_badge = match s.state.as_str() {
+            "needs_user" => r#"<span class="badge owner state needs" title="Agent 把这一步交给你处理">需要你处理</span>"#,
+            "agent" => r#"<span class="badge owner state agent" title="Agent 正在这个空间里操作">Agent 正在控制</span>"#,
             _ => "",
         };
-        let owner_badge = match s.ownership.as_str() {
-            "agentDelegatedToUser" => r#"<span class="badge owner" title="AI 任务结束后留给你的空间">AI 留下</span>"#,
-            "agent" => r#"<span class="badge owner" title="AI 正在使用的任务空间">AI 任务</span>"#,
-            _ => "",
+        let owner_badge = if !state_badge.is_empty() {
+            state_badge
+        } else {
+            match s.ownership.as_str() {
+                "agentDelegatedToUser" => r#"<span class="badge owner" title="AI 任务结束后留给你的空间">AI 留下</span>"#,
+                "agent" => r#"<span class="badge owner" title="AI 正在使用的任务空间">AI 任务</span>"#,
+                _ => "",
+            }
         };
+        let owner_cls = if !owner_badge.is_empty() { " has-owner" } else { "" };
         let close_link = if can_close {
             format!(
                 r#"<a class="x" href="rmb-overview://close/{slot}" title="关闭这个空间（会关闭它里面的标签）" aria-label="关闭空间 {name}" draggable="false">{close}</a>"#,
@@ -481,14 +488,28 @@ mod tests {
     }
 
     #[test]
-    fn status_chip_only_for_known_states() {
-        assert_eq!(status_chip(""), "");
-        assert_eq!(status_chip("bogus"), "");
-        let busy = render_with_status(&sample(), "busy");
-        assert!(busy.contains(r#"<span class="ai-state busy"><i></i>Agent 正在控制</span>"#));
-        let stopped = render_with_status(&sample(), "stopped");
-        assert!(stopped.contains("任务已终止"));
+    fn no_global_header_chip_any_more() {
+        for status in ["", "busy", "taken", "stopped", "completed", "bogus"] {
+            let html = render_with_status(&sample(), status);
+            assert!(!html.contains("class=\"ai-state"), "header chip leaked for {status}");
+        }
         assert!(!render(&sample()).contains("class=\"ai-state"));
+    }
+
+    #[test]
+    fn per_space_state_badges() {
+        let mut spaces = sample();
+        spaces[0].state = "needs_user".into();
+        spaces[1].state = "agent".into();
+        let html = render(&spaces);
+        assert!(html.contains("badge owner state needs"));
+        assert!(html.contains("需要你处理"));
+        assert!(html.contains("badge owner state agent"));
+        assert!(html.contains("Agent 正在控制"));
+        assert!(!html.contains("class=\"ai-state"));
+        let mut delegated = sample();
+        delegated[0].ownership = "agentDelegatedToUser".into();
+        assert!(render(&delegated).contains("AI 留下"));
     }
 
     #[test]

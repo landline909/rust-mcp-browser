@@ -1889,6 +1889,57 @@ fn control_state_json() -> String {
     .to_string()
 }
 
+/// Apply one `/control/task?op=` transition to the control state (pure, unit-tested).
+/// ops: `start` (begin/resume a task), `end` (finish + completion flash), `handoff`
+/// (Agent waits for the user: `needs_user = true`), `resume` (back to Busy).
+fn apply_control_task_op(st: &mut ControlState, op: &str, title: Option<String>, now: u64) {
+    match op {
+        "end" => {
+            st.needs_user = false;
+            if !st.taken_over && !st.stopped {
+                st.task_active = false;
+                st.last_activity_ms = None;
+                st.pointer = None;
+                if !st.task_title.trim().is_empty() {
+                    // Keep the title for the brief "任务已完成" flash; tick_completed
+                    // clears it when the flash expires.
+                    st.completed_until_ms = Some(now + COMPLETED_FLASH_MS);
+                } else {
+                    st.task_title.clear();
+                }
+            }
+        }
+        "handoff" => {
+            // 0.7.32: the Agent hands a manual step to the user (「需要你处理」).
+            if !st.stopped && !st.taken_over && (st.task_active || st.last_activity_ms.is_some()) {
+                st.needs_user = true;
+                st.last_activity_ms = Some(now);
+                st.pointer = None;
+            }
+        }
+        "resume" => {
+            // Back to Busy for the same task (keeps the Space and its pages).
+            st.needs_user = false;
+            if st.task_active && !st.stopped && !st.taken_over {
+                st.last_activity_ms = Some(now);
+            }
+        }
+        "start" if !st.stopped && !st.taken_over => {
+            st.task_active = true;
+            st.needs_user = false;
+            st.completed_until_ms = None;
+            st.last_activity_ms = Some(now);
+            st.tool = "browser_task".to_string();
+            if let Some(t) = title {
+                if !t.trim().is_empty() {
+                    st.task_title = t;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn query_param(query: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -1981,38 +2032,16 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             }
             ("200 OK", control_state_json())
         }
-        // Named AI task: start announces its title, end clears the bar.
+        // Named AI task: start announces its title, end clears the bar, handoff/resume pause
+        // for a manual step and return to Busy (0.7.32).
         ("POST", "/control/task") => {
             let op = query_param(query, "op").unwrap_or_default();
+            let title = query_param(query, "title").map(|t| settings::percent_decode(&t));
             {
                 let now = control_now_ms();
                 let mut st = control_state().lock().unwrap();
                 tick_completed(&mut st, now);
-                if op == "end" {
-                    if !st.taken_over && !st.stopped {
-                        st.task_active = false;
-                        st.last_activity_ms = None;
-                        st.pointer = None;
-                        if !st.task_title.trim().is_empty() {
-                            // Keep the title for the brief "任务已完成" flash; tick_completed
-                            // clears it when the flash expires.
-                            st.completed_until_ms = Some(now + COMPLETED_FLASH_MS);
-                        } else {
-                            st.task_title.clear();
-                        }
-                    }
-                } else if op == "start" && !st.stopped && !st.taken_over {
-                    st.task_active = true;
-                    st.completed_until_ms = None;
-                    st.last_activity_ms = Some(now);
-                    st.tool = "browser_task".to_string();
-                    if let Some(t) = query_param(query, "title") {
-                        let t = settings::percent_decode(&t);
-                        if !t.trim().is_empty() {
-                            st.task_title = t;
-                        }
-                    }
-                }
+                apply_control_task_op(&mut st, &op, title, now);
             }
             let mut task = RmbControlRefreshTask::new();
             post_task(ThreadId::UI, Some(&mut task));
@@ -2062,6 +2091,7 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
                 let running = st.task_active || control_busy(&st);
                 if !st.stopped && running {
                     st.taken_over = true;
+                    st.needs_user = false;
                     st.pointer = None;
                 }
             }
@@ -2074,10 +2104,11 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
                 let now = control_now_ms();
                 let mut st = control_state().lock().unwrap();
                 tick_completed(&mut st, now);
-                if st.last_activity_ms.is_some() || st.taken_over || st.task_active {
+                if st.last_activity_ms.is_some() || st.taken_over || st.task_active || st.needs_user {
                     // Abort = pause the AI: no page / Space / window is touched here.
                     st.stopped = true;
                     st.taken_over = false;
+                    st.needs_user = false;
                     st.last_activity_ms = None;
                     st.pointer = None;
                 }
@@ -2093,6 +2124,7 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
                 tick_completed(&mut st, now);
                 st.taken_over = false;
                 st.stopped = false;
+                st.needs_user = false;
                 st.completed_until_ms = None;
                 st.pointer = None;
                 if st.task_active {
@@ -2601,9 +2633,10 @@ fn pill_primary_action() {
         let now = control_now_ms();
         let mut st = control_state().lock().unwrap();
         tick_completed(&mut st, now);
-        if st.stopped || st.taken_over {
+        if st.stopped || st.taken_over || st.needs_user {
             st.stopped = false;
             st.taken_over = false;
+            st.needs_user = false;
             st.completed_until_ms = None;
             st.pointer = None;
             if st.task_active {
@@ -2616,6 +2649,7 @@ fn pill_primary_action() {
             let running = st.task_active || control_busy(&st);
             if running {
                 st.taken_over = true;
+                st.needs_user = false;
                 st.pointer = None;
             }
         }
@@ -2631,11 +2665,12 @@ fn pill_stop_action() {
         let now = control_now_ms();
         let mut st = control_state().lock().unwrap();
         tick_completed(&mut st, now);
-        if st.last_activity_ms.is_none() && !st.taken_over && !st.task_active {
+        if st.last_activity_ms.is_none() && !st.taken_over && !st.task_active && !st.needs_user {
             return;
         }
         st.stopped = true;
         st.taken_over = false;
+        st.needs_user = false;
         st.last_activity_ms = None;
         st.pointer = None;
     }
@@ -2663,6 +2698,7 @@ fn pill_dismiss_action() {
         }
         st.stopped = false;
         st.taken_over = false;
+        st.needs_user = false;
         st.task_active = false;
         st.last_activity_ms = None;
         st.pointer = None;
@@ -2687,6 +2723,7 @@ const AGENT_TEXT_BUSY: u32 = 0xFF8AB4F8;
 const AGENT_TEXT_TAKEN: u32 = 0xFFA0A8B2;
 const AGENT_TEXT_STOPPED: u32 = 0xFFF28B82;
 const AGENT_TEXT_DONE: u32 = 0xFF81C995;
+const AGENT_TEXT_NEEDS: u32 = 0xFFFDD663;
 
 fn agent_label_colors(button: &LabelButton, normal: u32, hover: u32, pressed: u32) {
     for (state, color) in [
@@ -2828,6 +2865,7 @@ fn style_agent_window(w: &AgentWindowUi, mode: u8) {
     let color = match mode {
         2 => AGENT_TEXT_STOPPED,
         3 => AGENT_TEXT_TAKEN,
+        5 => AGENT_TEXT_NEEDS,
         4 => AGENT_TEXT_DONE,
         _ => AGENT_TEXT_BUSY,
     };
@@ -3078,6 +3116,7 @@ wrap_task! {
                 if st.task_space == self.space_id {
                     st.stopped = false;
                     st.taken_over = false;
+                    st.needs_user = false;
                     st.task_active = false;
                     st.last_activity_ms = None;
                     st.pointer = None;
@@ -3343,15 +3382,19 @@ fn sync_agent_windows() {
         2
     } else if snap.taken_over {
         3
+    } else if snap.needs_user {
+        5
     } else if snap.completed && !snap.task_active && !snap.busy {
         4
     } else {
         1
     };
-    let active = snap.task_active || snap.busy || snap.stopped || snap.taken_over || snap.completed;
+    let active =
+        snap.task_active || snap.busy || snap.stopped || snap.taken_over || snap.needs_user || snap.completed;
     let (status, primary, stop_visible) = match mode {
         2 => ("任务已终止", "恢复 AI", false),
         3 => ("你正在控制", "交还给 Agent", true),
+        5 => ("需要你处理", "接管", true),
         4 => ("任务已完成", "", false),
         _ => ("Agent 正在控制", "接管", true),
     };
@@ -3869,6 +3912,8 @@ fn startup_url_from(cmd_line: &CommandLine) -> String {
 thread_local! {
     /// Last colour painted on the ▦ Space button (skip redundant CEF image uploads).
     static SPACE_ICON_KEY: Cell<u32> = const { Cell::new(u32::MAX) };
+    /// Last "需要你处理" dot state painted on the ▦ Space button (0.7.32).
+    static SPACE_DOT_KEY: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Refresh the Space overview button (ego-style 2×2 grid glyph at the right of the tab bar).
@@ -3878,6 +3923,8 @@ thread_local! {
 fn update_space_button(ui: &UiHandles) {
     let snap = control_snapshot();
     let color = if snap.stopped {
+        ICON_RED_SOFT
+    } else if snap.needs_user {
         ICON_RED_SOFT
     } else if snap.taken_over {
         ICON_GRAY
@@ -3899,6 +3946,22 @@ fn update_space_button(ui: &UiHandles) {
     });
     if changed {
         set_icon_states(&ui.space_button, 0xE8A9, color, color, color, 16);
+    }
+    // 0.7.32: a red dot (●) on the ▦ Space button while the Agent needs the user (handoff).
+    let dot = snap.needs_user;
+    let dot_changed = SPACE_DOT_KEY.with(|c| {
+        if c.get() == dot {
+            false
+        } else {
+            c.set(dot);
+            true
+        }
+    });
+    if dot_changed {
+        ui.space_button.set_text(Some(&CefString::from(if dot { "●" } else { "" })));
+        for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+            ui.space_button.set_text_color(state, if dot { ICON_RED_SOFT } else { ICON_GRAY });
+        }
     }
     // No native tooltip here: hovering the ▦ button shows the rich Space preview card instead.
     ui.space_button.set_tooltip_text(None);
@@ -7033,12 +7096,23 @@ fn overview_snapshot() -> Vec<overview_page::OverviewSpace> {
                     .active_id
                     .and_then(|id| s.tabs.iter().find(|t| t.id == id))
                     .or_else(|| s.tabs.first());
+                let state = if s.id == task_space && snap.needs_user {
+                    "needs_user"
+                } else if s.id == task_space
+                    && (snap.task_active || snap.busy)
+                    && !snap.taken_over
+                    && !snap.stopped
+                {
+                    "agent"
+                } else {
+                    ""
+                };
                 overview_page::OverviewSpace {
                     index: i,
                     name: s.name.clone(),
                     color: s.color,
                     ownership: s.ownership.clone(),
-                    state: String::new(),
+                    state: state.to_string(),
                     tabs: s.tabs.len(),
                     title: active_tab.map(|t| t.title.clone()).unwrap_or_default(),
                     url: active_tab.map(|t| t.url.clone()).unwrap_or_default(),
@@ -7049,29 +7123,10 @@ fn overview_snapshot() -> Vec<overview_page::OverviewSpace> {
     })
 }
 
-/// AI control state shown as a status chip in the Space overview header.
-fn overview_ai_status() -> &'static str {
-    let snap = control_snapshot();
-    if snap.stopped {
-        "stopped"
-    } else if snap.taken_over {
-        "taken"
-    } else if snap.task_active || snap.busy {
-        "busy"
-    } else if snap.completed {
-        "completed"
-    } else {
-        ""
-    }
-}
-
 fn overview_data_url() -> String {
     let notice = overview_notice();
-    let html = overview_page::render_with(
-        &overview_snapshot(),
-        overview_ai_status(),
-        &notice,
-    );
+    // 0.7.32: no global header chip any more — each Space card carries its own state.
+    let html = overview_page::render_with(&overview_snapshot(), "", &notice);
     format!(
         "data:text/html;charset=utf-8;base64,{}",
         B64.encode(html.as_bytes())
@@ -11189,6 +11244,7 @@ fn close_space_now(id: u64) -> bool {
         let mut st = control_state().lock().unwrap();
         if st.task_space == id {
             st.task_space = 0;
+            st.needs_user = false;
         }
     }
     apply_control_ui();
@@ -16780,6 +16836,160 @@ mod tests {
         assert!(has_cmdline_switch(&once, "--test-type"));
         assert!(!has_cmdline_switch(&once, "--test"));
         assert!(has_cmdline_switch("x --test-type=1", "--test-type"));
+    }
+
+    #[test]
+    fn popup_owner_resolves_by_opener_browser_id() {
+        let spaces = vec![(1u64, vec![10i32, 11]), (13, vec![20])];
+        assert_eq!(resolve_popup_owner(&spaces, 10), Some(1));
+        assert_eq!(resolve_popup_owner(&spaces, 11), Some(1));
+        assert_eq!(resolve_popup_owner(&spaces, 20), Some(13));
+        assert_eq!(resolve_popup_owner(&spaces, 99), None);
+        assert_eq!(resolve_popup_owner(&spaces, -1), None);
+        assert_eq!(resolve_popup_owner(&spaces, 0), None);
+        assert_eq!(resolve_popup_owner(&[], 10), None);
+    }
+
+    #[test]
+    fn startup_filter_drops_historical_empty_spaces() {
+        // Real profile sample from 2026-12-28 (ICP备案 run): Space 1 has the console tab,
+        // ids 2..7 are empty user Spaces (4..7 are historical "Agent 任务"), 13 is the agent
+        // task Space.
+        let spaces_json = r#"[
+          {"id":1,"name":"Space 1","color":4279923688,"origin":"user","ownership":"user"},
+          {"id":2,"name":"S-1 找对标 · RMB浏览器赛道","color":4279795768,"origin":"user","ownership":"user"},
+          {"id":3,"name":"视频法-采集边界实测","color":4293096448,"origin":"user","ownership":"user"},
+          {"id":4,"name":"Agent 任务","color":4286267364,"origin":"user","ownership":"user"},
+          {"id":5,"name":"Agent 任务","color":4292423717,"origin":"user","ownership":"user"},
+          {"id":6,"name":"Agent 任务","color":4278228616,"origin":"user","ownership":"user"},
+          {"id":7,"name":"Agent 任务","color":4279923688,"origin":"user","ownership":"user"},
+          {"id":13,"name":"Agent 任务","color":4293096448,"origin":"agent","ownership":"agent"}
+        ]"#;
+        let session_json = r#"{"active_space":1,"spaces":[
+          {"id":1,"tabs":[{"url":"https://console.cloud.tencent.com/beian/manage/process/30179817194725301/website","title":"我的备案 - ICP备案 - 控制台"}],"active":0},
+          {"id":2,"tabs":[],"active":0},{"id":3,"tabs":[],"active":0},
+          {"id":4,"tabs":[],"active":0},{"id":5,"tabs":[],"active":0},
+          {"id":6,"tabs":[],"active":0},{"id":7,"tabs":[],"active":0},
+          {"id":13,"tabs":[],"active":0}
+        ]}"#;
+        let dir = std::env::temp_dir().join(format!(
+            "rmb-space-filter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("spaces.json"), spaces_json).unwrap();
+        std::fs::write(dir.join("session.json"), session_json).unwrap();
+        let saved: Vec<SavedSpace> = serde_json::from_str(spaces_json).unwrap();
+        let counts = session_tab_counts(&dir);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&0));
+        let active = session_active_space(&dir);
+        assert_eq!(active, Some(1));
+        let (kept, removed) = filter_saved_spaces(saved, &counts, active);
+        let kept_ids: Vec<u64> = kept.iter().map(|s| s.id).collect();
+        let removed_ids: Vec<u64> = removed.iter().map(|(id, _)| *id).collect();
+        // Space 1 (active, has a tab) and Space 13 (agent) stay in the saved list; the six
+        // empty user Spaces (2..7) are dropped. The restore loop still drops agent&&agent.
+        assert_eq!(kept_ids, vec![1, 13]);
+        assert_eq!(removed_ids, vec![2, 3, 4, 5, 6, 7]);
+        // Never drop the last Space: an all-empty list still keeps one.
+        let only_empty: Vec<SavedSpace> = serde_json::from_str(
+            r#"[{"id":9,"name":"Space 9","color":4279923688,"origin":"user","ownership":"user"}]"#,
+        )
+        .unwrap();
+        let (kept1, removed1) = filter_saved_spaces(only_empty, &counts, Some(9));
+        assert_eq!(kept1.len(), 1);
+        assert!(removed1.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_moves_legacy_space_dirs_and_backs_up_spaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "rmb-space-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(dir.join("Default")).unwrap();
+        std::fs::write(dir.join("Default").join("Cookies"), b"main-profile-cookie").unwrap();
+        std::fs::write(dir.join("spaces.json"), b"[{\"id\":1}]").unwrap();
+        std::fs::create_dir_all(dir.join("space-1")).unwrap();
+        std::fs::write(dir.join("space-1").join("Preferences"), b"{}").unwrap();
+        std::fs::create_dir_all(dir.join("space-16")).unwrap();
+        std::fs::write(dir.join("space-16").join("Cache"), vec![0u8; 2048]).unwrap();
+        std::fs::create_dir_all(dir.join("spaces").join("space-2")).unwrap();
+        let legacy = legacy_space_dirs(&dir);
+        assert_eq!(legacy.len(), 3, "space-1, space-16 and spaces/ are legacy");
+        let stamp = "20261228-120000";
+        let bak = backup_spaces_json(&dir, stamp).expect("spaces.json backup");
+        assert!(bak.exists());
+        assert!(dir.join(format!("spaces.json.bak-{stamp}")).exists());
+        let report = migrate_space_dirs(&dir, stamp);
+        assert_eq!(report.dirs, 3);
+        assert!(report.bytes >= 2048);
+        let backup_dir = dir.join(format!("spaces.bak-{stamp}"));
+        assert!(backup_dir.join("space-1").join("Preferences").exists());
+        assert!(backup_dir.join("space-16").join("Cache").exists());
+        assert!(backup_dir.join("spaces").join("space-2").exists());
+        assert!(!dir.join("space-1").exists());
+        assert!(!dir.join("space-16").exists());
+        assert!(!dir.join("spaces").exists());
+        // Main profile data is never touched.
+        assert!(dir.join("Default").join("Cookies").exists());
+        assert!(legacy_space_dirs(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_task_handoff_resume_transitions() {
+        let fresh = || ControlState {
+            last_activity_ms: None,
+            taken_over: false,
+            stopped: false,
+            tool: String::new(),
+            task_title: String::new(),
+            pointer: None,
+            pointer_seq: 0,
+            task_active: false,
+            completed_until_ms: None,
+            task_space: 0,
+            needs_user: false,
+        };
+        let mut st = fresh();
+        apply_control_task_op(&mut st, "start", Some("ICP备案".to_string()), 100);
+        assert!(st.task_active && !st.needs_user);
+        assert_eq!(st.task_title, "ICP备案");
+        // handoff: task stays active, needs_user set, activity refreshed.
+        apply_control_task_op(&mut st, "handoff", None, 200);
+        assert!(st.needs_user && st.task_active);
+        assert_eq!(st.last_activity_ms, Some(200));
+        // resume: back to busy with the same title.
+        apply_control_task_op(&mut st, "resume", None, 300);
+        assert!(!st.needs_user && st.task_active);
+        assert_eq!(st.last_activity_ms, Some(300));
+        // Same-title start resumes after handoff (clears needs_user, keeps title).
+        apply_control_task_op(&mut st, "handoff", None, 400);
+        assert!(st.needs_user);
+        apply_control_task_op(&mut st, "start", Some("ICP备案".to_string()), 500);
+        assert!(!st.needs_user && st.task_active);
+        // end clears needs_user and starts the completion flash.
+        apply_control_task_op(&mut st, "handoff", None, 600);
+        apply_control_task_op(&mut st, "end", None, 700);
+        assert!(!st.needs_user && !st.task_active);
+        assert_eq!(st.completed_until_ms, Some(700 + COMPLETED_FLASH_MS));
+        // A stopped task cannot hand off.
+        let mut stopped = fresh();
+        apply_control_task_op(&mut stopped, "start", Some("x".to_string()), 10);
+        stopped.stopped = true;
+        apply_control_task_op(&mut stopped, "handoff", None, 20);
+        assert!(!stopped.needs_user);
     }
 
     #[test]
