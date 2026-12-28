@@ -1,10 +1,9 @@
 #![allow(dead_code)]
-// 0.7.28: the main-window task bar was replaced by the per-task Agent window bar; this module is kept for legacy state helpers.
-//! Native GDI child window for the AI task bar (bottom-centre of the main window).
+//! Native GDI child window for the AI task bar (bottom-centre of the Agent task window).
 //!
 //! Why not a CEF Views overlay (`Window::add_overlay_view`)? That overlay swallows mouse
-//! input for the whole main window's Views layer: the address bar, toolbar buttons and
-//! bookmark chips stop reacting to clicks (even while the overlay is hidden and even with
+//! input for the whole window's Views layer: the address bar, toolbar buttons and bookmark
+//! chips stop reacting to clicks (even while the overlay is hidden and even with
 //! `can_activate = 0`). A plain Win32 child window only owns its own small rectangle, so
 //! the rest of the browser keeps working.
 //!
@@ -14,8 +13,9 @@
 //! States (ego-aligned):
 //!   Busy      正在跑任务：Agent 正在控制 + 旋转蓝色进度环 + [接管][终止任务]
 //!   Taken     用户点了接管：你正在控制 + 静止灰环 + [交还给 Agent][终止任务]
-//!   Stopped   用户点了终止：任务已终止 + 静止红环 + [恢复 AI]
+//!   Stopped   用户点了终止：任务已终止 + 静止红环 + [恢复 AI][结束任务]
 //!   Completed 任务刚结束：任务已完成 + 绿星，2.5s 后自动收起（无按钮）
+//!   NeedsUser 0.7.34: Agent 交回给用户：需要你处理 + 琥珀环 + [接管][终止任务]
 //! The bar stays up for the whole task (driven by `task_active`, not the 10s activity lease);
 //! the lease only flips the spinner between fast/slow (`anim_fast`).
 //!
@@ -25,11 +25,125 @@
 //!   - buttons: filled pill capsules — neutral (接管), blue accent (交还 / 恢复 AI),
 //!     dark red-outline (终止任务) — each with a brighter hover state; the rects never move.
 //!
+//! 0.7.28–0.7.33 this bar was only used by the (removed) main-window task bar and the Agent
+//! window carried a CEF Views strip instead; 0.7.34 docks this native pill back onto the
+//! Agent task window (`init(agent_hwnd, ..)` from the window's `on_window_created`).
+//!
 //! UI-thread only (created from `on_window_created`, repainted by `update` on the UI thread
 //! and by the window procedure).
 
-#![cfg(windows)]
+/// Visual state of the task bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PillMode {
+    /// AI is driving the browser: [接管] [终止任务].
+    Busy = 0,
+    /// User clicked 接管: [交还给 Agent] [终止任务].
+    Taken = 1,
+    /// User clicked 终止任务: [恢复 AI] [结束任务].
+    Stopped = 2,
+    /// Task just ended: a 2.5s "任务已完成" flash with no buttons.
+    Completed = 3,
+    /// 0.7.34: the AI handed a manual step to the user: [接管] [终止任务], amber.
+    NeedsUser = 4,
+}
 
+/// Which button the user clicked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PillAction {
+    /// 接管 / 交还 AI / 恢复 AI
+    Primary,
+    /// 终止任务
+    Stop,
+    /// 结束任务（终止态下的「结束任务」出口：关掉任务条并清掉任务状态，标签与空间保留）
+    Dismiss,
+}
+
+pub const TITLE_BUSY: &str = "Agent 任务";
+pub const STATUS_BUSY: &str = "Agent 正在控制";
+pub const STATUS_TAKEN: &str = "你正在控制";
+pub const STATUS_STOPPED: &str = "任务已终止";
+pub const STATUS_COMPLETED: &str = "任务已完成";
+pub const STATUS_NEEDS_USER: &str = "需要你处理";
+/// 0.7.33/0.7.34: status line flashed for ~1.6 s after the input shield swallowed a click on
+/// the locked page. The single source of this text: `compute_layout` reserves its width in
+/// Busy so the bar does not jump while the hint is up.
+pub const STATUS_SHIELD_HINT: &str = "Agent 正在控制 · 点「接管」解锁";
+const ACTION_HANDOFF: &str = "接管";
+const ACTION_RESUME_AI: &str = "交还给 Agent";
+const ACTION_RESTORE: &str = "恢复 AI";
+const ACTION_STOP: &str = "终止任务";
+const ACTION_DISMISS: &str = "结束任务";
+
+/// Label of the primary button for a mode (pure; unit-tested on every platform).
+pub fn primary_label(mode: PillMode) -> &'static str {
+    match mode {
+        PillMode::Busy => ACTION_HANDOFF,
+        PillMode::Taken => ACTION_RESUME_AI,
+        PillMode::Stopped => ACTION_RESTORE,
+        PillMode::Completed => "",
+        PillMode::NeedsUser => ACTION_HANDOFF,
+    }
+}
+
+/// Status line colour token of a mode (pure; `u32` is a COLORREF, 0x00BBGGRR).
+pub fn status_color(mode: PillMode) -> u32 {
+    match mode {
+        PillMode::Busy => rgb(138, 180, 248),    // #8AB4F8
+        PillMode::Taken => rgb(160, 168, 178),   // #A0A8B2
+        PillMode::Stopped => rgb(242, 139, 130), // #F28B82
+        PillMode::Completed => rgb(129, 201, 149), // #81C995
+        PillMode::NeedsUser => rgb(253, 214, 99), // #FDD663
+    }
+}
+
+/// The primary capsule is the blue accent in Taken/Stopped, neutral otherwise.
+pub fn primary_accent(mode: PillMode) -> bool {
+    matches!(mode, PillMode::Taken | PillMode::Stopped)
+}
+
+// COLORREF = 0x00BBGGRR; `rgb()` keeps the channel order readable.
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[cfg(not(windows))]
+pub fn init(_parent: isize, _on_action: fn(PillAction)) {}
+#[cfg(not(windows))]
+pub fn detach(_parent: isize) {}
+#[cfg(not(windows))]
+pub fn parent_hwnd() -> isize {
+    0
+}
+#[cfg(not(windows))]
+pub fn screen_rect() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+#[cfg(not(windows))]
+pub fn update(_visible: bool, _mode: PillMode, _title: &str, _status: &str) {}
+#[cfg(not(windows))]
+pub fn raise() {}
+#[cfg(not(windows))]
+pub fn refresh() {}
+#[cfg(not(windows))]
+pub fn dpi_scale() -> f32 {
+    1.0
+}
+#[cfg(not(windows))]
+pub fn client_size() -> Option<(i32, i32)> {
+    None
+}
+#[cfg(not(windows))]
+pub fn covered_by_sibling() -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn debug_rects() -> Option<(i32, i32, i32, i32, i32, i32, i32, i32)> {
+    None
+}
+
+#[cfg(windows)]
+mod win {
+use super::*;
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -46,7 +160,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClassNameW, GetClientRect, GetWindow, KillTimer,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetClientRect, GetWindow, KillTimer,
     LoadCursorW, RegisterClassExW, SetCursor, SetTimer, SetWindowPos, ShowWindow, GW_HWNDPREV,
     HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNA, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
@@ -57,35 +171,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const CLASS_NAME: &str = "RmbControlPill";
-
-/// Visual state of the task bar.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PillMode {
-    /// AI is driving the browser: [接管] [终止任务].
-    Busy = 0,
-    /// User clicked 接管: [交还给 Agent] [终止任务].
-    Taken = 1,
-    /// User clicked 终止任务: [恢复 AI].
-    Stopped = 2,
-    /// Task just ended: a 2.5s "任务已完成" flash with no buttons.
-    Completed = 3,
-}
-
-/// Which button the user clicked.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PillAction {
-    /// 接管 / 交还 AI / 恢复 AI
-    Primary,
-    /// 终止任务
-    Stop,
-    /// 结束任务（终止态下的「结束任务」出口：关掉任务条并清掉任务状态，标签与空间保留）
-    Dismiss,
-}
-
-// COLORREF = 0x00BBGGRR; `rgb()` keeps the channel order readable.
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
-}
 
 /// Bar fill gradient (top, bottom). The bar is a dark capsule in both themes; the dark
 /// theme lifts the top stop so it still separates from a dark page.
@@ -130,28 +215,14 @@ fn stop_grad(hovered: bool) -> (u32, u32, u32) {
 }
 const COLOR_ICON_FG: u32 = rgb(240, 244, 249); // #F0F4F9
 const COLOR_TITLE: u32 = rgb(246, 248, 251); // #F6F8FB
-const COLOR_STATUS_BUSY: u32 = rgb(138, 180, 248); // #8AB4F8
-const COLOR_STATUS_TAKEN: u32 = rgb(160, 168, 178); // #A0A8B2
-const COLOR_STATUS_STOPPED: u32 = rgb(242, 139, 130); // #F28B82
 const COLOR_ACTION: u32 = rgb(246, 248, 251); // #F6F8FB
 const COLOR_ACTION_ACCENT: u32 = rgb(255, 255, 255); // #FFFFFF on the accent capsule
 const COLOR_STOP: u32 = rgb(255, 138, 128); // #FF8A80
-const COLOR_STATUS_COMPLETED: u32 = rgb(129, 201, 149); // #81C995
+const COLOR_STATUS_BUSY: u32 = rgb(138, 180, 248); // #8AB4F8
 const COLOR_ICON_TAKEN: u32 = rgb(160, 168, 178); // #A0A8B2
 const COLOR_RING_DIM1: u32 = rgb(94, 134, 192); // #5E86C0
 const COLOR_RING_DIM2: u32 = rgb(63, 90, 133); // #3F5A85
 const COLOR_SEP: u32 = rgb(60, 68, 82); // #3C4452
-
-pub const TITLE_BUSY: &str = "Agent 任务";
-pub const STATUS_BUSY: &str = "Agent 正在控制";
-pub const STATUS_TAKEN: &str = "你正在控制";
-pub const STATUS_STOPPED: &str = "任务已终止";
-pub const STATUS_COMPLETED: &str = "任务已完成";
-const ACTION_HANDOFF: &str = "接管";
-const ACTION_RESUME_AI: &str = "交还给 Agent";
-const ACTION_RESTORE: &str = "恢复 AI";
-const ACTION_STOP: &str = "终止任务";
-const ACTION_DISMISS: &str = "结束任务";
 /// Timer id for the busy spinner (WM_TIMER).
 const ANIM_TIMER_ID: usize = 1;
 /// Spinner frame interval (ms): 8 steps ≈ 640ms per turn.
@@ -173,6 +244,9 @@ struct Pill {
     /// True while the WM_TIMER spinner is armed.
     timer_on: bool,
     layout: Layout,
+    /// Last (x, y, w, h) the child window was placed at, so `update` can skip redundant
+    /// `SetWindowPos` / region work when the parent did not move or resize.
+    placed: Option<(i32, i32, i32, i32)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -228,12 +302,15 @@ fn class_registered() -> bool {
 }
 
 /// Create the (hidden) task bar as a child of `parent`. `on_action` runs on the UI thread when
-/// the user clicks a button.
+/// the user clicks a button. Re-calling it re-binds the single pill to another parent window
+/// (the Agent window is recreated for every new task Space); the previous child is destroyed
+/// first so no stale HWND is ever left behind.
 pub fn init(parent: isize, on_action: fn(PillAction)) {
     let parent = parent as HWND;
     if parent.is_null() || !class_registered() {
         return;
     }
+    detach_all();
     unsafe {
         let name = wide(CLASS_NAME);
         let title = wide("");
@@ -274,13 +351,78 @@ pub fn init(parent: isize, on_action: fn(PillAction)) {
                 anim_phase: 0,
                 timer_on: false,
                 layout: Layout::default(),
+                placed: None,
             });
         }
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 
-/// Device pixel ratio of the main window (e.g. 1.5 at 150% scaling).
+/// Destroy the current pill child (if any) and forget it. Used before re-binding in `init`.
+fn detach_all() {
+    let old = PILL.lock().unwrap().take();
+    if let Some(p) = old {
+        unsafe {
+            if p.timer_on {
+                KillTimer(p.hwnd, ANIM_TIMER_ID);
+            }
+            let _ = ShowWindow(p.hwnd, SW_HIDE);
+            DestroyWindow(p.hwnd);
+        }
+    }
+}
+
+/// Unbind the pill when its parent window is being destroyed: hides and destroys the child
+/// so the global state never points at a dead HWND (a later `init` binds the next Agent
+/// window). No-op when the pill belongs to another window. UI thread only.
+pub fn detach(parent: isize) {
+    let parent = parent as HWND;
+    if parent.is_null() {
+        return;
+    }
+    let mine = PILL
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|p| p.parent == parent)
+        .unwrap_or(false);
+    if mine {
+        detach_all();
+    }
+}
+
+/// HWND of the window the pill is currently a child of (0 = unbound). UI thread only.
+pub fn parent_hwnd() -> isize {
+    PILL.lock()
+        .unwrap()
+        .as_ref()
+        .map(|p| p.parent as isize)
+        .unwrap_or(0)
+}
+
+/// Screen rect (physical px) of the visible pill, or `None` while it is hidden. Used by the
+/// window aura to cut the capsule out of its glow (the pill is a child of the Agent window,
+/// so a top-level aura would otherwise tint it).
+pub fn screen_rect() -> Option<(i32, i32, i32, i32)> {
+    let hwnd = {
+        let guard = PILL.lock().unwrap();
+        match guard.as_ref() {
+            Some(p) if p.visible => p.hwnd,
+            _ => return None,
+        }
+    };
+    let mut r = RECT::default();
+    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r) } == 0 {
+        return None;
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((r.left, r.top, w, h))
+}
+
+/// Device pixel ratio of the pill's parent window (e.g. 1.5 at 150% scaling).
 pub fn dpi_scale() -> f32 {
     PILL.lock()
         .unwrap()
@@ -302,18 +444,20 @@ pub fn client_size() -> Option<(i32, i32)> {
 
 /// Show/hide the task bar, update its texts and re-dock it bottom-centre. UI thread only.
 pub fn update(visible: bool, mode: PillMode, title: &str, status: &str) {
-    let (hwnd, parent, layout, arm_timer, disarm_timer) = {
+    let (hwnd, parent, layout, arm_timer, disarm_timer, relayout, show_changed) = {
         let mut guard = PILL.lock().unwrap();
         let Some(p) = guard.as_mut() else {
             return;
         };
-        if p.mode != mode || p.title != title || p.status != status || p.layout.w == 0 {
+        let relayout = p.mode != mode || p.title != title || p.status != status || p.layout.w == 0;
+        if relayout {
             p.layout = compute_layout(p.dpi, mode, title, status);
             p.mode = mode;
             p.title = title.to_string();
             p.status = status.to_string();
         }
-        if p.visible != visible {
+        let show_changed = p.visible != visible;
+        if show_changed {
             p.visible = visible;
             if !visible {
                 p.hover = 0;
@@ -328,7 +472,7 @@ pub fn update(visible: bool, mode: PillMode, title: &str, status: &str) {
         if disarm_timer {
             p.timer_on = false;
         }
-        (p.hwnd, p.parent, p.layout, arm_timer, disarm_timer)
+        (p.hwnd, p.parent, p.layout, arm_timer, disarm_timer, relayout, show_changed)
     };
     unsafe {
         if arm_timer {
@@ -341,18 +485,49 @@ pub fn update(visible: bool, mode: PillMode, title: &str, status: &str) {
         let margin = (14.0 * layout.scale).round() as i32;
         let x = ((cr.right - layout.w) / 2).max(0);
         let y = (cr.bottom - layout.h - margin).max(0);
-        // Raise above CEF's render widget window: it is created after us and otherwise
-        // sits on top in the sibling z-order, swallowing clicks aimed at our buttons.
-        SetWindowPos(hwnd, HWND_TOP, x, y, layout.w, layout.h, SWP_NOACTIVATE);
-        let radius = (14.0 * layout.scale).round() as i32;
-        let rgn = CreateRoundRectRgn(0, 0, layout.w + 1, layout.h + 1, radius * 2, radius * 2);
-        if !rgn.is_null() {
-            SetWindowRgn(hwnd, rgn, 1);
+        let geo = (x, y, layout.w, layout.h);
+        let moved = {
+            let mut guard = PILL.lock().unwrap();
+            match guard.as_mut() {
+                Some(p) if p.hwnd == hwnd => {
+                    if p.placed == Some(geo) && !relayout && !show_changed {
+                        false
+                    } else {
+                        p.placed = Some(geo);
+                        true
+                    }
+                }
+                _ => true,
+            }
+        };
+        if moved {
+            // Raise above CEF's render widget window: it is created after us and otherwise
+            // sits on top in the sibling z-order, swallowing clicks aimed at our buttons.
+            SetWindowPos(hwnd, HWND_TOP, x, y, layout.w, layout.h, SWP_NOACTIVATE);
+            let radius = (14.0 * layout.scale).round() as i32;
+            let rgn = CreateRoundRectRgn(0, 0, layout.w + 1, layout.h + 1, radius * 2, radius * 2);
+            if !rgn.is_null() {
+                SetWindowRgn(hwnd, rgn, 1);
+            }
+            ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
         }
-        ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
-        if visible {
+        if visible && (moved || relayout || show_changed) {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
+    }
+}
+
+/// Force a repaint of the visible pill (theme change: the palette is read at paint time).
+pub fn refresh() {
+    let hwnd = {
+        let guard = PILL.lock().unwrap();
+        match guard.as_ref() {
+            Some(p) if p.visible => p.hwnd,
+            _ => return,
+        }
+    };
+    unsafe {
+        InvalidateRect(hwnd, std::ptr::null(), 0);
     }
 }
 
@@ -443,16 +618,6 @@ fn text_width(font_px: i32, weight: i32, text: &str) -> i32 {
     }
 }
 
-/// Label of the primary button for a mode.
-fn primary_label(mode: PillMode) -> &'static str {
-    match mode {
-        PillMode::Busy => ACTION_HANDOFF,
-        PillMode::Taken => ACTION_RESUME_AI,
-        PillMode::Stopped => ACTION_RESTORE,
-        PillMode::Completed => "",
-    }
-}
-
 /// Width of the primary button: the widest of all primary labels so the bar never changes
 /// width (and its buttons never shift under the cursor) when the state flips.
 fn primary_button_text_width(btn_px: i32) -> i32 {
@@ -476,7 +641,14 @@ fn compute_layout(dpi: u32, mode: PillMode, title: &str, status: &str) -> Layout
 
     let title_w = text_width(title_px, FW_SEMIBOLD as i32, title);
     let status_w = text_width(status_px, FW_NORMAL as i32, status);
-    let text_w = title_w.max(status_w);
+    // 0.7.34: Busy reserves the width of the blocked-click hint so the status flash
+    // (`STATUS_SHIELD_HINT`) never makes the bar jump left/right under the cursor.
+    let hint_w = if mode == PillMode::Busy {
+        text_width(status_px, FW_NORMAL as i32, STATUS_SHIELD_HINT)
+    } else {
+        0
+    };
+    let text_w = title_w.max(status_w).max(hint_w);
 
     let sep_x = text_x + text_w + (12.0 * scale).round() as i32;
 
@@ -485,11 +657,11 @@ fn compute_layout(dpi: u32, mode: PillMode, title: &str, status: &str) -> Layout
     let btn_bottom = btn_top + btn_h;
     let btn_pad = (14.0 * scale).round() as i32;
 
-    // Busy and Taken both show [primary][终止任务]; Stopped shows [恢复 AI] only; Completed
-    // shows no buttons. The rects (and so the bar width) are always reserved, so the bar
-    // does not jump when the state flips or the status text changes length.
+    // Busy / Taken / NeedsUser show [primary][终止任务]; Stopped shows [恢复 AI][结束任务];
+    // Completed shows no buttons. The rects (and so the bar width) are always reserved, so
+    // the bar does not jump when the state flips or the status text changes length.
     let interactive = mode != PillMode::Completed;
-    let show_stop = matches!(mode, PillMode::Busy | PillMode::Taken);
+    let show_stop = matches!(mode, PillMode::Busy | PillMode::Taken | PillMode::NeedsUser);
     let show_dismiss = mode == PillMode::Stopped;
     let primary_left = sep_x + (12.0 * scale).round() as i32;
     let primary_right = primary_left + primary_button_text_width(btn_px) + 2 * btn_pad;
@@ -679,8 +851,8 @@ unsafe fn paint(hwnd: HWND) {
     // Icon overlay: state ring + 4-point sparkle.
     {
         // State ring: 8 dots on a circle inside the disc. Busy is a rotating 3-dot comet
-        // (one step per WM_TIMER tick, see ANIM_INTERVAL_MS); Taken/Stopped are a static
-        // grey/red ring; Completed shows no ring.
+        // (one step per WM_TIMER tick, see ANIM_INTERVAL_MS); Taken/Stopped/NeedsUser are a
+        // static grey/red/amber ring; Completed shows no ring.
         if mode != PillMode::Completed {
             let ring_r = layout.icon_r as f64 * 0.74;
             let dot = ((1.55 * scale).round() as i32).max(1);
@@ -696,7 +868,8 @@ unsafe fn paint(hwnd: HWND) {
                         }
                     }
                     PillMode::Taken => (true, COLOR_ICON_TAKEN),
-                    _ => (true, COLOR_STATUS_STOPPED),
+                    PillMode::NeedsUser => (true, status_color(PillMode::NeedsUser)),
+                    _ => (true, status_color(PillMode::Stopped)),
                 };
                 if !draw {
                     continue;
@@ -726,7 +899,7 @@ unsafe fn paint(hwnd: HWND) {
         }
         let star_color = match mode {
             PillMode::Busy => COLOR_ICON_FG,
-            PillMode::Completed => COLOR_STATUS_COMPLETED,
+            PillMode::Completed | PillMode::NeedsUser => status_color(mode),
             PillMode::Taken | PillMode::Stopped => COLOR_ICON_TAKEN,
         };
         let star = CreateSolidBrush(star_color);
@@ -755,15 +928,7 @@ unsafe fn paint(hwnd: HWND) {
 
     let status_font = make_font(status_px, FW_NORMAL as i32);
     SelectObject(mem, status_font);
-    SetTextColor(
-        mem,
-        match mode {
-            PillMode::Busy => COLOR_STATUS_BUSY,
-            PillMode::Taken => COLOR_STATUS_TAKEN,
-            PillMode::Stopped => COLOR_STATUS_STOPPED,
-            PillMode::Completed => COLOR_STATUS_COMPLETED,
-        },
-    );
+    SetTextColor(mem, status_color(mode));
     let mut sr = RECT {
         left: layout.title_x,
         top: layout.status_top,
@@ -787,7 +952,7 @@ unsafe fn paint(hwnd: HWND) {
 
         let btn_radius = ((layout.btn_bottom - layout.btn_top) / 2).max(1);
         // Primary capsule: neutral for 接管, blue accent for 交还给 Agent / 恢复 AI.
-        let accent = matches!(mode, PillMode::Taken | PillMode::Stopped);
+        let accent = primary_accent(mode);
         let (pt, pb, pborder) = primary_grad(hover == 1, accent);
         fill_pill_grad(
             mem,
@@ -1031,3 +1196,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
+} // mod win
+
+#[cfg(windows)]
+pub use win::{
+    client_size, covered_by_sibling, debug_rects, detach, dpi_scale, init, parent_hwnd, raise,
+    refresh, screen_rect, update,
+};
