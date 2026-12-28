@@ -8692,6 +8692,230 @@ fn make_tab_widgets(
     Some((tab_panel, icon_button, title_button, audio_button, close_button))
 }
 
+/// Register an already-created BrowserView as a new tab in the Space `space_id` (0.7.32).
+/// Used by popup handling (`target=_blank` / `window.open`) so the new page stays in the
+/// Space that opened it instead of landing in whichever Space the main window shows:
+/// - an Agent task Space routes to its dedicated Agent window (`register_agent_tab`);
+/// - the main window's active Space behaves like `register_new_tab_ex` (tab chip + activate);
+/// - another user Space only gets the tab entry (its tab bar is rebuilt when switched to).
+/// Returns None when the Space no longer exists.
+fn register_new_tab_in_space_ex(
+    space_id: u64,
+    browser_view: BrowserView,
+    url: &str,
+    title: Option<&str>,
+    activate: bool,
+) -> Option<u64> {
+    let is_agent = UI.with(|cell| {
+        let borrow = cell.borrow();
+        borrow
+            .as_ref()
+            .and_then(|ui| {
+                ui.space_index_of(space_id)
+                    .map(|i| ui.spaces[i].origin == "agent" || agent_window_exists(space_id))
+            })
+            .unwrap_or(false)
+    });
+    if is_agent {
+        let _ = ensure_agent_window_for(space_id);
+        return register_agent_tab(space_id, browser_view, url);
+    }
+    let (id, is_main_active, overview_open, insert_index, incognito) = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let ui = borrow.as_mut()?;
+        let idx = ui.space_index_of(space_id)?;
+        ui.next_tab_id += 1;
+        let is_main_active = idx == ui.active_space;
+        let overview_open = ui.overview_open;
+        let space = &ui.spaces[idx];
+        Some((ui.next_tab_id, is_main_active, overview_open, space.tabs.len(), space.incognito))
+    })?;
+
+    let browser_id = browser_view.browser().map(|b| b.identifier());
+    let full_title = title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| title_from_url(url));
+    let initial_title = tab_label(&full_title, false);
+    dbg_ui!(
+        "[rmb-tab] register in space={space_id} id={id} insert_index={insert_index} browser_id={browser_id:?} main_active={is_main_active}"
+    );
+    let (tab_panel, icon_button, title_button, audio_button, close_button) =
+        make_tab_widgets(id, &initial_title, false)?;
+    let mut panel_view = View::from(&tab_panel);
+    let entry = TabEntry {
+        id,
+        browser_view,
+        browser_id,
+        tab_panel,
+        icon_button,
+        title_button,
+        audio_button,
+        close_button,
+        title: full_title,
+        url: url.to_string(),
+        incognito,
+        zoom: 0.0,
+        pinned: false,
+        audible: false,
+        muted: false,
+    };
+
+    let inserted = UI.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ui) = borrow.as_mut() else {
+            return false;
+        };
+        let Some(idx) = ui.space_index_of(space_id) else {
+            return false;
+        };
+        if is_main_active && !overview_open {
+            // Tabs go after the two leading chips and before the "+" button at the end.
+            ui.tab_bar.add_child_view_at(
+                Some(&mut panel_view),
+                insert_index as i32 + TAB_BAR_LEADING,
+            );
+        }
+        let space = &mut ui.spaces[idx];
+        space.tabs.push(entry);
+        if space.active_id.is_none() {
+            space.active_id = Some(id);
+        }
+        if is_main_active && !overview_open {
+            if let Some(t) = space.tabs.last() {
+                let normal = if space.active_id == Some(t.id) {
+                    ui_theme::colors().tab_active
+                } else {
+                    ui_theme::colors().tab_inactive
+                };
+                register_tab_hover(&View::from(&t.tab_panel), &t.tab_panel, t.id, normal);
+            }
+            layout_tab_bar(ui, false);
+        }
+        true
+    });
+    if !inserted {
+        return None;
+    }
+    dbg_ui!("[rmb-tab] inserted in space={space_id} id={id} activate={activate}");
+    favicon::apply_cached_to_tab(id);
+    if activate && is_main_active && !overview_open {
+        activate_tab(id);
+        dbg_ui!("[rmb-tab] activated id={id} in space={space_id}");
+    }
+    session_save();
+    Some(id)
+}
+
+/// Pure lookup for popup ownership (0.7.32): which Space owns the browser that opened a
+/// popup? `spaces` is `(space_id, browser ids of that Space's tabs)` in UI order; ids <= 0
+/// (unknown browser) never match.
+fn resolve_popup_owner(spaces: &[(u64, Vec<i32>)], parent_browser_id: i32) -> Option<u64> {
+    if parent_browser_id <= 0 {
+        return None;
+    }
+    spaces
+        .iter()
+        .find(|(_, ids)| ids.iter().any(|id| *id == parent_browser_id))
+        .map(|(sid, _)| *sid)
+}
+
+enum PopupLookup {
+    /// The popup's opener belongs to this Space.
+    Owner(u64),
+    /// Opener is unknown (e.g. a popup without an opener): fall back to the active Space.
+    NoOwner,
+    /// The UI state is borrowed right now (re-entrant callback): defer one UI turn.
+    Busy,
+}
+
+fn popup_owner_lookup(parent_browser_id: i32, parent_view: Option<&BrowserView>) -> PopupLookup {
+    UI.try_with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return PopupLookup::Busy;
+        };
+        let Some(ui) = borrow.as_ref() else {
+            return PopupLookup::NoOwner;
+        };
+        let ids: Vec<(u64, Vec<i32>)> = ui
+            .spaces
+            .iter()
+            .map(|s| {
+                (
+                    s.id,
+                    s.tabs
+                        .iter()
+                        .map(|t| {
+                            t.browser_id
+                                .or_else(|| t.browser_view.browser().map(|b| b.identifier()))
+                                .unwrap_or(-1)
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        if let Some(sid) = resolve_popup_owner(&ids, parent_browser_id) {
+            return PopupLookup::Owner(sid);
+        }
+        // Browser ids can be unknown before the browser is created: fall back to comparing
+        // the opener's BrowserView handle itself.
+        if let Some(bv) = parent_view {
+            if let Some((si, _)) = ui.locate(-1, Some(bv)) {
+                return PopupLookup::Owner(ui.spaces[si].id);
+            }
+        }
+        PopupLookup::NoOwner
+    })
+    .unwrap_or(PopupLookup::Busy)
+}
+
+/// Register a popup (`target=_blank` / `window.open`) in the Space that opened it (0.7.32).
+/// Returns true when the popup became a tab (or was deferred); false lets the caller fall
+/// back to a separate window (DevTools).
+fn register_popup_tab(
+    parent_browser_id: i32,
+    parent_view: Option<BrowserView>,
+    popup: BrowserView,
+    url: &str,
+) -> bool {
+    match popup_owner_lookup(parent_browser_id, parent_view.as_ref()) {
+        PopupLookup::Owner(space_id) => {
+            dbg_ui!("[rmb-popup] owner space={space_id} url={url}");
+            register_new_tab_in_space_ex(space_id, popup, url, None, true).is_some()
+        }
+        PopupLookup::NoOwner => {
+            dbg_ui!("[rmb-popup] no opener space; falling back to active space url={url}");
+            register_new_tab(popup, url).is_some()
+        }
+        PopupLookup::Busy => {
+            dbg_ui!("[rmb-popup] UI busy; deferring popup registration url={url}");
+            let mut task =
+                RmbPopupRegisterTask::new(parent_browser_id, parent_view, popup, url.to_string());
+            post_task(ThreadId::UI, Some(&mut task));
+            true
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbPopupRegisterTask {
+        parent_browser_id: i32,
+        parent_view: Option<BrowserView>,
+        popup: BrowserView,
+        url: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            let _ = register_popup_tab(
+                self.parent_browser_id,
+                self.parent_view.clone(),
+                self.popup.clone(),
+                &self.url,
+            );
+        }
+    }
+}
+
 /// Register an already-created BrowserView as a new tab in the active space, and activate it.
 fn register_new_tab(browser_view: BrowserView, url: &str) -> Option<u64> {
     register_new_tab_ex(browser_view, url, None, true)
@@ -13325,7 +13549,7 @@ wrap_browser_view_delegate! {
 
         fn on_popup_browser_view_created(
             &self,
-            _browser_view: Option<&mut BrowserView>,
+            browser_view: Option<&mut BrowserView>,
             popup_browser_view: Option<&mut BrowserView>,
             is_devtools: i32,
         ) -> i32 {
@@ -13333,14 +13557,22 @@ wrap_browser_view_delegate! {
             let Some(popup) = popup_browser_view.cloned() else {
                 return 0;
             };
-            // target=_blank / window.open from a tab opens as a new tab in the tab bar.
+            // target=_blank / window.open from a tab opens as a new tab in the SAME Space as
+            // its opener (0.7.32): an Agent Space popup goes to that Space's Agent window, a
+            // user Space popup to that Space — never into the main window's active Space.
             if is_devtools == 0 {
                 let url = popup
                     .browser()
                     .and_then(|b| b.main_frame())
                     .map(|f| CefString::from(&f.url()).to_string())
                     .unwrap_or_default();
-                if register_new_tab(popup.clone(), &url).is_some() {
+                let parent_browser_id = browser_view
+                    .as_ref()
+                    .and_then(|v| v.browser())
+                    .map(|b| b.identifier())
+                    .unwrap_or(-1);
+                let parent_view = browser_view.map(|v| v.clone());
+                if register_popup_tab(parent_browser_id, parent_view, popup.clone(), &url) {
                     return 1;
                 }
             }
