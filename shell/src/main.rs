@@ -3009,8 +3009,9 @@ wrap_window_delegate! {
     struct RmbAgentWindowDelegate {
         space_id: u64,
         root: RefCell<Option<Panel>>,
-        /// Native HWND of the Agent window (set once created), so the pill + aura can be
-        /// unbound from it when the window goes away.
+        // Native HWND of the Agent window (set once created), so the pill + aura can be
+        // unbound from it when the window goes away. (No `///` inside wrap_*! structs: the
+        // macro does not accept doc comments on fields.)
         hwnd: Cell<isize>,
     }
     impl ViewDelegate {
