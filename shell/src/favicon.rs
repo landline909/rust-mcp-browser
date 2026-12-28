@@ -240,6 +240,8 @@ pub fn apply_host_ui(host: &str) {
             }
         }
     });
+    // Torn-off / Agent windows keep their own tab chip outside the main tab bar.
+    crate::update_chrome_favicon(host, &png);
     // Rebuilding views outside the UI borrow block above.
     crate::schedule_bookmarks_refresh();
     let hist_open = crate::HIST_UI.with(|c| c.borrow().is_some());

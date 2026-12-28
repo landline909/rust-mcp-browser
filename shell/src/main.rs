@@ -2706,19 +2706,18 @@ fn create_agent_window_now(space_id: u64, title: &str) -> bool {
     if AGENT_WINDOWS.with(|cell| cell.borrow().iter().any(|w| w.space_id == space_id)) {
         return true;
     }
-    let Some(content) = panel_create(None) else {
+    // Top chrome: the same tab strip + toolbar + address bar as a torn-off window, so an Agent
+    // task window looks and works like a real browser window (0.7.31).
+    let dw_id = NEXT_DW_ID.with(|c| {
+        let v = c.get();
+        c.set(v + 1);
+        v
+    });
+    let Some(chrome) = build_detached_chrome(dw_id, "", "") else {
         return false;
     };
-    content.set_background_color(ui_theme::colors().bg);
-    let Some(content_layout) = content.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 0,
-        cross_axis_alignment: AxisAlignment::STRETCH,
-        default_flex: 1,
-        ..Default::default()
-    })) else {
-        return false;
-    };
-
+    let content = chrome.content.clone();
+    let content_layout = chrome.content_layout.clone();
     let Some(bar) = panel_create(None) else {
         return false;
     };
@@ -2787,9 +2786,9 @@ fn create_agent_window_now(space_id: u64, title: &str) -> bool {
     })) else {
         return false;
     };
-    let mut cv = View::from(&content);
-    root.add_child_view(Some(&mut cv));
-    root_layout.set_flex_for_view(Some(&mut cv), 1);
+    let mut crv = View::from(&chrome.root);
+    root.add_child_view(Some(&mut crv));
+    root_layout.set_flex_for_view(Some(&mut crv), 1);
     let mut bv = View::from(&bar);
     root.add_child_view(Some(&mut bv));
 
@@ -2798,6 +2797,28 @@ fn create_agent_window_now(space_id: u64, title: &str) -> bool {
         return false;
     };
     win.set_title(Some(&CefString::from(title)));
+    let profile_dir = UI.with(|c| c.borrow().as_ref().map(|u| u.profile_dir.clone()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    DETACHED.with(|cell| {
+        cell.borrow_mut().push(DetachedWindow {
+            dw_id,
+            browser_id: -1,
+            window: Some(win.clone()),
+            view: None,
+            tab_panel: chrome.tab_panel.clone(),
+            tab_icon: chrome.tab_icon.clone(),
+            tab_title: chrome.tab_title.clone(),
+            tab_close: chrome.tab_close.clone(),
+            address: chrome.address.clone(),
+            back: chrome.back.clone(),
+            forward: chrome.forward.clone(),
+            reload: chrome.reload.clone(),
+            title: String::new(),
+            url: String::new(),
+            profile_dir,
+            agent_space: Some(space_id),
+        });
+    });
     AGENT_WINDOWS.with(|cell| {
         cell.borrow_mut().push(AgentWindowUi {
             space_id,
@@ -2830,6 +2851,9 @@ fn create_agent_window_now(space_id: u64, title: &str) -> bool {
 fn agent_window_gone(space_id: u64) {
     AGENT_WINDOWS.with(|cell| {
         cell.borrow_mut().retain(|w| w.space_id != space_id);
+    });
+    DETACHED.with(|cell| {
+        cell.borrow_mut().retain(|d| d.agent_space != Some(space_id));
     });
     let mut task = RmbAgentWindowClosedTask::new(space_id);
     post_task(ThreadId::UI, Some(&mut task));
@@ -2987,6 +3011,9 @@ fn show_tab_in_agent_window(space_id: u64, tab_id: Option<u64>) {
         }
         View::from(&w.content).invalidate_layout();
     });
+    if let Some(tid) = tab_id {
+        agent_chrome_sync(space_id, tid);
+    }
     dbg_ui!("[rmb-agent] shown tab={tab_id:?} space={space_id}");
 }
 
@@ -8997,7 +9024,8 @@ struct DetachedWindow {
     dw_id: u64,
     browser_id: i32,
     window: Option<Window>,
-    view: BrowserView,
+    /// The live page view; None for an Agent task window created before its first tab exists.
+    view: Option<BrowserView>,
     tab_panel: Panel,
     tab_icon: LabelButton,
     tab_title: LabelButton,
@@ -9012,6 +9040,10 @@ struct DetachedWindow {
     title: String,
     url: String,
     profile_dir: PathBuf,
+    /// Some(space_id) when this chrome belongs to a dedicated Agent task window rather than a
+    /// torn-off tab window (same tab strip + toolbar + address bar, but the window title stays
+    /// the Space name and closing it ends the task).
+    agent_space: Option<u64>,
 }
 
 thread_local! {
@@ -9024,7 +9056,8 @@ fn detached_browser(dw_id: u64) -> Option<Browser> {
         cell.borrow()
             .iter()
             .find(|d| d.dw_id == dw_id)
-            .and_then(|d| d.view.browser())
+            .and_then(|d| d.view.as_ref())
+            .and_then(|v| v.browser())
     })
 }
 
@@ -9043,7 +9076,7 @@ fn close_detached_window(dw_id: u64) {
     }
     DETACHED.with(|cell| {
         if let Some(d) = cell.borrow().iter().find(|d| d.dw_id == dw_id) {
-            if let Some(b) = d.view.browser() {
+            if let Some(b) = d.view.as_ref().and_then(|v| v.browser()) {
                 if let Some(h) = b.host() {
                     h.close_browser(1);
                 }
@@ -9082,7 +9115,9 @@ wrap_button_delegate! {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             DETACHED.with(|cell| {
                 if let Some(d) = cell.borrow().iter().find(|d| d.dw_id == self.dw_id) {
-                    View::from(&d.view).request_focus();
+                    if let Some(v) = d.view.as_ref() {
+                        View::from(v).request_focus();
+                    }
                 }
             });
         }
@@ -9102,7 +9137,9 @@ wrap_button_delegate! {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             DETACHED.with(|cell| {
                 if let Some(d) = cell.borrow().iter().find(|d| d.dw_id == self.dw_id) {
-                    View::from(&d.view).request_focus();
+                    if let Some(v) = d.view.as_ref() {
+                        View::from(v).request_focus();
+                    }
                 }
             });
         }
@@ -9221,6 +9258,7 @@ wrap_textfield_delegate! {
 struct DetachedChrome {
     root: Panel,
     content: Panel,
+    content_layout: BoxLayout,
     tab_panel: Panel,
     tab_icon: LabelButton,
     tab_title: LabelButton,
@@ -9334,7 +9372,7 @@ fn build_detached_chrome(dw_id: u64, title: &str, url: &str) -> Option<DetachedC
 
     let content = panel_create(None)?;
     content.set_background_color(c.bg);
-    content.set_to_box_layout(Some(&BoxLayoutSettings {
+    let content_layout = content.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 0,
         cross_axis_alignment: AxisAlignment::STRETCH,
         default_flex: 1,
@@ -9360,6 +9398,7 @@ fn build_detached_chrome(dw_id: u64, title: &str, url: &str) -> Option<DetachedC
     Some(DetachedChrome {
         root,
         content,
+        content_layout,
         tab_panel,
         tab_icon,
         tab_title,
@@ -9371,27 +9410,68 @@ fn build_detached_chrome(dw_id: u64, title: &str, url: &str) -> Option<DetachedC
     })
 }
 
-/// Title change for a torn-off window (returns true when the browser belongs to one).
+/// Which chrome entry (dw_id) drives `browser_id`: a torn-off window matched directly, or an
+/// Agent task window whose tab got its browser id only after the window was built.
+fn detached_dw_for_browser(browser_id: i32) -> Option<u64> {
+    let hit = DETACHED.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|d| d.browser_id == browser_id)
+            .map(|d| d.dw_id)
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    // The tab of an Agent Space lives in the main UI bookkeeping even though it is rendered
+    // inside its own window, so looking it up there tells us which Agent window owns it.
+    let sid = UI.with(|cell| {
+        let borrow = cell.try_borrow().ok()?;
+        let ui = borrow.as_ref()?;
+        for sp in &ui.spaces {
+            let owns = sp.tabs.iter().any(|t| {
+                t.browser_id == Some(browser_id)
+                    || t.browser_view.browser().map(|b| b.identifier()) == Some(browser_id)
+            });
+            if owns {
+                return Some(sp.id);
+            }
+        }
+        None
+    })?;
+    DETACHED.with(|cell| {
+        cell.borrow_mut().iter_mut().find_map(|d| {
+            if d.agent_space == Some(sid) {
+                d.browser_id = browser_id;
+                Some(d.dw_id)
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// Title change for a torn-off / Agent window (returns true when the browser belongs to one).
 fn detached_update_title(browser_id: i32, title: &str) -> bool {
-    let mut found = false;
+    let Some(dw_id) = detached_dw_for_browser(browser_id) else {
+        return false;
+    };
     DETACHED.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        for d in borrow.iter_mut() {
-            if d.browser_id != browser_id {
-                continue;
-            }
-            found = true;
-            let t = title.trim();
-            let full = if t.is_empty() {
-                title_from_url(&d.url)
-            } else {
-                t.to_string()
-            };
-            d.title = full.clone();
-            let short = tab_label(&full, false);
-            d.tab_title.set_text(Some(&CefString::from(short.as_str())));
-            d.tab_title.set_tooltip_text(Some(&CefString::from(full.as_str())));
-            d.tab_icon.set_tooltip_text(Some(&CefString::from(full.as_str())));
+        let Some(d) = borrow.iter_mut().find(|d| d.dw_id == dw_id) else {
+            return;
+        };
+        let t = title.trim();
+        let full = if t.is_empty() {
+            title_from_url(&d.url)
+        } else {
+            t.to_string()
+        };
+        d.title = full.clone();
+        let short = tab_label(&full, false);
+        d.tab_title.set_text(Some(&CefString::from(short.as_str())));
+        d.tab_title.set_tooltip_text(Some(&CefString::from(full.as_str())));
+        d.tab_icon.set_tooltip_text(Some(&CefString::from(full.as_str())));
+        if d.agent_space.is_none() {
             if let Some(w) = d.window.as_ref() {
                 let caption = if full.is_empty() {
                     "RMBrowser".to_string()
@@ -9402,27 +9482,88 @@ fn detached_update_title(browser_id: i32, title: &str) -> bool {
             }
         }
     });
-    found
+    true
 }
 
-/// URL change for a torn-off window: sync the address bar + tab favicon.
+/// URL change for a torn-off / Agent window: sync the address bar + tab favicon.
 fn detached_update_address(browser_id: i32, url: &str) -> bool {
-    let mut found = false;
+    let Some(dw_id) = detached_dw_for_browser(browser_id) else {
+        return false;
+    };
     DETACHED.with(|cell| {
         let borrow = cell.borrow();
-        for d in borrow.iter() {
-            if d.browser_id != browser_id {
-                continue;
-            }
-            found = true;
-            d.address.set_text(Some(&CefString::from(visible_url(url))));
-            match favicon::bytes_for_url(&d.profile_dir, url) {
-                Some(bytes) => favicon::set_icon_image(&d.tab_icon, Some(&bytes)),
-                None => favicon::set_icon_image(&d.tab_icon, None),
+        let Some(d) = borrow.iter().find(|d| d.dw_id == dw_id) else {
+            return;
+        };
+        d.address.set_text(Some(&CefString::from(visible_url(url))));
+        match favicon::bytes_for_url(&d.profile_dir, url) {
+            Some(bytes) => favicon::set_icon_image(&d.tab_icon, Some(&bytes)),
+            None => favicon::set_icon_image(&d.tab_icon, None),
+        }
+    });
+    true
+}
+
+/// Apply a freshly fetched favicon to any torn-off / Agent window whose page is on `host`.
+pub(crate) fn update_chrome_favicon(host: &str, png: &[u8]) {
+    if host.is_empty() {
+        return;
+    }
+    DETACHED.with(|cell| {
+        for d in cell.borrow().iter() {
+            if favicon::host_key(&d.url) == host {
+                favicon::set_icon_image(&d.tab_icon, Some(png));
             }
         }
     });
-    found
+}
+
+/// Sync an Agent window's top chrome (tab chip + address bar + favicon) with the tab it shows.
+fn agent_chrome_sync(space_id: u64, tab_id: u64) {
+    let info = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        for sp in &ui.spaces {
+            if let Some(t) = sp.tabs.iter().find(|t| t.id == tab_id) {
+                let bid = t
+                    .browser_id
+                    .or_else(|| t.browser_view.browser().map(|b| b.identifier()))
+                    .unwrap_or(-1);
+                return Some((t.title.clone(), t.url.clone(), bid, t.browser_view.clone()));
+            }
+        }
+        None
+    });
+    let Some((title, url, bid, view)) = info else {
+        return;
+    };
+    DETACHED.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(d) = borrow.iter_mut().find(|d| d.agent_space == Some(space_id)) else {
+            return;
+        };
+        d.browser_id = bid;
+        d.view = Some(view);
+        d.url = url.clone();
+        let full = {
+            let t = title.trim();
+            if t.is_empty() {
+                title_from_url(&url)
+            } else {
+                t.to_string()
+            }
+        };
+        d.title = full.clone();
+        let short = tab_label(&full, false);
+        d.tab_title.set_text(Some(&CefString::from(short.as_str())));
+        d.tab_title.set_tooltip_text(Some(&CefString::from(full.as_str())));
+        d.tab_icon.set_tooltip_text(Some(&CefString::from(full.as_str())));
+        d.address.set_text(Some(&CefString::from(visible_url(&url))));
+        match favicon::bytes_for_url(&d.profile_dir, &url) {
+            Some(bytes) => favicon::set_icon_image(&d.tab_icon, Some(&bytes)),
+            None => favicon::set_icon_image(&d.tab_icon, None),
+        }
+    });
 }
 
 /// Tear a tab out of the active window: its live BrowserView moves into a new top-level window
@@ -9507,7 +9648,7 @@ fn detach_tab_now(tab_id: u64, cursor_px: i32, cursor_py: i32) {
             dw_id,
             browser_id,
             window: None,
-            view: view.clone(),
+            view: Some(view.clone()),
             tab_panel: chrome.tab_panel.clone(),
             tab_icon: chrome.tab_icon.clone(),
             tab_title: chrome.tab_title.clone(),
@@ -9519,6 +9660,7 @@ fn detach_tab_now(tab_id: u64, cursor_px: i32, cursor_py: i32) {
             title: tab.title.clone(),
             url: tab.url.clone(),
             profile_dir,
+            agent_space: None,
         });
     });
     let mut wd = RmbWindowDelegate::new(
@@ -11070,14 +11212,14 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
                 .unwrap_or_else(|| url.to_string())
         });
     let url = stored_url.as_str();
+    let mut main_active = false;
     UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ui) = borrow.as_mut() else {
             return;
         };
         let Some((si, ti)) = ui.locate(browser_id, browser_view.as_ref()) else {
-            // Not a tab of the main window: a torn-off (detached) window may own this browser.
-            detached_update_address(browser_id, url);
+            // Not a tab of the main window (e.g. a torn-off window): handled after this block.
             return;
         };
         let profile_dir = ui.profile_dir.clone();
@@ -11096,6 +11238,7 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
             }
             si == active_space && active_id == Some(tab.id)
         };
+        main_active = is_active;
         session_save_now(ui);
         if is_active {
             ui.address
@@ -11139,6 +11282,10 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
             log_main_hits_for(ui);
         }
     });
+    if !main_active {
+        // Torn-off window or an Agent task window (own window, its own address bar).
+        detached_update_address(browser_id, url);
+    }
     // Site icon: immediately apply cached bytes (or reset to the globe) and start one
     // deduplicated fetch for this host when nothing is cached yet.
     let canonical = if ntp::is_newtab_url(url) { "" } else { url };
@@ -12818,7 +12965,13 @@ wrap_window_delegate! {
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 1280, height: 800 }
+            // A torn-off tab window opens slightly smaller than the main window so it fits the
+            // screen when dropped near its edge.
+            if self.detached_root.borrow().is_some() {
+                Size { width: 1040, height: 700 }
+            } else {
+                Size { width: 1280, height: 800 }
+            }
         }
     }
 
@@ -13212,7 +13365,9 @@ wrap_browser_view_delegate! {
             };
             let browser_id = browser.identifier();
             EXTRA_WINDOWS.with(|cell| cell.borrow_mut().retain(|w| w.browser_id != browser_id));
-            DETACHED.with(|cell| cell.borrow_mut().retain(|d| d.browser_id != browser_id));
+            DETACHED.with(|cell| {
+                cell.borrow_mut().retain(|d| d.agent_space.is_some() || d.browser_id != browser_id)
+            });
             let bv = browser_view.cloned();
             // Only tabs registered in the main window are cleaned up here; popups are ignored.
             let removed = remove_tab_by_browser(browser_id, bv.as_ref());

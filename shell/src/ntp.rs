@@ -109,37 +109,87 @@ fn js_str(s: &str) -> String {
     out
 }
 
+/// "常用站点" cards: the sites the user opened most recently (browsing history, newest first,
+/// grouped by host) first, then bookmarks (root level first) to fill any remaining slots.
+/// Regenerated on every new tab, so a site you just visited shows up on the next new tab.
 fn shortcut_cards(profile_dir: &Path) -> (String, usize) {
-    let bookmarks: Vec<(String, String)> = crate::UI.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|ui| {
-                let mut bar: Vec<(String, String)> = Vec::new();
-                let mut other: Vec<(String, String)> = Vec::new();
-                for bm in &ui.bookmarks {
-                    let url = bm.url.trim();
-                    if !(url.starts_with("http://") || url.starts_with("https://")) {
-                        continue;
-                    }
-                    let title = if bm.title.trim().is_empty() {
-                        crate::title_from_url(url)
-                    } else {
-                        bm.title.trim().to_string()
-                    };
-                    let is_root = bm.folder.as_deref().map_or(true, |f| f.is_empty());
-                    if is_root {
-                        bar.push((title, url.to_string()));
-                    } else {
-                        other.push((title, url.to_string()));
-                    }
-                }
-                bar.extend(other);
-                bar.truncate(8);
-                bar
-            })
-            .unwrap_or_default()
+    const MAX_CARDS: usize = 8;
+    let mut sites: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1) Recently opened sites from history (live store, falling back to the saved file).
+    let history: Vec<crate::history::Visit> = crate::HIST_STORE.with(|cell| {
+        let st = cell.borrow();
+        if st.history.is_empty() {
+            crate::history::load(profile_dir).history
+        } else {
+            st.history.clone()
+        }
     });
+    for v in &history {
+        let url = v.url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let key = crate::favicon::host_key(url);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        let title = if v.title.trim().is_empty() {
+            crate::title_from_url(url)
+        } else {
+            v.title.trim().to_string()
+        };
+        sites.push((title, url.to_string()));
+        if sites.len() >= MAX_CARDS {
+            break;
+        }
+    }
+
+    // 2) Bookmarks fill the remaining slots (root-level bookmarks first, then folders).
+    if sites.len() < MAX_CARDS {
+        let bookmarks: Vec<(String, String)> = crate::UI.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|ui| {
+                    let mut bar: Vec<(String, String)> = Vec::new();
+                    let mut other: Vec<(String, String)> = Vec::new();
+                    for bm in &ui.bookmarks {
+                        let url = bm.url.trim();
+                        if !(url.starts_with("http://") || url.starts_with("https://")) {
+                            continue;
+                        }
+                        let title = if bm.title.trim().is_empty() {
+                            crate::title_from_url(url)
+                        } else {
+                            bm.title.trim().to_string()
+                        };
+                        let is_root = bm.folder.as_deref().map_or(true, |f| f.is_empty());
+                        if is_root {
+                            bar.push((title, url.to_string()));
+                        } else {
+                            other.push((title, url.to_string()));
+                        }
+                    }
+                    bar.extend(other);
+                    bar
+                })
+                .unwrap_or_default()
+        });
+        for (title, url) in bookmarks {
+            if sites.len() >= MAX_CARDS {
+                break;
+            }
+            let key = crate::favicon::host_key(&url);
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            sites.push((title, url));
+        }
+    }
+
     let mut cards = String::new();
+    let bookmarks = sites;
     for (title, url) in &bookmarks {
         let bytes = crate::favicon::bytes_for_url(profile_dir, url);
         if bytes.is_none() {
@@ -206,7 +256,7 @@ fn prepare_variant(profile_dir: &Path, private: bool) -> Option<String> {
             "<section class=\"shortcuts\"><div class=\"sec-title\">常用站点</div><div class=\"grid\">{cards}</div></section>"
         )
     } else {
-        "<section class=\"shortcuts\"><div class=\"hint\">把常访问的网站加入收藏，书签栏里的站点会出现在这里。</div></section>"
+        "<section class=\"shortcuts\"><div class=\"hint\">最近打开的网站和收藏的书签会显示在这里。</div></section>"
             .to_string()
     };
     let logo = B64.encode(LOGO_PNG);
