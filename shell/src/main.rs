@@ -22,6 +22,7 @@ mod backup;
 mod backup_ui;
 mod bookmarks;
 mod bubble;
+mod char_lock;
 mod downloads;
 mod favicon;
 mod headless;
@@ -3709,6 +3710,8 @@ fn apply_control_ui() {
     // 0.7.33: the mouse shield guards ONLY the Agent task window's page content area while
     // the AI owns input (mode 1 Busy). The main window, the task bar, the tab strip and
     // the address bar are never blocked; mode 2/3/4/5 and "no Agent window" disarm it.
+    // 0.7.36: the character lock (WM_CHAR / IME / paste, `char_lock`) arms on exactly the
+    // same target so "locked" has a single source of truth.
     #[cfg(windows)]
     {
         let target = if agent_owns_input(&snap) {
@@ -3720,10 +3723,14 @@ fn apply_control_ui() {
             Some((rect, hwnd)) => {
                 SHIELD_TARGET_HWND.store(hwnd, Ordering::Relaxed);
                 shield::update(true, Some(rect), Some(hwnd));
+                // 0.7.36: the character lock (WM_CHAR / IME / paste) arms with the same
+                // conditions as the mouse shield, on the same page rect.
+                char_lock::sync(true, Some((rect, hwnd)));
             }
             None => {
                 SHIELD_TARGET_HWND.store(0, Ordering::Relaxed);
                 shield::update(false, None, None);
+                char_lock::sync(false, None);
             }
         }
     }
@@ -14724,7 +14731,14 @@ wrap_keyboard_handler! {
                 return 0;
             };
             if ev.type_ != KeyEventType::KEYDOWN && ev.type_ != KeyEventType::RAWKEYDOWN {
-                return 0;
+                // 0.7.36: a CHAR (Windows WM_CHAR / IME result) carries no shell shortcut, so
+                // there is nothing to handle first — it is simply swallowed while the page is
+                // locked. 0.7.33 returned 0 here, which is why text still reached the locked
+                // Agent page (`keydown` count K stayed, `input.value` grew).
+                return match browser.map(|b| b.identifier()) {
+                    Some(bid) if page_key_locked(bid) => 1,
+                    _ => 0,
+                };
             }
             if ev.windows_key_code == 0x1B {
                 let overview = UI.with(|cell| {
@@ -14813,6 +14827,43 @@ wrap_keyboard_handler! {
                 if page_key_locked(bid) {
                     return 1;
                 }
+            }
+            0
+        }
+    }
+}
+
+// ---------------------------------------------------------------- unified input handler (0.7.36)
+
+wrap_input_handler! {
+    struct RmbInputHandler;
+
+    impl InputHandler {
+        /// 0.7.36: CEF's unified input handler runs BEFORE `RmbKeyboardHandler` and is the one
+        /// callback that is also offered the character events (a `KEYUP` after its `KEYDOWN`,
+        /// and `CHAR` — the event that inserts text into the page). While the AI owns input,
+        /// a `CHAR` aimed at a page of the locked Agent task Space is consumed here, so
+        /// nothing is inserted into a form the AI is filling. Everything else returns 0, which
+        /// keeps `RmbKeyboardHandler` (shell shortcuts first, then the 0.7.33 keydown lock)
+        /// exactly as it was; the address bar / tab strip / pill are CEF Views controls that
+        /// are never offered to the renderer, so they are untouched.
+        fn on_pre_keyboard_event(
+            &self,
+            browser: Option<&mut Browser>,
+            event: Option<&KeyboardInputEvent>,
+            _context: Option<&InputEventContext>,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(b), Some(ev)) = (browser, event) else {
+                return 0;
+            };
+            if ev.type_ == KeyEventType::KEYDOWN || ev.type_ == KeyEventType::RAWKEYDOWN {
+                // Keydown (and the shell shortcuts that hang off it) stay in
+                // `RmbKeyboardHandler` so the 0.7.33 order — shortcuts, then the lock — holds.
+                return 0;
+            }
+            if page_key_locked(b.identifier()) {
+                return 1;
             }
             0
         }
@@ -14947,6 +14998,12 @@ wrap_client! {
 
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
             Some(RmbKeyboardHandler::new())
+        }
+
+        // 0.7.36: the unified input handler (runs before `keyboard_handler`) so a CHAR aimed at
+        // a locked Agent page is consumed where the legacy keyboard handler never saw it.
+        fn input_handler(&self) -> Option<InputHandler> {
+            Some(RmbInputHandler::new())
         }
 
         fn find_handler(&self) -> Option<FindHandler> {
