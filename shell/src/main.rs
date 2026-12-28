@@ -1879,9 +1879,12 @@ fn control_state_json() -> String {
         "stopped": st.stopped,
         "tool": st.tool,
         "task": st.task_title,
+        "taskTitle": st.task_title,
         "taskActive": st.task_active,
         "completed": st.completed_until_ms.is_some(),
         "space": st.task_space,
+        "taskSpace": st.task_space,
+        "needsUser": st.needs_user,
     })
     .to_string()
 }
@@ -11026,7 +11029,9 @@ fn clamp_space_name(name: &str, fallback: &str) -> String {
 /// No new-tab page is opened: the first `/control/open?space=<id>` fills it right away.
 /// UI thread only.
 fn create_ai_space_now(name: &str) -> Option<(u64, String)> {
-    let title = clamp_space_name(name, "Agent 任务");
+    // 0.7.32: never fall back to the old "Agent 任务" name — use a timestamped default.
+    let fallback = format!("AI 任务 {}", backup::local_hhmm());
+    let title = clamp_space_name(name, &fallback);
     let made = UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let ui = borrow.as_mut()?;

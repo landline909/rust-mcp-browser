@@ -38,18 +38,23 @@ pub enum Action {
 pub const USER_TAKEOVER_MSG: &str = "user_takeover: 用户已手动接管浏览器（点了窗口底部任务条的「接管」），AI 操作已暂停。请等用户在浏览器窗口点击「交还给 Agent」后再继续，不要重试本操作。";
 /// Message returned to the model after the user pressed 「终止任务」 on the browser task bar.
 pub const TASK_STOPPED_MSG: &str = "task_stopped: 用户已终止当前任务（点了窗口底部任务条的「终止任务」），AI 操作已停止。请停止继续操作并等待用户指示，不要重试本操作；用户点击「恢复 AI」后才可以继续调用工具。";
+/// Message returned while the Agent handed a manual step to the user (handoff / 需要你处理).
+pub const USER_HANDOFF_MSG: &str = "user_handoff: Agent 已把当前步骤交给你处理（需要你处理），AI 操作已暂停。请在浏览器里完成该步骤后调用 browser_task action=start 恢复（同标题会复用原任务空间），不要重试本操作。";
 
 /// What rmb-shell's control endpoint reports back: whether the user took over or stopped the task.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ControlAck {
     pub taken_over: bool,
     pub stopped: bool,
+    /// 0.7.32: the Agent handed a manual step to the user (`/control/task?op=handoff`).
+    pub needs_user: bool,
 }
 
 fn parse_ack(v: &Value) -> ControlAck {
     ControlAck {
         taken_over: v.get("takenOver").and_then(|b| b.as_bool()).unwrap_or(false),
         stopped: v.get("stopped").and_then(|b| b.as_bool()).unwrap_or(false),
+        needs_user: v.get("needsUser").and_then(|b| b.as_bool()).unwrap_or(false),
     }
 }
 
@@ -101,6 +106,55 @@ pub fn set_task_title(title: &str) {
     AI_TASK_FINISHED.store(false, AtomicOrdering::Relaxed);
 }
 
+/// UTC date/time `(year, month, day, hour, minute)` — used only for default task names
+/// (no chrono dependency; the shell's own fallback uses local time).
+fn utc_now_minute() -> (i32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (
+        year,
+        m as u32,
+        d as u32,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+    )
+}
+
+/// Default AI task name when nothing better is known: `AI 任务 <yyyy-MM-dd HH:mm>` (never the
+/// old "Agent 任务", 0.7.32).
+fn default_task_title() -> String {
+    let (y, mo, d, h, mi) = utc_now_minute();
+    format!("AI 任务 {:04}-{:02}-{:02} {:02}:{:02}", y, mo, d, h, mi)
+}
+
+/// Short task name derived from the first opened URL (host without `www.`, <= 24 chars).
+pub fn derive_task_title_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let rest = trimmed.split_once("://").map(|(_, r)| r).unwrap_or(trimmed);
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host = hostport.rsplit('@').next().unwrap_or(hostport);
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.trim_start_matches("www.").trim();
+    if host.is_empty() || host == "about:blank" {
+        return default_task_title();
+    }
+    host.chars().take(24).collect()
+}
+
 pub fn current_task_title() -> String {
     let t = AI_TASK_TITLE
         .lock()
@@ -109,11 +163,101 @@ pub fn current_task_title() -> String {
     if !t.is_empty() {
         return t;
     }
-    std::env::var("RMB_TASK_TITLE")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "Agent 任务".to_string())
+    if let Ok(v) = std::env::var("RMB_TASK_TITLE") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    if let Some(st) = shell_task_state() {
+        let t = st.title.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    default_task_title()
+}
+
+/// Default title for `browser_task action=start` when the caller omits it (0.7.32):
+/// `RMB_TASK_TITLE` env > shell's current taskTitle > `AI 任务 <yyyy-MM-dd HH:mm>`.
+pub fn default_start_title() -> String {
+    if let Ok(v) = std::env::var("RMB_TASK_TITLE") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    if let Some(st) = shell_task_state() {
+        let t = st.title.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    default_task_title()
+}
+
+/// Task Space id currently cached by this MCP process (0 = none).
+pub fn current_space_id() -> u64 {
+    AI_SPACE_ID.load(AtomicOrdering::Relaxed)
+}
+
+/// What the shell's `GET /control/state` reports about the live AI task (0.7.32: the shell is
+/// the source of truth; the MCP process only caches it).
+#[derive(Clone, Debug, Default)]
+pub struct ShellTaskState {
+    pub space: u64,
+    pub title: String,
+    pub active: bool,
+    pub needs_user: bool,
+}
+
+pub fn shell_task_state() -> Option<ShellTaskState> {
+    let v = control_http("GET", "/control/state")?;
+    let space = v
+        .get("taskSpace")
+        .and_then(|x| x.as_u64())
+        .or_else(|| v.get("space").and_then(|x| x.as_u64()))
+        .unwrap_or(0);
+    let title = v
+        .get("taskTitle")
+        .and_then(|x| x.as_str())
+        .or_else(|| v.get("task").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let active = v.get("taskActive").and_then(|x| x.as_bool()).unwrap_or(false);
+    let needs_user = v.get("needsUser").and_then(|x| x.as_bool()).unwrap_or(false);
+    Some(ShellTaskState {
+        space,
+        title,
+        active,
+        needs_user,
+    })
+}
+
+/// Adopt the shell's live task Space into this MCP session (0.7.32): after an MCP restart the
+/// shell still owns the task Space and its tabs, so take it over instead of creating a new
+/// one (and closing the old one).
+pub fn adopt_shell_task_space() -> Option<(u64, String)> {
+    let st = shell_task_state()?;
+    if st.space == 0 || !(st.active || st.needs_user) {
+        return None;
+    }
+    if control_space_tabs(st.space).is_none() {
+        return None;
+    }
+    AI_SPACE_ID.store(st.space, AtomicOrdering::Relaxed);
+    if !st.title.is_empty() {
+        if let Ok(mut g) = AI_TASK_TITLE.lock() {
+            *g = st.title.clone();
+        }
+    }
+    AI_TASK_FINISHED.store(false, AtomicOrdering::Relaxed);
+    eprintln!(
+        "[rust-mcp-browser] adopted shell task space: id={} name={}",
+        st.space, st.title
+    );
+    Some((st.space, st.title))
 }
 
 fn control_port() -> Option<u16> {
@@ -279,10 +423,34 @@ fn tab_urls_match(a: &str, b: &str) -> bool {
 /// tabs of this task. `title` None = the current task title / RMB_TASK_TITLE / "Agent 任务".
 pub fn new_ai_space(title: Option<&str>) -> Option<(u64, String)> {
     let port = control_port()?;
-    let t = title
+    let explicit = title
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(current_task_title);
+        .filter(|s| !s.is_empty());
+    let t = explicit.clone().unwrap_or_else(current_task_title);
+    // 0.7.32: the shell is the source of truth. Reuse a live task Space with the same name
+    // (repeated `start` / resume after handoff) instead of creating a second one; with no
+    // explicit title (first browser_open) adopt whatever task Space the shell already has.
+    if let Some(st) = shell_task_state() {
+        if st.space != 0
+            && (st.active || st.needs_user)
+            && !st.title.is_empty()
+            && control_space_tabs(st.space).is_some()
+        {
+            let same = explicit.as_deref().map(|e| e == st.title).unwrap_or(true);
+            if same {
+                AI_SPACE_ID.store(st.space, AtomicOrdering::Relaxed);
+                if let Ok(mut g) = AI_TASK_TITLE.lock() {
+                    *g = st.title.clone();
+                }
+                AI_TASK_FINISHED.store(false, AtomicOrdering::Relaxed);
+                eprintln!(
+                    "[rust-mcp-browser] reused existing AI task space: id={} name={}",
+                    st.space, st.title
+                );
+                return Some((st.space, st.title));
+            }
+        }
+    }
     let path = format!("/control/space?op=new&title={}", query_encode(&t));
     let v = control_http_timeout_on(port, "POST", &path, Duration::from_secs(4))?;
     if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
@@ -346,6 +514,8 @@ pub fn control_block(step: Option<usize>) -> Option<anyhow::Error> {
         TASK_STOPPED_MSG
     } else if ack.taken_over {
         USER_TAKEOVER_MSG
+    } else if ack.needs_user {
+        USER_HANDOFF_MSG
     } else {
         return None;
     };
@@ -669,11 +839,16 @@ async fn create_attached_tab(client: &Arc<CdpClient>, url: &str) -> Result<RawTa
     if control_port().is_some() {
         let cur = AI_SPACE_ID.load(AtomicOrdering::Relaxed);
         // Reuse the task Space only while the shell still knows it (it may have been closed
-        // from the overview, or the shell restarted); otherwise start a fresh task Space.
-        let still_there = cur != 0 && control_space_tabs(cur).is_some();
+        // from the overview, or the shell restarted); otherwise adopt the shell's live task
+        // Space, and only then start a fresh one named after the first URL (0.7.32).
+        let mut still_there = cur != 0 && control_space_tabs(cur).is_some();
         if !still_there {
             AI_SPACE_ID.store(0, AtomicOrdering::Relaxed);
-            let _ = new_ai_space(None);
+            still_there = adopt_shell_task_space().is_some();
+        }
+        if !still_there {
+            let derived = derive_task_title_from_url(url);
+            let _ = new_ai_space(Some(&derived));
         }
     }
     let before: Vec<String> = client.page_targets().await.unwrap_or_default();
@@ -1941,6 +2116,9 @@ impl BrowserSession {
                 ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
             }
             *guard = Some(self.attach_ws(ws, shell_ctl.is_some()).await?);
+            if shell_ctl.is_some() {
+                let _ = adopt_shell_task_space();
+            }
             return Ok(());
         }
 
@@ -1954,6 +2132,7 @@ impl BrowserSession {
                     "[rust-mcp-browser] auto-attach rmb-shell on CDP port {port} (control {ctl})"
                 );
                 *guard = Some(self.attach_ws(ws, true).await?);
+                let _ = adopt_shell_task_space();
                 return Ok(());
             }
         }
@@ -1964,6 +2143,7 @@ impl BrowserSession {
                 Ok((ws, ctl)) => {
                     ACTIVE_CONTROL_PORT.store(ctl, AtomicOrdering::Relaxed);
                     *guard = Some(self.attach_ws(ws, true).await?);
+                    let _ = adopt_shell_task_space();
                     return Ok(());
                 }
                 Err(e) => eprintln!(
@@ -2120,6 +2300,12 @@ impl BrowserSession {
     /// leave open for the user. Only tabs this task opened are considered — tabs in the user's
     /// other Spaces are never touched.
     pub async fn finish_task(&self, keep: Option<&[usize]>) -> Result<Value> {
+        // 0.7.32: never tear down the task Space while the user is handling a manual step.
+        if let Some(ack) = control_state_ack() {
+            if ack.needs_user {
+                return Err(anyhow!(USER_HANDOFF_MSG));
+            }
+        }
         let space = AI_SPACE_ID.load(AtomicOrdering::Relaxed);
         let title = current_task_title();
         let tabs: Vec<Tab> = {

@@ -101,7 +101,8 @@ struct TaskParams {
     /// open for the user.
     action: String,
     /// Task title, shown on the task bar and used as the new Space's name (start only;
-    /// default "Agent 任务").
+    /// default: RMB_TASK_TITLE env, else the shell's current task title, else
+    /// "AI 任务 <yyyy-MM-dd HH:mm>").
     title: Option<String>,
     /// end only: 0-based tab indexes (as returned by browser_tabs) to keep open for the user.
     /// Default [] = close every task tab and the task Space. The kept tabs and the Space stay
@@ -259,6 +260,12 @@ fn guard_takeover(tool: &str) -> Result<(), ErrorData> {
                 None,
             ));
         }
+        if ack.needs_user {
+            return Err(ErrorData::invalid_request(
+                browser::USER_HANDOFF_MSG.to_string(),
+                None,
+            ));
+        }
     }
     Ok(())
 }
@@ -330,9 +337,12 @@ impl BrowserServer {
         }
         // start: visible browser first (attach or launch), then announce + create the Space.
         self.session.ensure_started().await.map_err(mcp_err)?;
-        let task_title = title.unwrap_or("Agent 任务");
-        browser::set_task_title(task_title);
-        if let Some(ack) = browser::control_task("start", Some(task_title)) {
+        let task_title = title
+            .map(|t| t.to_string())
+            .unwrap_or_else(browser::default_start_title);
+        let prev_space = browser::current_space_id();
+        browser::set_task_title(&task_title);
+        if let Some(ack) = browser::control_task("start", Some(&task_title)) {
             if ack.stopped {
                 return Err(ErrorData::invalid_request(browser::TASK_STOPPED_MSG.to_string(), None));
             }
@@ -343,10 +353,14 @@ impl BrowserServer {
                 ));
             }
         }
-        let space = browser::new_ai_space(Some(task_title));
-        if space.is_some() {
-            // A new task Space starts with no AI tabs: don't carry the previous task's handles.
-            self.session.reset_for_new_task().await;
+        // 0.7.32: reuse the shell's live task Space when the name matches (same-title start
+        // resumes after handoff with its pages intact); only a new Space clears tab handles.
+        let space = browser::new_ai_space(Some(&task_title));
+        if let Some((id, _)) = &space {
+            if *id != prev_space {
+                // A new task Space starts with no AI tabs: don't carry the previous task's handles.
+                self.session.reset_for_new_task().await;
+            }
         }
         let v = serde_json::json!({
             "ok": true,
