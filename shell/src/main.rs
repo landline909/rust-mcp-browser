@@ -36,6 +36,7 @@ mod platform;
 mod session;
 mod settings;
 mod shield;
+mod space_preview;
 mod ui_kit;
 mod ui_theme;
 mod ui_windows;
@@ -64,17 +65,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTT
 #[cfg(windows)]
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
-use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, SetWindowRgn};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetCursorPos,
     GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, MessageBoxW,
     SetWindowLongPtrW, SetWindowPos,
     ShowWindow,
-    GWL_EXSTYLE, HWND_TOPMOST, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
+    GWL_EXSTYLE, IDCANCEL, IDNO, IDYES, MB_ICONINFORMATION,
     MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MB_YESNOCANCEL, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPLACEMENT,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 #[cfg(windows)]
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -7540,26 +7541,17 @@ wrap_task! {
 
 // ---------------------------------------------------------------- Space hover preview card
 //
-// ego shows a rounded, full-bordered white card when hovering the ▦ Space button:
-// [coloured page thumbnail] Space 0 / 🌐 当前页面标题. CEF Views cannot draw overlays or
-// rounded corners, so the card is its own frameless, non-activating, tool-style top-level
-// window trimmed to a rounded region with Win32 and floated just under the button.
+// 0.7.35: the card is an ego-style rounded layered window drawn by `space_preview.rs`
+// (rounded white card + soft shadow + rounded real page thumbnail + name / title rows)
+// instead of the 0.7.32 CEF Views strip of flat colour squares. Only the hover timing state
+// machine stays here; `space_preview` owns the window, the thumbnail capture and the paint.
 
-const SPACE_PREVIEW_W: i32 = 344;
-const SPACE_PREVIEW_H: i32 = 90;
+/// How long the cursor must rest on the ▦ Space button before the card appears.
 const SPACE_PREVIEW_DELAY_MS: u128 = 110;
+/// How long after leaving the button / card the card hides.
 const SPACE_PREVIEW_LEAVE_MS: u128 = 130;
 
-struct SpacePreviewUi {
-    window: Window,
-    outer: Panel,
-    name: LabelButton,
-    title: LabelButton,
-    thumb: LabelButton,
-}
-
 thread_local! {
-    static SPACE_PREVIEW: RefCell<Option<SpacePreviewUi>> = const { RefCell::new(None) };
     /// Whether the hover card is currently on screen.
     static SPACE_PREVIEW_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Delay timer start (arm on enter / leave on exit).
@@ -7568,232 +7560,119 @@ thread_local! {
     static SPACE_PREVIEW_RECT: std::cell::Cell<(i32, i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
 }
 
-fn truncate_chars(text: &str, max: usize) -> String {
-    let count = text.chars().count();
-    if count <= max {
-        return text.to_string();
+/// Live CEF-logical → physical screen transform for the main window:
+/// `((cef_x, cef_y), (client_x, client_y), scale)` measured from the tab bar's width vs the
+/// Win32 client width — the same live ratio `map_screen_point_to_cef` uses, so a DPI change
+/// after launch (RDP reconnect, scale switch) cannot misplace the hover card. `None` outside
+/// the UI thread or before the layout exists.
+#[cfg(windows)]
+fn main_window_cef_transform() -> Option<((i32, i32), (i32, i32), f32)> {
+    let hwnd = MAIN_WINDOW_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return None;
     }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    let mut origin = POINT::default();
+    let mut rc = RECT::default();
+    unsafe {
+        if ClientToScreen(hwnd as _, &mut origin) == 0 || GetClientRect(hwnd as _, &mut rc) == 0 {
+            return None;
+        }
+    }
+    let cw = rc.right - rc.left;
+    if cw <= 0 {
+        return None;
+    }
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let tb = View::from(&ui.tab_bar).bounds_in_screen();
+        if tb.width <= 0 {
+            return None;
+        }
+        Some(((tb.x, tb.y), (origin.x, origin.y), cw as f32 / tb.width as f32))
+    })
 }
 
-fn preview_text_label(text: LabelButton, font: &str, color: u32, bg: u32, h_align: HorizontalAlignment) {
-    text.set_font_list(Some(&CefString::from(font)));
-    text.set_background_color(bg);
-    text.set_horizontal_alignment(h_align);
-    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
-        text.set_text_color(state, color);
+#[cfg(not(windows))]
+fn main_window_cef_transform() -> Option<((i32, i32), (i32, i32), f32)> {
+    None
+}
+
+/// CEF logical (DIP) screen rect → physical-pixel screen rect for the main window.
+fn cef_to_physical_rect(r: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    if let Some(((cx, cy), (ox, oy), s)) = main_window_cef_transform() {
+        (
+            ox + ((r.0 - cx) as f32 * s).round() as i32,
+            oy + ((r.1 - cy) as f32 * s).round() as i32,
+            (r.2 as f32 * s).round() as i32,
+            (r.3 as f32 * s).round() as i32,
+        )
+    } else {
+        let s = pill::dpi_scale();
+        (
+            (r.0 as f32 * s).round() as i32,
+            (r.1 as f32 * s).round() as i32,
+            (r.2 as f32 * s).round() as i32,
+            (r.3 as f32 * s).round() as i32,
+        )
     }
 }
 
-/// Build the hidden hover card window on first use. Returns true when the window exists.
-fn ensure_space_preview() -> bool {
-    let alive = SPACE_PREVIEW.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|p| p.window.is_closed() == 0)
-            .unwrap_or(false)
-    });
-    if alive {
-        return true;
-    }
-    dbg_ui!("[rmb-space] preview create start");
-
-    let white = ui_theme::colors().bg;
-    let mut thumb_del = RmbPreviewBox::new(104, 64);
-    let Some(thumb) = label_button_create(Some(&mut thumb_del), Some(&CefString::from(""))) else {
-        return false;
-    };
-    thumb.set_background_color(SPACE_COLORS[0].0);
-
-    let mut name_del = RmbPreviewBox::new(202, 22);
-    let Some(name) = label_button_create(Some(&mut name_del), Some(&CefString::from("Space 0"))) else {
-        return false;
-    };
-    preview_text_label(
-        name.clone(),
-        UI_FONT_SECTION,
-        ui_theme::colors().text_active,
-        white,
-        HorizontalAlignment::LEFT,
-    );
-
-    let mut globe_del = RmbPreviewBox::new(24, 24);
-    let Some(globe) = label_button_create(Some(&mut globe_del), Some(&CefString::from(""))) else {
-        return false;
-    };
-    globe.set_background_color(white);
-    set_icon(&globe, 0xE774, ICON_GRAY, 12);
-
-    let mut title_del = RmbPreviewBox::new(174, 18);
-    let Some(title) = label_button_create(Some(&mut title_del), Some(&CefString::from("新标签页"))) else {
-        return false;
-    };
-    preview_text_label(
-        title.clone(),
-        UI_FONT_SMALL,
-        ui_theme::colors().text_inactive,
-        white,
-        HorizontalAlignment::LEFT,
-    );
-
-    let Some(sub_row) = panel_create(None) else {
-        return false;
-    };
-    sub_row.set_background_color(white);
-    sub_row
-        .set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 1,
-            between_child_spacing: 4,
-            inside_border_horizontal_spacing: 0,
-            inside_border_vertical_spacing: 0,
-            cross_axis_alignment: AxisAlignment::CENTER,
-            default_flex: 0,
-            ..Default::default()
-        }))
-        .expect("preview sub row layout");
-    for b in [&globe, &title] {
-        let mut v = View::from(b);
-        sub_row.add_child_view(Some(&mut v));
-    }
-
-    let Some(text_col) = panel_create(None) else {
-        return false;
-    };
-    text_col.set_background_color(white);
-    text_col
-        .set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 0,
-            between_child_spacing: 6,
-            inside_border_horizontal_spacing: 0,
-            inside_border_vertical_spacing: 0,
-            cross_axis_alignment: AxisAlignment::START,
-            default_flex: 0,
-            ..Default::default()
-        }))
-        .expect("preview text column layout");
-    {
-        let mut v = View::from(&name);
-        text_col.add_child_view(Some(&mut v));
-        let mut v = View::from(&sub_row);
-        text_col.add_child_view(Some(&mut v));
-    }
-
-    let Some(inner) = panel_create(None) else {
-        return false;
-    };
-    inner.set_background_color(white);
-    inner
-        .set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 1,
-            between_child_spacing: 12,
-            inside_border_horizontal_spacing: 12,
-            inside_border_vertical_spacing: 12,
-            inside_border_insets: Insets { top: 12, left: 12, bottom: 12, right: 12 },
-            cross_axis_alignment: AxisAlignment::CENTER,
-            default_flex: 0,
-            ..Default::default()
-        }))
-        .expect("preview inner layout");
-    {
-        let mut v = View::from(&thumb);
-        inner.add_child_view(Some(&mut v));
-        let mut v = View::from(&text_col);
-        inner.add_child_view(Some(&mut v));
-    }
-
-    // 1px #D9DCE0 full border around the white card.
-    let Some(outer) = panel_create(None) else {
-        return false;
-    };
-    outer.set_background_color(ui_theme::colors().panel_border);
-    outer
-        .set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 0,
-            inside_border_horizontal_spacing: 1,
-            inside_border_vertical_spacing: 1,
-            inside_border_insets: Insets { top: 1, left: 1, bottom: 1, right: 1 },
-            cross_axis_alignment: AxisAlignment::STRETCH,
-            default_flex: 0,
-            ..Default::default()
-        }))
-        .expect("preview outer layout");
-    {
-        let mut v = View::from(&inner);
-        outer.add_child_view(Some(&mut v));
-    }
-
-    let outer_keep = outer.clone();
-    let mut delegate = RmbPreviewWindowDelegate::new(RefCell::new(Some(outer)));
-    let win = window_create_top_level(Some(&mut delegate));
-    dbg_ui!("[rmb-space] preview window_create_top_level ok={}", win.is_some());
-    let Some(win) = win else {
-        return false;
-    };
-    SPACE_PREVIEW.with(|cell| {
-        *cell.borrow_mut() = Some(SpacePreviewUi {
-            window: win,
-            outer: outer_keep,
-            name,
-            title,
-            thumb,
-        });
-    });
-    true
-}
-
-/// Refresh the card's texts and swatch from the active Space before showing it.
-fn apply_space_preview_content() {
-    let info = UI.with(|cell| {
+/// Everything the hover card shows for the active Space: its name/colour plus the active
+/// tab's id, title, URL and cached favicon. `None` before the UI exists or with no Space.
+fn space_preview_info() -> Option<space_preview::PreviewInfo> {
+    UI.with(|cell| {
         let borrow = cell.borrow();
         let ui = borrow.as_ref()?;
         let space = ui.spaces.get(ui.active_space)?;
-        let title = space
-            .tabs
-            .iter()
-            .find(|t| Some(t.id) == space.active_id)
-            .or_else(|| space.tabs.first())
-            .map(|t| {
-                if !t.title.is_empty() {
+        let tab = space
+            .active_id
+            .and_then(|id| space.tabs.iter().find(|t| t.id == id))
+            .or_else(|| space.tabs.first());
+        let (tab_id, title, url) = match tab {
+            Some(t) => {
+                let title = if !t.title.is_empty() {
                     t.title.clone()
                 } else if !t.url.is_empty() {
                     t.url.clone()
                 } else {
                     "新标签页".to_string()
-                }
-            })
-            .unwrap_or_else(|| "新标签页".to_string());
-        Some((space.name.clone(), space.color, title))
-    });
-    let Some((name, color, title)) = info else {
-        return;
-    };
-    let name = truncate_chars(&name, 14);
-    let title = truncate_chars(&title, 16);
-    SPACE_PREVIEW.with(|cell| {
-        if let Some(p) = cell.borrow().as_ref() {
-            p.name.set_text(Some(&CefString::from(name.as_str())));
-            p.title.set_text(Some(&CefString::from(title.as_str())));
-            p.thumb.set_background_color(color);
-        }
-    });
+                };
+                (t.id, title, t.url.clone())
+            }
+            None => (0u64, "新标签页".to_string(), String::new()),
+        };
+        let is_ntp = url.is_empty() || ntp::is_newtab_url(&url);
+        let host = favicon::host_key(&url);
+        let favicon_png = if is_ntp { None } else { favicon::bytes_for_url(&ui.profile_dir, &url) };
+        Some(space_preview::PreviewInfo {
+            space_id: space.id,
+            space_name: space.name.clone(),
+            space_color: space.color,
+            tab_id,
+            title,
+            url,
+            is_ntp,
+            host,
+            favicon_png,
+        })
+    })
 }
 
 fn show_space_preview() -> bool {
     dbg_ui!("[rmb-space] preview show requested");
-    if !ensure_space_preview() {
-        dbg_ui!("[rmb-space] preview ensure failed");
+    let Some(info) = space_preview_info() else {
+        dbg_ui!("[rmb-space] preview no info");
         return false;
-    }
-    apply_space_preview_content();
+    };
     let geo = UI.with(|cell| {
         let borrow = cell.borrow();
         let ui = borrow.as_ref()?;
         let chip = View::from(&ui.space_chip).bounds_in_screen();
-        Some(chip)
+        let page = View::from(&ui.content).bounds_in_screen();
+        Some((chip, page))
     });
-    let Some(chip) = geo else {
+    let Some((chip, page)) = geo else {
         dbg_ui!("[rmb-space] preview no chip geo");
         return false;
     };
@@ -7808,51 +7687,23 @@ fn show_space_preview() -> bool {
             None => (chip.x + chip.width + 200, chip.y + 600, 0),
         }
     });
-    let mut x = (chip.x + chip.width + 84).min(win_right - 14) - SPACE_PREVIEW_W;
+    let card_w = space_preview::CARD_W;
+    let card_h = space_preview::CARD_H;
+    let mut x = (chip.x + chip.width + 84).min(win_right - 14) - card_w;
     if x < win_left + 8 {
         x = win_left + 8;
     }
-    let y = (chip.y + chip.height + 8).min(win_bottom - SPACE_PREVIEW_H - 8);
-    SPACE_PREVIEW_RECT.with(|c| c.set((x, y, SPACE_PREVIEW_W, SPACE_PREVIEW_H)));
+    let y = (chip.y + chip.height + 8).min(win_bottom - card_h - 8);
+    SPACE_PREVIEW_RECT.with(|c| c.set((x, y, card_w, card_h)));
 
-    let Some(win) = SPACE_PREVIEW.with(|cell| cell.borrow().as_ref().map(|p| p.window.clone())) else {
-        return false;
-    };
-    win.show();
-    // Panels lose colours assigned before the window is visible; re-apply the 1px border now.
-    SPACE_PREVIEW.with(|cell| {
-        if let Some(p) = cell.borrow().as_ref() {
-            p.outer.set_background_color(ui_theme::colors().panel_border);
-            p.outer.invalidate_layout();
-        }
-    });
-    #[cfg(windows)]
-    {
-        let scale = pill::dpi_scale();
-        let px = (x as f32 * scale).round() as i32;
-        let py = (y as f32 * scale).round() as i32;
-        let pw = (SPACE_PREVIEW_W as f32 * scale).round() as i32;
-        let ph = (SPACE_PREVIEW_H as f32 * scale).round() as i32;
-        let hwnd = win.window_handle().0 as isize as windows_sys::Win32::Foundation::HWND;
-        let radius = ((14.0 * scale).round() as i32).max(2);
-        unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, pw + 1, ph + 1, radius, radius);
-            if !rgn.is_null() {
-                SetWindowRgn(hwnd, rgn, 1);
-            }
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                px,
-                py,
-                pw,
-                ph,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
+    let (px, py, pw, _ph) = cef_to_physical_rect((x, y, card_w, card_h));
+    let scale = if card_w > 0 { pw as f32 / card_w as f32 } else { 1.0 };
+    let page_phys = cef_to_physical_rect((page.x, page.y, page.width, page.height));
+    let ok = space_preview::show(&info, (px, py), scale, page_phys);
+    if ok {
+        dbg_ui!("[rmb-space] hover preview shown at x={x} y={y} scale={scale:.2}");
     }
-    dbg_ui!("[rmb-space] hover preview shown at x={x} y={y}");
-    true
+    ok
 }
 
 fn hide_space_preview() {
@@ -7860,12 +7711,7 @@ fn hide_space_preview() {
         return;
     }
     SPACE_PREVIEW_RECT.with(|c| c.set((0, 0, 0, 0)));
-    let win = SPACE_PREVIEW.with(|cell| cell.borrow().as_ref().map(|p| p.window.clone()));
-    if let Some(win) = win {
-        if win.is_closed() == 0 {
-            win.hide();
-        }
-    }
+    space_preview::hide();
     dbg_ui!("[rmb-space] hover preview hidden");
 }
 
@@ -7878,13 +7724,13 @@ fn close_space_preview() {
 /// Destroy the hover card window on app shutdown.
 fn close_space_preview_window() {
     SPACE_PREVIEW_SINCE.with(|c| c.set(None));
-    hide_space_preview();
-    let taken = SPACE_PREVIEW.with(|cell| cell.borrow_mut().take());
-    if let Some(p) = taken {
-        if p.window.is_closed() == 0 {
-            p.window.close();
-        }
+    let was_shown = SPACE_PREVIEW_SHOWN.with(|c| c.replace(false));
+    SPACE_PREVIEW_RECT.with(|c| c.set((0, 0, 0, 0)));
+    if was_shown {
+        space_preview::hide();
     }
+    space_preview::destroy();
+    dbg_ui!("[rmb-space] hover preview destroyed");
 }
 
 /// Delayed re-entry into the hover state machine. The cursor poller only posts a task
@@ -7995,90 +7841,6 @@ fn update_space_preview(x: i32, y: i32, active: bool) {
         return;
     }
     SPACE_PREVIEW_SINCE.with(|c| c.set(None));
-}
-
-wrap_button_delegate! {
-    struct RmbPreviewBox {
-        w: i32,
-        h: i32,
-    }
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: self.w, height: self.h }
-        }
-    }
-    impl ButtonDelegate {}
-}
-
-wrap_window_delegate! {
-    struct RmbPreviewWindowDelegate {
-        root: RefCell<Option<Panel>>,
-    }
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: SPACE_PREVIEW_W, height: SPACE_PREVIEW_H }
-        }
-    }
-    impl PanelDelegate {}
-    impl WindowDelegate {
-        fn on_window_created(&self, window: Option<&mut Window>) {
-            let Some(window) = window else {
-                return;
-            };
-            #[cfg(windows)]
-            {
-                let hwnd =
-                    window.window_handle().0 as isize as windows_sys::Win32::Foundation::HWND;
-                unsafe {
-                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                    SetWindowLongPtrW(
-                        hwnd,
-                        GWL_EXSTYLE,
-                        ex | WS_EX_NOACTIVATE as isize
-                            | WS_EX_TOOLWINDOW as isize
-                            | WS_EX_TOPMOST as isize,
-                    );
-                }
-            }
-            crate::apply_window_icon(window);
-            window.set_title(Some(&CefString::from("Space preview")));
-            window.set_always_on_top(1);
-            {
-                let root = self.root.borrow();
-                if let Some(root) = root.as_ref() {
-                    let mut view = View::from(root);
-                    window.add_child_view(Some(&mut view));
-                }
-            }
-        }
-        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
-            SPACE_PREVIEW_SHOWN.with(|c| c.set(false));
-            SPACE_PREVIEW_RECT.with(|c| c.set((0, 0, 0, 0)));
-            SPACE_PREVIEW.with(|cell| {
-                cell.borrow_mut().take();
-            });
-            self.root.borrow_mut().take();
-            dbg_ui!("[rmb-space] hover preview destroyed");
-        }
-        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
-            0
-        }
-        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 {
-            0
-        }
-        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 {
-            0
-        }
-        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
-            1
-        }
-        fn is_frameless(&self, _window: Option<&mut Window>) -> i32 {
-            1
-        }
-        fn with_standard_window_buttons(&self, _window: Option<&mut Window>) -> i32 {
-            0
-        }
-    }
 }
 
 wrap_button_delegate! {
