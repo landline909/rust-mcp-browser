@@ -1,10 +1,10 @@
-# Agent 调用规范（RMBrowser / rmb-shell · 0.7.31）
+# Agent 调用规范（RMBrowser / rmb-shell · 0.7.32）
 
-给 agent、自动化脚本和视觉走查用的调用约定。0.7.20 起**取消 hidden 模式**：AI 调用和用户一样在可见窗口里工作，仿 ego-browser 的 TaskSpace——**每个任务新建一个独立空间**（按任务命名）并激活，AI 打开的标签全部落在这个空间里，不混进用户当前空间、不碰用户主 profile。0.7.24 起标签列表由壳的 `/control/tabs?space=` 白名单 + CDP page target 唯一匹配双重过滤，AI 只能看到自己任务空间里的标签；启动不再自动导入其它浏览器数据、不再自动联网检查更新。0.7.25 起安装器升级时会把运行中的旧 `rust-mcp-browser.exe` 改名让位，AI 工具开着也能升级。0.7.26 起品牌统一为 RM浏览器 / RMBrowser，安装目录改为 `%LOCALAPPDATA%\Programs\RMBrowser`（旧 `Programs\RMB Browser` 的用户资料自动迁移后清理旧目录）。0.7.27 修复工具栏检查更新图标并给空间总览卡片加关闭按钮（×，AI 操作中拒绝并提示）。0.7.28 起 AI 任务改用汇独立 Agent 窗口：页面上方 + 底部常驻任务条（Agent 正在控制 / 你正在控制 / 任务已终止 / 任务已完成；接管 / 交还给 Agent / 恢复 AI / 终止任务），不再切换用户空间、不遮挡主窗口、不锁鼠标键盘；MCP 改名 RMBrowser（旧键自动迁移）。
+给 agent、自动化脚本和视觉走查用的调用约定。0.7.20 起**取消 hidden 模式**：AI 调用和用户一样在可见窗口里工作，仿 ego-browser 的 TaskSpace——**每个任务新建一个独立空间**（按任务命名）并激活，AI 打开的标签全部落在这个空间里，不混进用户当前空间、不碰用户主 profile。0.7.24 起标签列表由壳的 `/control/tabs?space=` 白名单 + CDP page target 唯一匹配双重过滤，AI 只能看到自己任务空间里的标签；启动不再自动导入其它浏览器数据、不再自动联网检查更新。0.7.25 起安装器升级时会把运行中的旧 `rust-mcp-browser.exe` 改名让位，AI 工具开着也能升级。0.7.26 起品牌统一为 RM浏览器 / RMBrowser，安装目录改为 `%LOCALAPPDATA%\Programs\RMBrowser`（旧 `Programs\RMB Browser` 的用户资料自动迁移后清理旧目录）。0.7.27 修复工具栏检查更新图标并给空间总览卡片加关闭按钮（×，AI 操作中拒绝并提示）。0.7.28 起 AI 任务改用独立 Agent 窗口：页面上方 + 底部常驻任务条（Agent 正在控制 / 你正在控制 / 任务已终止 / 任务已完成；接管 / 交还给 Agent / 恢复 AI / 终止任务），不再切换用户空间、不遮挡主窗口、不锁鼠标键盘；MCP 改名 RMBrowser（旧键自动迁移）。0.7.32 起任务空间对齐 ego：`window.open`/`target=_blank` 弹窗留在来源空间（Agent 空间的弹窗进同一 Agent 窗口）；所有普通空间共享同一 profile 登录态（cookie 共享，仅无痕隔离）；启动清理历史空空间并只展示有内容的卡片；MCP 以壳的 `/control/state` 为真源（`taskSpace/taskTitle/needsUser`），重启接管既有任务空间、同名 `start` 复用、默认标题不再是「Agent 任务」；新增 `browser_task action=handoff`「需要你处理」交接态（`/control/task?op=handoff|resume`，handoff 期间其它工具拒 `user_handoff`）。
 
 ## 安装目录与连接器配置（0.7.21 起，现行 0.7.25）
 
-- 安装包（`RMBrowser-Setup-0.7.31.exe`）把 **`rmb-shell.exe` + `rust-mcp-browser.exe`（MCP 服务端）+ `ocr/`（离线取字）+ CEF runtime** 装在同一个目录：`%LOCALAPPDATA%\Programs\RMBrowser`。
+- 安装包（`RMBrowser-Setup-0.7.32.exe`）把 **`rmb-shell.exe` + `rust-mcp-browser.exe`（MCP 服务端）+ `ocr/`（离线取字）+ CEF runtime** 装在同一个目录：`%LOCALAPPDATA%\Programs\RMBrowser`。
 - 安装器主段末尾自动执行 `rmb-shell.exe --write-mcp-config`：往 `%USERPROFILE%\.workbuddy\mcp.json` 合并 `"RMBrowser": {"command":"<安装目录>\\rust-mcp-browser.exe"}`（保留其它 server / 顶层字段 / 条目其它字段；改前备份 `mcp.json.bak-rmb-<YYYYMMDD-HHMMSS>`、原子写、重跑幂等；没有 `.workbuddy` 目录时打印 `WorkBuddy not found; skip` 并跳过；坏 JSON 不覆盖并报错退出非 0）。
 - 手工重跑（在安装目录或任意位置）：`rmb-shell.exe --write-mcp-config`（`--force` 才在缺失时创建 `.workbuddy` 目录）；`rmb-shell.exe --version` / `--help` 同样在 CEF 启动前处理，不开窗口。
 - MCP 找壳：显式 `RMB_SHELL_PATH` / `RMB_BROWSER_PATH` 之后，**优先取与 `rust-mcp-browser.exe` 同目录的 `rmb-shell.exe`**，同目录没有才回退开发构建候选（取最新修改的）；`browser_ocr` 从 MCP 同目录的 `ocr/` 或 `RMB_OCR_ENGINE` 定位。
@@ -14,9 +14,10 @@
 ## 调用顺序（从优到次）
 
 1. **MCP 工具 `RMBrowser`**（`browser_task` / `browser_open` / `browser_snapshot` / `browser_screenshot` 等）：
-   - `browser_task action=start title=<任务名>`：确保一个可见的 `rmb-shell`（复用已运行的，或 `--show` 拉起新实例），随后 `POST /control/space?op=new&title=<任务名>` 新建同名空间并激活，返回 `{ok, action:"start", task, space:{id, name, origin:"agent", ownership:"agent"}, state}`；`action=end` 结束任务条并清理任务空间（见下条）。
-   - 之后 `browser_open` 走的控制口请求自动带 `space=<id>`，新标签开在该任务空间；若跳过 `browser_task start`，首个 AI 标签也会自动建一个默认「Agent 任务」空间。
-   - 附着 rmb-shell 时**不再把用户已有标签吸进来**（AI 只看到自己在任务空间里开的标签）。
+   - `browser_task action=start title=<任务名>`：确保一个可见的 `rmb-shell`（复用已运行的，或 `--show` 拉起新实例），随后 `POST /control/task?op=start` 并在同名活跃任务空间已存在时复用它（否则 `POST /control/space?op=new&title=<任务名>` 新建），返回 `{ok, action:"start", task, space:{id, name, origin:"agent", ownership:"agent"}, state}`；缺省标题依次取 `RMB_TASK_TITLE` → 壳当前 taskTitle → `AI 任务 <yyyy-MM-dd HH:mm>`。`action=handoff` 暂停等用户处理手工步骤（扫码/核验），返回 `{ok, action:"handoff", task, needsUser:true, space:{id,name}}`；`action=end` 结束任务条并清理任务空间（见下条）。
+   - 之后 `browser_open` 走的控制口请求自动带 `space=<id>`，新标签开在该任务空间；若跳过 `browser_task start`，首个 AI 标签会先 adopt 壳里既有任务空间，没有才用首个 URL 域名短名新建任务空间（不再叫「Agent 任务」）。MCP 进程重启后首个调用同样 adopt 既有任务空间，不新建、不关旧标签。
+   - 附着 rmb-shell 时**不再把用户已有标签吸进来**（AI 只看到自己在任务空间里开的标签）。弹窗（`target=_blank`/`window.open`）按来源视图归位到打开它的空间（Agent 空间弹窗留在同一 Agent 窗口），不会再落进主窗当前空间。
+   - **handoff 守卫**：`browser_task action=handoff` 后 `/control/state` `needsUser=true`；其它工具与 `browser_task end` 返回 `-32600 user_handoff`，直到用同标题 `browser_task action=start` 恢复（壳复用原空间，页面保留，`needsUser` 清零）。
    - `browser_task action=end [keep:[下标…]]`（ego `finish({keep})` 语义）：`keep` 为 0 起标签下标（同 `browser_tabs`）；省略或 `[]` → 调壳 `POST /control/space?op=close&id=N` 关闭任务标签并移除任务空间（永不删最后一个空间）；`keep` 非空 → 只关其余任务标签，保留标签与空间交给用户（`space.closed=false`）；越界报 `keep index N out of range` 且不关任何东西；用户接管/终止时 `end` 被 `-32600` 拒绝。返回 `{ok, action:"end", task, space:{id,closed,ownership}, kept, closed_tabs, state}`；保留空间时 `ownership` 为 `agentDelegatedToUser`。MCP 先 `POST /control/task?op=end` 再 `POST /control/space?op=close`：壳在 `stopped` / 用户已接管 / `busy||taskActive` 时对 close 返回 `409`（`{"ok":false,"closed":false,"error":"…"}`），不会在用户手里或 AI 运行中关任务空间。
    - **状态行 `state`**：`browser_task` / `browser_open` / `browser_snapshot` / `browser_act` / `browser_tabs` 的返回对象带 `state`，形如 `[space 2 "任务名" ready; tabs 1 active 0]`；状态词 `ready` / `user_control` / `stopped` / `finished`，任务结束或未建空间时 `space none` 且不带 `tabs` 段。
    - **快照字段（0.7.24）**：`browser_snapshot` 顶层含 `elements_total`、`text_len_total`、`text_truncated`、`refs_note`、`count`（本次返回元素数）；每个元素含 `role`（可访问角色推断）、`name`（aria-label/placeholder/label/title/value/文本，≤80 字）、`text`（元素文字，长页面按总长截断并标 `text_truncated`）。
@@ -45,11 +46,13 @@
 
 | 请求 | 说明 |
 |---|---|
-| `POST /control/space?op=new&title=<名字>` | 新建空间并激活（名字最多 24 字，空则「Agent 任务」），返回 `{"ok":true,"id":N,"name":"…","origin":"agent","ownership":"agent"}` |
+| `POST /control/space?op=new&title=<名字>` | 新建任务空间并激活（名字最多 24 字，空则 `AI 任务 HH:MM`），返回 `{"ok":true,"id":N,"name":"…","origin":"agent","ownership":"agent"}` |
 | `POST /control/space?op=keep&id=N` | 把空间归属交回用户（`ownership=agentDelegatedToUser` 并写 `spaces.json`），`finish({keep})` 保留空间时调用 |
 | `GET /control/tabs?space=<id>` | 只读：该空间的标签白名单 `{ok,space,name,origin,ownership,tabs:[{index,id,url,title,active}]}`，`url` 取页面真实地址；MCP 的标签认领与 `create_attached_tab` 以此为准 |
 | `POST /control/space?op=rename&id=N&name=<新名>` | 改名 |
 | `POST /control/space?op=use&id=N` | 切换到已有空间 |
+| `GET /control/state` | 增 `taskSpace` / `taskTitle` / `needsUser`（`space`/`task` 仍在）；MCP 用它在启动/首调时 adopt 壳的活跃任务空间 |
+| `POST /control/task?op=handoff` / `op=resume` | 置 / 清 `needsUser`（任务保持 active，空间与页面不动）；`op=start` 也会清 `needsUser` |
 | `POST /control/space?op=close&id=N` | 关掉该空间里剩余的标签并把空间从 `spaces.json` 移除（`finish({keep:[]})` 用；**永不删最后一个空间**；成功 `{"ok":true,"id":N,"closed":true}`，空间不存在或只剩一个 → `409 {"ok":false,"id":N,"closed":false}`） |
 | `POST /control/open?url=<url>[&space=<id>]` | 在指定空间开新标签（`space` 省略或 0 = 当前空间），并激活该空间 |
 
@@ -74,7 +77,7 @@
 | `RMB_SHOW_WINDOW` | `1` / `true` / `yes` 强制可见，覆盖 `--hidden` |
 | `RMB_REMOTE_DEBUG_PORT` | CDP 端口（默认 `9222`） |
 | `RMB_CONTROL_PORT` | 控制口端口（默认 `9223`） |
-| `RMB_TASK_TITLE` | 任务空间默认名称（CLI `--title` 未给时用，缺省「Agent 任务」） |
+| `RMB_TASK_TITLE` | 任务空间默认名称（CLI `--title` 未给时用；再缺省取壳 taskTitle，最后 `AI 任务 <日期 时间>`） |
 | `RMB_CDP_PROBE_PORTS` | 显式指定要探测 / 复用的 CDP 端口（逗号分隔，控制口必须是 `CDP+1`）；不设时 CLI 不探测任何外部端口（只复用状态文件里的实例），仅用 `9222` 作新实例端口选择的起点 |
 | `RMB_SHELL_EXE` / `RMB_SHELL_PATH` | 指定 `rmb-shell(.exe)` 路径（`rmb-browser.py` 找不到时优先用它） |
 | `RMB_AGENT_DATA_DIR` | agent 专用数据目录（默认 Windows `%LOCALAPPDATA%\RMBrowser\agent-data`，其它 `~/.local/share/rmb-browser/agent-data`）；与用户主 profile 隔离 |

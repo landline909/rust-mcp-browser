@@ -273,3 +273,62 @@ python tests/task_semantics.py \
 | `tests/smoke.py` / `tests/task_semantics.py` | 15 工具、`free_port`、临时 profile、`RMB_CDP_PROBE_PORTS` 死端口、`RMB_UPDATE_URL=""`、`kill_tree`、settle；D 段隔离与长标题断言；ownership 断言 |
 | `README.md` / `docs/*` / `shell/README.md` / `site/README.md` | 0.7.24 口径同步 |
 
+
+
+---
+
+## 9. 补章（0.7.32，2026-12-28）：任务空间对齐 ego（弹窗归位 / 共享登录态 / 空空间清理 / 需要你处理 / MCP 对齐壳）
+
+> 依据：`桌面高地/ICP备案-rmbuddy-20261228/对比分析-RM浏览器vs-ego-窗口与空间-20261228.md`、`任务书-0.7.32-任务空间对齐ego-20261228.md`。
+
+### 9.1 弹窗归位（P0-1）
+
+- `on_popup_browser_view_created` 不再无条件 `register_new_tab`：用父 `BrowserView` 的 browser id（及视图指针兜底）在全部 Space 的标签里查来源 Space（纯函数 `resolve_popup_owner`）。
+- 来源是 Agent Space → `register_agent_tab(space_id, popup, url)`（进该 Agent 窗、标题/地址同步）；来源是用户 Space → 新 `register_new_tab_in_space_ex(space_id, …)`（主窗当前 Space 才加标签条并激活，其它 Space 只加 tab 条目 + `session_save`，不切主窗）；查不到来源才回退主窗 `active_space`。
+- 回调里 UI 正被借用（重入）时投递 `RmbPopupRegisterTask` 延后一个 UI turn，不直接可变借用。
+
+### 9.2 登录态共享（P0-2）
+
+- 普通 Space 不再 `create_space_context`（`space_cache_dir` 一并移除），`SpaceState.context` 恒为 `None` → `create_browser_view(url, None)` 用 CEF 全局 context：同一 profile 下所有 Space 共享 cookie / localStorage / 登录态；启动时对 `request_context_get_global_context()` 调 `grant_loopback_network`。
+- 无痕仍用 `create_incognito_context`（内存 context），不共享。
+- 启动一次性迁移：旧 `<profile>/space-<id>` 与 `<profile>/spaces/` 目录挪进 `<profile>/spaces.bak-<stamp>/`（先写 `spaces.json.bak-<stamp>`，不删除，主 profile 数据不动）。
+
+### 9.3 空空间清理（P0-3）
+
+- 启动过滤 `spaces.json`（纯函数 `filter_saved_spaces` + `session.json` 标签计数）：`origin=user && name="Agent 任务"` 且 0 标签 → 丢；其它 0 标签且非当前、非 agent/委托、非唯一空间 → 丢；`agent&&agent` 仍按原逻辑在恢复循环丢弃；`agentDelegatedToUser` 保留；至少留 1 个空间。丢弃前备份 `spaces.json.bak-<stamp>`，`rmb_log!` 列出被清理 id/name。
+- 运行期：非当前、非 agent 的 Space 关掉最后一个标签 → `should_recycle_space` 为真 → `close_space_now(id)` 回收；Agent Space 仍由 end/关窗回收。
+- 总览只渲染有标签 / 当前活跃或 needsUser 的 AI 任务 Space / 「AI 留下」Space；`OverviewSpace.index` 保留原 `ui.spaces` 槽位做 `rmb-overview://space|close/<index>` 链接。
+
+### 9.4 MCP 对齐壳（P0-4）
+
+- `AI_SPACE_ID` 只是缓存：`ensure_started`（attach/launch 后）与 `create_attached_tab` 开头读 `GET /control/state`（`taskSpace/taskTitle/taskActive/needsUser`），空间仍存在（`/control/tabs?space=` 200）且任务活跃时 adopt；MCP 重启不新建、不关旧标签。
+- `browser_task start`：缺省标题依次取 `RMB_TASK_TITLE` → 壳当前 taskTitle → `AI 任务 <yyyy-MM-dd HH:mm>`（不再「Agent 任务」）；同名活跃任务空间复用（`/control/space?op=new` 前先查壳状态），新空间才清空会话标签表；`op=new` 才新建并清理 stale 任务空间。
+- 首个 `browser_open` 无任务空间时，用 URL 域名短名（≤24 字）新建任务空间。
+- 壳 `create_ai_space_now` 缺省名 fallback 改为 `AI 任务 HH:MM`（本地时间）。
+- `browser_task end` 在 needsUser 时被守卫拒绝 `user_handoff`（不在用户手里关空间）。
+
+### 9.5 「需要你处理」交接态（P1）
+
+- `ControlState.needs_user`；`POST /control/task?op=handoff`（置 true，task_active 保持）、`op=resume`（清回 Busy）；`start`/`end`/`stop`/`takeover`/`/control/resume`/关 Agent 窗/关任务空间也清。`GET /control/state` 增 `needsUser`（并带 `taskSpace`/`taskTitle` 别名）。
+- 四态矩阵（含 handoff）：
+  | 态 | 判据 | Agent 窗底栏 | 总览卡片 | ▦ Space 按钮 |
+  |---|---|---|---|---|
+  | Busy | `task_active` 或 `busy`，且未 taken/stopped/needs_user | Agent 正在控制｜接管｜终止任务 | Agent 正在控制（蓝标） | 蓝色脉冲 |
+  | Taken | `taken_over` | 你正在控制｜交还给 Agent｜终止任务 | — | 灰 |
+  | Stopped | `stopped` | 任务已终止｜恢复 AI | — | 红 |
+  | NeedsUser | `needs_user` | 需要你处理｜接管｜终止任务 | 需要你处理（黄标） | 红色 + ● 红点 |
+  | Completed | `completed_until_ms > now` | 任务已完成 | — | 绿 |
+- 总览页头去掉全局「Agent 正在控制」徽标；卡片 `state`：`needs_user` → 「需要你处理」，`agent` → 「Agent 正在控制」，否则沿用 ownership 徽标（「AI 留下」/「AI 任务」）。
+- MCP：`browser_task action=handoff`（返回 `{ok, action:"handoff", task, needsUser:true, space:{id,name}}`）；handoff 期间除同标题 `start` 外的工具调用与 `end` 返回 `-32600 user_handoff: …`；工具描述与 `state` 行同步。
+
+### 9.6 变更文件（0.7.32）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/main.rs` | 弹窗归属（`resolve_popup_owner` / `popup_owner_lookup` / `register_popup_tab` / `register_new_tab_in_space_ex` / `RmbPopupRegisterTask`）；共享全局 context + `grant_loopback_network`；`migrate_space_dirs` / `backup_spaces_json`；`filter_saved_spaces` / `session_tab_counts` / `session_active_space`；`should_recycle_space`；`needs_user` 状态机（`apply_control_task_op`）与 `/control/task?op=handoff|resume`；总览过滤与 `state`；`update_space_button` 红点；Agent 底栏 needsUser 文案；`create_ai_space_now` 默认名 |
+| `shell/src/overview_page.rs` | `OverviewSpace.index/state`；去掉页头全局 chip；卡片状态徽标（需要你处理 / Agent 正在控制）；单测更新 |
+| `shell/src/backup.rs` | `local_stamp()` / `local_hhmm()` |
+| `src/browser.rs` | `USER_HANDOFF_MSG`；`ControlAck.needs_user`；`ShellTaskState` / `shell_task_state` / `adopt_shell_task_space`；`default_start_title` / `derive_task_title_from_url` / `current_task_title` 新缺省；`new_ai_space` 复用；`create_attached_tab`/`ensure_started` adopt；`control_block`/`finish_task` needsUser 守卫 |
+| `src/main.rs` | `guard_takeover` needs_user；`browser_task action=handoff`；`start` 默认标题与复用不重置标签；描述/instructions 同步 |
+| `tests/task_space_isolation.py` | 新端到端回归（A 迁移 / B 弹窗同空间 / C cookie 共享 / D handoff / E MCP 重启 adopt） |
+| `README.md` / `shell/README.md` / `docs/agent-invocation.md` / `docs/RMB浏览器-安装与使用.txt` / `skills/rmb-browser/SKILL.md` | 空间模型、共享登录态、弹窗同空间、空空间回收、handoff/needsUser 口径同步 |

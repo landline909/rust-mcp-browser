@@ -11290,6 +11290,17 @@ struct RemovePlan {
     recycle_space: Option<u64>,
 }
 
+/// 0.7.32: recycle a Space when its last tab closes — only a non-active, non-agent Space
+/// (Agent Spaces close via finish/close window; the active main Space switches away first).
+fn should_recycle_space(
+    tabs_empty: bool,
+    is_main_active: bool,
+    space_count: usize,
+    origin: &str,
+) -> bool {
+    tabs_empty && !is_main_active && space_count > 1 && origin != "agent"
+}
+
 fn remove_tab(id: u64) -> Option<RemovePlan> {
     UI.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -11403,11 +11414,12 @@ fn remove_tab(id: u64) -> Option<RemovePlan> {
                 space.active_id = None;
             }
         }
-        let recycle_space = if ui.spaces[si].tabs.is_empty()
-            && !si_is_main
-            && ui.spaces.len() > 1
-            && ui.spaces[si].origin != "agent"
-        {
+        let recycle_space = if should_recycle_space(
+            ui.spaces[si].tabs.is_empty(),
+            si_is_main,
+            ui.spaces.len(),
+            &ui.spaces[si].origin,
+        ) {
             Some(space_id)
         } else {
             None
@@ -16990,6 +17002,17 @@ mod tests {
         stopped.stopped = true;
         apply_control_task_op(&mut stopped, "handoff", None, 20);
         assert!(!stopped.needs_user);
+    }
+
+    #[test]
+    fn empty_space_recycle_rules() {
+        assert!(should_recycle_space(true, false, 2, "user"));
+        assert!(should_recycle_space(true, false, 3, "agentDelegatedToUser"));
+        // Active main Space, last Space, still has tabs, or an Agent task Space: keep.
+        assert!(!should_recycle_space(true, true, 2, "user"));
+        assert!(!should_recycle_space(true, false, 1, "user"));
+        assert!(!should_recycle_space(false, false, 2, "user"));
+        assert!(!should_recycle_space(true, false, 2, "agent"));
     }
 
     #[test]
