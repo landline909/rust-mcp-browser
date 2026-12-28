@@ -6,6 +6,10 @@
 //! the window has `WS_EX_TRANSPARENT`, so every mouse event falls through to the page — the
 //! bubble never steals the pointer, never activates, and never blocks the user's mouse.
 //!
+//! 0.7.33: a second instance of the same bubble is created as a **top-level click-through
+//! popup** (`show_hint` / `hide_hint`) for the input shield's cursor hint over the Agent task
+//! window: the main-window child above cannot be positioned over another top-level window.
+//!
 //! UI-thread only (created from `on_window_created`, updated from posted tasks).
 
 #![cfg(windows)]
@@ -20,14 +24,18 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_SINGLELINE, DT_VCENTER, FW_NORMAL, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, RegisterClassExW, SetWindowPos, ShowWindow, HTTRANSPARENT,
-    HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNA, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+    CreateWindowExW, DefWindowProcW, GetSystemMetrics, RegisterClassExW, SetLayeredWindowAttributes,
+    SetWindowPos, ShowWindow, HTTRANSPARENT, HWND_TOPMOST, HWND_TOP, LWA_ALPHA, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WM_ERASEBKGND, WM_NCHITTEST,
+    WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const CLASS_NAME: &str = "RmbAgentBubble";
+/// Top-level popup variant used over the Agent task window (input shield cursor hint).
+const HINT_CLASS_NAME: &str = "RmbAgentHint";
 
 // COLORREF = 0x00BBGGRR. Light is the ego-style white caption; dark flips it to a dark card
 // so the caption does not glare over dark pages.
@@ -84,15 +92,16 @@ struct Layout {
 unsafe impl Send for Bubble {}
 
 static BUBBLE: Mutex<Option<Bubble>> = Mutex::new(None);
+/// 0.7.33: top-level click-through hint popup (input shield over the Agent task window).
+static HINT: Mutex<Option<Bubble>> = Mutex::new(None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn class_registered() -> bool {
-    static REG: OnceLock<bool> = OnceLock::new();
-    *REG.get_or_init(|| unsafe {
-        let name = wide(CLASS_NAME);
+fn register_class(class: &str) -> bool {
+    unsafe {
+        let name = wide(class);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
@@ -101,7 +110,17 @@ fn class_registered() -> bool {
             ..Default::default()
         };
         RegisterClassExW(&wc) != 0
-    })
+    }
+}
+
+fn class_registered() -> bool {
+    static REG: OnceLock<bool> = OnceLock::new();
+    *REG.get_or_init(|| register_class(CLASS_NAME))
+}
+
+fn hint_class_registered() -> bool {
+    static REG: OnceLock<bool> = OnceLock::new();
+    *REG.get_or_init(|| register_class(HINT_CLASS_NAME))
 }
 
 /// Create the (hidden) bubble as a child of `parent`.
@@ -242,6 +261,143 @@ pub fn hide() {
     }
 }
 
+/// Lazily create the top-level click-through hint popup (no parent window, never activates,
+/// never takes a click: layered + `WS_EX_TRANSPARENT` + `WM_NCHITTEST -> HTTRANSPARENT`).
+fn ensure_hint() -> bool {
+    if HINT.lock().unwrap().is_some() {
+        return true;
+    }
+    if !hint_class_registered() {
+        return false;
+    }
+    unsafe {
+        let name = wide(HINT_CLASS_NAME);
+        let title = wide("");
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let mut layered = true;
+        let mut hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            name.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            // Layered popups can fail on some sessions: fall back to a plain popup.
+            layered = false;
+            hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+                name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+        }
+        if hwnd.is_null() {
+            return false;
+        }
+        if layered {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+        let mut dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 {
+            dpi = GetDpiForSystem();
+        }
+        if dpi == 0 {
+            dpi = 96;
+        }
+        *HINT.lock().unwrap() = Some(Bubble {
+            hwnd,
+            dpi,
+            visible: false,
+            label: String::new(),
+            layout: Layout::default(),
+        });
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    true
+}
+
+/// Show the top-level hint popup at physical **screen** pixels `(x, y)` (top-left corner),
+/// clamped to the primary screen so it never drifts off the right/bottom edge. Used by the
+/// input shield over the Agent task window (the main-window child bubble cannot go there).
+pub fn show_hint(x: i32, y: i32, label: &str) {
+    if !ensure_hint() {
+        return;
+    }
+    let (hwnd, layout) = {
+        let mut guard = HINT.lock().unwrap();
+        let Some(b) = guard.as_mut() else {
+            return;
+        };
+        if b.label != label || b.layout.w == 0 {
+            b.layout = compute_layout(b.dpi, label);
+            b.label = label.to_string();
+        }
+        b.visible = true;
+        (b.hwnd, b.layout)
+    };
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let mut px = x;
+    let mut py = y;
+    if sw > 0 && px + layout.w > sw - 4 {
+        px = (sw - layout.w - 4).max(4);
+    }
+    if sh > 0 && py + layout.h > sh - 4 {
+        py = (sh - layout.h - 4).max(4);
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            px,
+            py,
+            layout.w,
+            layout.h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let r = (8.0 * layout.scale).round() as i32;
+        let rgn = CreateRoundRectRgn(0, 0, layout.w + 1, layout.h + 1, r * 2, r * 2);
+        if !rgn.is_null() {
+            SetWindowRgn(hwnd, rgn, 1);
+        }
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+/// Hide the top-level hint popup (no-op when already hidden or not created).
+pub fn hide_hint() {
+    let hwnd = {
+        let mut guard = HINT.lock().unwrap();
+        match guard.as_mut() {
+            Some(b) if b.visible => {
+                b.visible = false;
+                Some(b.hwnd)
+            }
+            _ => None,
+        }
+    };
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
 fn make_font(px: i32, weight: i32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
     unsafe {
         CreateFontW(
@@ -263,14 +419,25 @@ fn make_font(px: i32, weight: i32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
     }
 }
 
-unsafe fn paint(hwnd: HWND) {
-    let snap = {
+/// Layout + label of whichever bubble window (main-window child or top-level hint) is `hwnd`.
+fn state_for(hwnd: HWND) -> Option<(Layout, String)> {
+    {
         let guard = BUBBLE.lock().unwrap();
-        match guard.as_ref() {
-            Some(b) if b.hwnd == hwnd => Some((b.layout, b.label.clone())),
-            _ => None,
+        if let Some(b) = guard.as_ref() {
+            if b.hwnd == hwnd {
+                return Some((b.layout, b.label.clone()));
+            }
         }
-    };
+    }
+    let guard = HINT.lock().unwrap();
+    match guard.as_ref() {
+        Some(b) if b.hwnd == hwnd => Some((b.layout, b.label.clone())),
+        _ => None,
+    }
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let snap = state_for(hwnd);
     let Some((layout, label)) = snap else {
         return;
     };

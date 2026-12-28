@@ -634,6 +634,10 @@ thread_local! {
 }
 
 static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 0.7.33: top-level HWND of the Agent task window the mouse shield is currently armed on
+/// (0 = disarmed). Written on the UI thread, read by the control poller so it can detect
+/// move / resize / maximize / DPI changes and refresh the shield rect within one tick.
+static SHIELD_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 /// AI-driven quiet launch (`--hidden` / `RMB_HIDDEN=1`, automation switches; unless `--show`
 /// or `RMB_SHOW_WINDOW=1`): the main window is never shown (no taskbar button, no focus
 /// change) while CDP stays fully usable.
@@ -1734,13 +1738,16 @@ fn start_hover_poller() {
 //   POST /control/stop                  user aborts the task (AI calls are refused until resumed)
 //   POST /control/resume                user hands control back to the AI
 //
-// While the AI is active the main window shows a dark task bar at the bottom centre
+// While the AI is active the Agent task window shows a dark ownership bar at the bottom
 // (ego-aligned): [✦] Agent 任务 / Agent 正在控制  │ 接管 终止任务. The bar stays up for the
 // whole task (task_active), not just while the 10s activity lease lasts; the spinner runs
 // while busy. 接管 flips it to "你正在控制 / 交还给 Agent 终止任务"; 终止任务 flips it to
 // "任务已终止 / 恢复 AI" without closing any page; `task end` shows a brief "任务已完成".
-// While the AI is in control a native shield window blocks page clicks and a hint bubble
-// ("Agent 正在控制 · 点「接管」可自己操作") follows the cursor.
+// 0.7.33: while the AI owns input (mode 1 Busy) the Agent window's page area is locked —
+// a `WH_MOUSE_LL` shield swallows clicks there (bottom bar / tab strip / address bar and
+// the user's main window stay clickable), page keys aimed at that window are swallowed,
+// and a hint bubble ("Agent 正在控制 · 点「接管」可自己操作") follows the cursor plus the bar
+// status flashes the hint after a blocked click. Mode 2/3/4/5 never lock the page.
 // Each element action also shows a small "正在浏览网页" bubble next to the target.
 
 const DEFAULT_CONTROL_PORT: u16 = 9223;
@@ -1783,6 +1790,9 @@ struct ControlState {
     /// 0.7.32: the Agent handed a manual step to the user (`/control/task?op=handoff`) and
     /// waits for them; every other tool call is refused with `user_handoff` until resume.
     needs_user: bool,
+    /// 0.7.33: while set (control_now_ms), the Agent window's bottom bar flashes the
+    /// "click was blocked" hint after the mouse shield swallowed a click on the locked page.
+    shield_hint_until_ms: Option<u64>,
 }
 
 /// Snapshot for the task-bar poller.
@@ -1797,6 +1807,8 @@ struct ControlSnap {
     completed: bool,
     task_space: u64,
     needs_user: bool,
+    /// 0.7.33: the blocked-click hint flash on the Agent bar is currently on.
+    shield_hint: bool,
 }
 
 fn control_now_ms() -> u64 {
@@ -1819,17 +1831,24 @@ fn control_state() -> &'static Mutex<ControlState> {
             completed_until_ms: None,
             task_space: 0,
             needs_user: false,
+            shield_hint_until_ms: None,
         })
     })
 }
 
-fn control_busy(st: &ControlState) -> bool {
+/// Is the AI's 10 s activity lease still warm at `now`? (pure; `control_busy` = at wall clock)
+fn busy_at(st: &ControlState, now: u64) -> bool {
     st.last_activity_ms
-        .map(|t| control_now_ms().saturating_sub(t) < CONTROL_BUSY_MS)
+        .map(|t| now.saturating_sub(t) < CONTROL_BUSY_MS)
         .unwrap_or(false)
 }
 
-/// Expire the "任务已完成" flash (and its kept title) once its window has passed.
+fn control_busy(st: &ControlState) -> bool {
+    busy_at(st, control_now_ms())
+}
+
+/// Expire timed state: the "任务已完成" flash (and its kept title) and the 0.7.33 blocked-click
+/// bar hint.
 fn tick_completed(st: &mut ControlState, now: u64) {
     if let Some(until) = st.completed_until_ms {
         if now >= until {
@@ -1839,15 +1858,167 @@ fn tick_completed(st: &mut ControlState, now: u64) {
             }
         }
     }
+    if let Some(until) = st.shield_hint_until_ms {
+        if now >= until {
+            st.shield_hint_until_ms = None;
+        }
+    }
 }
 
-/// True when the AI is in control and the user's clicks / keys on the page must be blocked:
-/// a task is running (or the activity lease is warm) and the user has neither taken over
-/// nor stopped it. Used by the input shield and the page keyboard handler.
-pub(crate) fn control_input_locked() -> bool {
-    // 0.7.28: AI tasks run in their own Agent window; the user's main window is never
-    // keyboard-locked (and never mouse-locked — see `apply_control_ui`).
-    false
+/// Task-bar mode from the raw control flags — the single source for the Agent window bar,
+/// the input lock and the primary-button transitions (pure, unit-tested).
+/// 2 Stopped, 3 Taken, 5 NeedsUser, 4 Completed flash, 1 Busy (default).
+fn task_mode(
+    stopped: bool,
+    taken_over: bool,
+    needs_user: bool,
+    completed: bool,
+    task_active: bool,
+    busy: bool,
+) -> u8 {
+    if stopped {
+        2
+    } else if taken_over {
+        3
+    } else if needs_user {
+        5
+    } else if completed && !task_active && !busy {
+        4
+    } else {
+        1
+    }
+}
+
+fn agent_mode(snap: &ControlSnap) -> u8 {
+    task_mode(
+        snap.stopped,
+        snap.taken_over,
+        snap.needs_user,
+        snap.completed,
+        snap.task_active,
+        snap.busy,
+    )
+}
+
+fn control_mode(st: &ControlState, busy: bool) -> u8 {
+    task_mode(
+        st.stopped,
+        st.taken_over,
+        st.needs_user,
+        st.completed_until_ms.is_some(),
+        st.task_active,
+        busy,
+    )
+}
+
+/// 0.7.33: true while the AI exclusively owns the Agent task window's input — mode 1 (Busy)
+/// of a live Agent task Space. The mouse shield guards that window's page and page keys are
+/// swallowed. Mode 2/3/4/5 and "no Agent window / no task Space" lock nothing (so the
+/// 「需要你处理」page stays clickable for scanning / typing).
+fn agent_owns_input(snap: &ControlSnap) -> bool {
+    snap.task_space != 0
+        && (snap.task_active || snap.busy)
+        && !snap.taken_over
+        && !snap.stopped
+        && !snap.needs_user
+        && !(snap.completed && !snap.task_active && !snap.busy)
+}
+
+/// 0.7.33: the Space id owning `browser_id` (tabs across all Spaces, main window and Agent
+/// windows alike). Scopes the page keyboard lock to the Agent task window.
+fn space_of_browser(browser_id: i32) -> Option<u64> {
+    if browser_id <= 0 {
+        return None;
+    }
+    UI.with(|cell| {
+        let borrow = cell.try_borrow().ok()?;
+        let ui = borrow.as_ref()?;
+        for sp in &ui.spaces {
+            let owns = sp.tabs.iter().any(|t| {
+                t.browser_id == Some(browser_id)
+                    || t.browser_view.browser().map(|b| b.identifier()) == Some(browser_id)
+            });
+            if owns {
+                return Some(sp.id);
+            }
+        }
+        None
+    })
+}
+
+/// 0.7.33: true when a page key event aimed at `browser_id` must be swallowed — the AI owns
+/// input (mode 1 Busy) AND the event's browser is a page of that Agent task Space. The
+/// user's main-window pages are never swallowed.
+fn page_key_locked(browser_id: i32) -> bool {
+    let snap = control_snapshot();
+    if !agent_owns_input(&snap) {
+        return false;
+    }
+    space_of_browser(browser_id) == Some(snap.task_space)
+}
+
+/// 接管 transition shared by the bottom-bar button (mode 1 / mode 5) and
+/// `POST /control/takeover`: an in-flight task becomes user-controlled (mode 3) and the AI
+/// is refused `user_takeover` until the user clicks 「交还给 Agent」.
+fn apply_takeover(st: &mut ControlState, busy: bool) -> bool {
+    if st.stopped || !(st.task_active || busy) {
+        return false;
+    }
+    st.taken_over = true;
+    st.needs_user = false;
+    st.pointer = None;
+    true
+}
+
+/// Primary bottom-bar button click, pure transition (unit-tested matrix, 0.7.33):
+///   mode 1 Busy      → 接管        : taken_over (mode 3)
+///   mode 3 Taken     → 交还给 Agent: back to Busy (mode 1) for the same task
+///   mode 5 NeedsUser → 接管        : taken_over + clear needs_user (mode 3) — NOT back to Busy
+///   mode 2 Stopped   → 恢复 AI     : resume the task (mode 1) or clear the bar
+///   mode 4 Completed → no primary button (no-op)
+/// Returns the mode after the click.
+fn apply_primary_action(st: &mut ControlState, busy: bool, now: u64) -> u8 {
+    tick_completed(st, now);
+    match control_mode(st, busy) {
+        2 => {
+            st.stopped = false;
+            st.taken_over = false;
+            st.needs_user = false;
+            st.completed_until_ms = None;
+            st.pointer = None;
+            if st.task_active {
+                st.last_activity_ms = Some(now);
+            } else {
+                st.last_activity_ms = None;
+                st.task_title.clear();
+            }
+        }
+        3 => {
+            st.taken_over = false;
+            st.needs_user = false;
+            st.completed_until_ms = None;
+            st.pointer = None;
+            if st.task_active {
+                st.last_activity_ms = Some(now);
+            } else {
+                st.last_activity_ms = None;
+                st.task_title.clear();
+            }
+        }
+        5 => {
+            // 0.7.32 bug: this fell into the "clear needs_user back to Busy" branch, so the
+            // user clicked 接管 and the bar snapped back to 「Agent 正在控制」. It must enter
+            // 「你正在控制」 (mode 3) and lock the AI out with `user_takeover`.
+            st.taken_over = true;
+            st.needs_user = false;
+            st.pointer = None;
+        }
+        1 => {
+            apply_takeover(st, busy);
+        }
+        _ => {}
+    }
+    control_mode(st, busy_at(st, now))
 }
 
 /// busy means the AI touched the browser within the lease window.
@@ -1856,7 +2027,7 @@ fn control_snapshot() -> ControlSnap {
     let mut st = control_state().lock().unwrap();
     tick_completed(&mut st, now);
     ControlSnap {
-        busy: control_busy(&st),
+        busy: busy_at(&st, now),
         taken_over: st.taken_over,
         stopped: st.stopped,
         title: st.task_title.clone(),
@@ -1865,6 +2036,7 @@ fn control_snapshot() -> ControlSnap {
         completed: st.completed_until_ms.is_some(),
         task_space: st.task_space,
         needs_user: st.needs_user,
+        shield_hint: st.shield_hint_until_ms.is_some(),
     }
 }
 
@@ -1988,6 +2160,21 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
             };
             ("200 OK", body)
         }
+        // Debug-only: input shield state (0.7.33) — armed page rect in physical screen px
+        // and the owning Agent window HWND, for the isolated desktop probe.
+        ("GET", "/control/dev/shield") if debug_ui() => {
+            let body = match shield::armed() {
+                Some(((x, y, w, h), owner)) => serde_json::json!({
+                    "ok": true,
+                    "armed": true,
+                    "rect": [x, y, w, h],
+                    "owner": owner,
+                })
+                .to_string(),
+                None => "{\"ok\":true,\"armed\":false}".to_string(),
+            };
+            ("200 OK", body)
+        }
         // Read-only: the tabs owned by one Space (`space` omitted/0 = the active Space).
         // The MCP server uses this as the ownership whitelist for CDP page targets: CDP has
         // no Space concept, so a global `Target.getTargets` diff would also pick up the
@@ -2087,13 +2274,10 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
                 let mut st = control_state().lock().unwrap();
                 tick_completed(&mut st, now);
                 // Only an in-flight AI task can be taken over: a stray POST while idle (or
-                // after the user stopped the task) must not pop the task bar.
-                let running = st.task_active || control_busy(&st);
-                if !st.stopped && running {
-                    st.taken_over = true;
-                    st.needs_user = false;
-                    st.pointer = None;
-                }
+                // after the user stopped the task) must not pop the task bar. Same transition
+                // as the bottom-bar 接管 button (`apply_takeover`).
+                let busy = control_busy(&st);
+                apply_takeover(&mut st, busy);
             }
             let mut task = RmbControlRefreshTask::new();
             post_task(ThreadId::UI, Some(&mut task));
@@ -2624,35 +2808,20 @@ wrap_task! {
     }
 }
 
-/// Task-bar primary button click (ego-aligned):
+/// Task-bar primary button click (ego-aligned; pure transition in `apply_primary_action`):
 ///   Busy  → 接管           : user takes manual control (AI calls refused with user_takeover)
 ///   Taken → 交还给 Agent    : return to Busy **without** clearing the task (bar stays up)
+///   NeedsUser → 接管       : user takes control for real (mode 3, `user_takeover` for the AI)
 ///   Stopped → 恢复 AI      : resume the same task (Busy again) or hide when there was none
+///   Completed → no button
 fn pill_primary_action() {
     {
         let now = control_now_ms();
         let mut st = control_state().lock().unwrap();
-        tick_completed(&mut st, now);
-        if st.stopped || st.taken_over || st.needs_user {
-            st.stopped = false;
-            st.taken_over = false;
-            st.needs_user = false;
-            st.completed_until_ms = None;
-            st.pointer = None;
-            if st.task_active {
-                st.last_activity_ms = Some(now);
-            } else {
-                st.last_activity_ms = None;
-                st.task_title.clear();
-            }
-        } else {
-            let running = st.task_active || control_busy(&st);
-            if running {
-                st.taken_over = true;
-                st.needs_user = false;
-                st.pointer = None;
-            }
-        }
+        let busy = control_busy(&st);
+        let before = control_mode(&st, busy);
+        let after = apply_primary_action(&mut st, busy, now);
+        rmb_log!("[rmb-pill] primary mode {before} -> {after}");
     }
     apply_control_ui();
 }
@@ -2708,6 +2877,37 @@ fn pill_dismiss_action() {
     apply_control_ui();
 }
 
+/// 0.7.33: called (rate-limited inside the task) from the mouse hook when a click on the
+/// locked Agent page was swallowed: flash the hint text on the Agent window's bottom bar so
+/// the dead click is never silent. Posts to the UI thread (the hook must not touch views).
+pub(crate) fn note_shield_block() {
+    let mut task = RmbShieldBlockedTask::new();
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    struct RmbShieldBlockedTask {}
+    impl Task {
+        fn execute(&self) {
+            let now = control_now_ms();
+            {
+                let mut st = control_state().lock().unwrap();
+                tick_completed(&mut st, now);
+                if st.shield_hint_until_ms.is_some() {
+                    // Already flashing: do not extend it on every click of a burst.
+                    return;
+                }
+                if !st.stopped && !st.taken_over && !st.needs_user {
+                    st.shield_hint_until_ms = Some(now + SHIELD_HINT_MS);
+                } else {
+                    return;
+                }
+            }
+            apply_control_ui();
+        }
+    }
+}
+
 // ---------------------------------------------------------------- Agent task window (0.7.28)
 //
 // Ego-style TaskSpace: every AI task Space owns a dedicated top-level window (page content +
@@ -2724,6 +2924,10 @@ const AGENT_TEXT_TAKEN: u32 = 0xFFA0A8B2;
 const AGENT_TEXT_STOPPED: u32 = 0xFFF28B82;
 const AGENT_TEXT_DONE: u32 = 0xFF81C995;
 const AGENT_TEXT_NEEDS: u32 = 0xFFFDD663;
+/// 0.7.33: bottom-bar status flashed for ~1.6 s after the mouse shield swallowed a click on
+/// the locked page (kept short enough to fit the 260 DIP status label).
+const SHIELD_STATUS_HINT: &str = "Agent 正在控制 · 点「接管」解锁";
+const SHIELD_HINT_MS: u64 = 1600;
 
 fn agent_label_colors(button: &LabelButton, normal: u32, hover: u32, pressed: u32) {
     for (state, color) in [
@@ -3378,17 +3582,7 @@ fn activate_agent_tab(space_id: u64, tab_id: u64) {
 /// task Space is AI-owned — not tied to individual MCP calls). UI thread only.
 fn sync_agent_windows() {
     let snap = control_snapshot();
-    let mode: u8 = if snap.stopped {
-        2
-    } else if snap.taken_over {
-        3
-    } else if snap.needs_user {
-        5
-    } else if snap.completed && !snap.task_active && !snap.busy {
-        4
-    } else {
-        1
-    };
+    let mode: u8 = agent_mode(&snap);
     let active =
         snap.task_active || snap.busy || snap.stopped || snap.taken_over || snap.needs_user || snap.completed;
     let (status, primary, stop_visible) = match mode {
@@ -3396,7 +3590,13 @@ fn sync_agent_windows() {
         3 => ("你正在控制", "交还给 Agent", true),
         5 => ("需要你处理", "接管", true),
         4 => ("任务已完成", "", false),
-        _ => ("Agent 正在控制", "接管", true),
+        // 0.7.33: after the mouse shield swallowed a click, the status flashes the hint
+        // briefly so a dead click never looks like a freeze.
+        _ => (
+            if snap.shield_hint { SHIELD_STATUS_HINT } else { "Agent 正在控制" },
+            "接管",
+            true,
+        ),
     };
     AGENT_WINDOWS.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -3511,54 +3711,112 @@ fn init_control_ui(window: &mut Window) -> Option<()> {
     apply_exe_icon(hwnd);
     pill::init(hwnd, pill_action);
     bubble::init(hwnd);
-    #[cfg(windows)]
-    shield::init(hwnd);
     Some(())
 }
 
-/// Rect of the page content (below the tab bar) in physical pixels relative to the main
-/// window's client area — where the input shield used to sit for the old main-window task bar.
-/// Kept for reference only: 0.7.28 never locks the user's mouse (see `apply_control_ui`).
-#[allow(dead_code)]
+/// 0.7.33: physical-pixel screen rect of the page content view of the Agent window for
+/// `space_id`, plus that window's top-level HWND. Recomputed live from the CEF view layout
+/// and the Win32 client geometry on every sync, so moving / resizing / maximizing the window
+/// or a DPI change never leaves the input shield stale. The bottom ownership bar and the
+/// top chrome (tab strip / toolbar / address bar) sit outside `content`. UI thread only.
 #[cfg(windows)]
-fn control_shield_rect() -> Option<(i32, i32, i32, i32)> {
-    let (client_w, _client_h) = pill::client_size()?;
-    if client_w <= 0 {
-        return None;
-    }
-    UI.with(|cell| {
-        let borrow = cell.borrow();
-        let ui = borrow.as_ref()?;
-        // The Space overview is the user's own panel: never shield it.
-        if ui.overview_open {
+fn agent_shield_target(space_id: u64) -> Option<((i32, i32, i32, i32), isize)> {
+    AGENT_WINDOWS.with(|cell| {
+        let guard = cell.borrow();
+        let w = guard.iter().find(|w| w.space_id == space_id)?;
+        let win = w.window.as_ref()?;
+        if win.is_closed() != 0 {
             return None;
         }
-        let tb = View::from(&ui.tab_bar).bounds_in_screen();
-        let ct = View::from(&ui.content).bounds_in_screen();
-        if tb.width <= 0 || ct.width <= 0 || ct.height <= 0 {
+        let hwnd = win.window_handle().0 as isize;
+        if hwnd == 0 {
             return None;
         }
-        // CEF logical space -> physical pixels, measured live from the tab bar width ratio
+        let hwnd_w = hwnd as windows_sys::Win32::Foundation::HWND;
+        let mut origin = POINT::default();
+        let mut rc = RECT::default();
+        unsafe {
+            if ClientToScreen(hwnd_w, &mut origin) == 0 || GetClientRect(hwnd_w, &mut rc) == 0 {
+                return None;
+            }
+        }
+        let cw = rc.right - rc.left;
+        if cw <= 0 {
+            return None;
+        }
+        let root_b = View::from(&w.root).bounds_in_screen();
+        let ct = View::from(&w.content).bounds_in_screen();
+        if root_b.width <= 0 || ct.width <= 0 || ct.height <= 0 {
+            return None;
+        }
+        // CEF logical space -> physical pixels measured live from the root view's width ratio
         // (same technique as `map_screen_point_to_cef`, so a DPI change cannot misplace it).
-        let scale = client_w as f32 / tb.width as f32;
-        let x = ((ct.x - tb.x) as f32 * scale).round() as i32;
-        let y = ((ct.y - tb.y) as f32 * scale).round() as i32;
-        let w = (ct.width as f32 * scale).round() as i32;
-        let h = (ct.height as f32 * scale).round() as i32;
-        Some((x.max(0), y.max(0), w, h))
+        let scale = cw as f32 / root_b.width as f32;
+        let x = origin.x + ((ct.x - root_b.x) as f32 * scale).round() as i32;
+        let y = origin.y + ((ct.y - root_b.y) as f32 * scale).round() as i32;
+        let pw = (ct.width as f32 * scale).round() as i32;
+        let ph = (ct.height as f32 * scale).round() as i32;
+        if pw <= 0 || ph <= 0 {
+            return None;
+        }
+        Some(((x, y, pw, ph), hwnd))
     })
 }
 
-/// Sync the task bar + input shield + Space icon with the control state. UI thread only.
+/// Physical screen rect of the window the shield is armed on (poller change detection only).
+#[cfg(windows)]
+fn shield_target_window_rect() -> (i32, i32, i32, i32) {
+    let h = SHIELD_TARGET_HWND.load(Ordering::Relaxed);
+    if h == 0 {
+        return (0, 0, 0, 0);
+    }
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(h as windows_sys::Win32::Foundation::HWND, &mut r) } != 0 {
+        (r.left, r.top, r.right, r.bottom)
+    } else {
+        (0, 0, 0, 0)
+    }
+}
+
+#[cfg(not(windows))]
+fn shield_target_window_rect() -> (i32, i32, i32, i32) {
+    (0, 0, 0, 0)
+}
+
+/// Sync the Agent window bar + input shield + Space icon with the control state. UI thread only.
 fn apply_control_ui() {
     let snap = control_snapshot();
-    // 0.7.28: AI tasks own a separate Agent window with a persistent bottom ownership bar.
-    // The user's main window never shows a floating task bar or an input shield, so nothing
-    // pops in/out on every MCP call and the user can always keep browsing.
+    // 0.7.28: AI tasks own a separate Agent window with a persistent bottom ownership bar;
+    // the user's main window never shows a floating task bar.
     pill::update(false, pill::PillMode::Busy, "", "");
+    // 0.7.33: the mouse shield guards ONLY the Agent task window's page content area while
+    // the AI owns input (mode 1 Busy). The main window, the bottom bar, the tab strip and
+    // the address bar are never blocked; mode 2/3/4/5 and "no Agent window" disarm it.
     #[cfg(windows)]
-    shield::update(false, None);
-    if !(snap.busy || snap.taken_over || snap.stopped || snap.task_active || snap.completed) {
+    {
+        let target = if agent_owns_input(&snap) {
+            agent_shield_target(snap.task_space)
+        } else {
+            None
+        };
+        match target {
+            Some((rect, hwnd)) => {
+                SHIELD_TARGET_HWND.store(hwnd, Ordering::Relaxed);
+                shield::update(true, Some(rect), Some(hwnd));
+            }
+            None => {
+                SHIELD_TARGET_HWND.store(0, Ordering::Relaxed);
+                shield::update(false, None, None);
+            }
+        }
+    }
+    if !(snap.busy
+        || snap.taken_over
+        || snap.stopped
+        || snap.task_active
+        || snap.completed
+        || snap.needs_user)
+    {
         bubble::hide();
     }
     sync_agent_windows();
@@ -3680,7 +3938,7 @@ wrap_task! {
 /// (A lease has to expire on its own after the last AI call, so this cannot be push-only.)
 fn start_control_poller() {
     std::thread::spawn(move || {
-        let mut last: Option<(ControlSnap, i32, i32, bool, u64)> = None;
+        let mut last: Option<(ControlSnap, i32, i32, bool, u64, (i32, i32, i32, i32))> = None;
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let snap = control_snapshot();
@@ -3688,11 +3946,14 @@ fn start_control_poller() {
             // CEF's render widget may be raised above our child windows again (e.g. on
             // navigation); re-run the sync so the task bar + shield climb back to the top.
             let covered = pill::covered_by_sibling();
+            // 0.7.33: the locked Agent window's physical rect is part of the change key so a
+            // move / resize / maximize / DPI change refreshes the shield rect within a tick.
+            let agent_rect = shield_target_window_rect();
             // While a task is live, flip the pulse tick every ~320ms so the ▦ Space icon
             // animates even though the control state itself did not change.
             let live = snap.stopped || snap.taken_over || snap.busy || snap.task_active || snap.completed;
             let tick = if live { (control_now_ms() / 320) % 2 } else { 0 };
-            let cur = (snap, cw, ch, covered, tick);
+            let cur = (snap, cw, ch, covered, tick, agent_rect);
             if last.as_ref() != Some(&cur) {
                 last = Some(cur);
                 let mut task = RmbControlRefreshTask::new();
@@ -9561,6 +9822,58 @@ fn close_detached_window(dw_id: u64) {
     });
 }
 
+/// 0.7.33: the user drove the Agent window's own chrome (address bar submit / back / forward
+/// / reload) while the AI owned its page. Treated as a manual takeover (mode 3) so the shield
+/// cannot be bypassed through the address bar and the AI stops driving a page the user just
+/// changed (calls are refused `user_takeover` until they click 「交还给 Agent」).
+/// Returns true when the takeover happened. UI thread only.
+fn agent_chrome_takeover(dw_id: u64) -> bool {
+    let space_id = DETACHED.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|d| d.dw_id == dw_id)
+            .and_then(|d| d.agent_space)
+    });
+    let Some(space_id) = space_id else {
+        return false;
+    };
+    let snap = control_snapshot();
+    if !agent_owns_input(&snap) || snap.task_space != space_id {
+        return false;
+    }
+    {
+        let now = control_now_ms();
+        let mut st = control_state().lock().unwrap();
+        tick_completed(&mut st, now);
+        let busy = control_busy(&st);
+        if !apply_takeover(&mut st, busy) {
+            return false;
+        }
+        st.shield_hint_until_ms = None;
+    }
+    rmb_log!("[rmb-shield] agent chrome action -> user takeover space={space_id} dw={dw_id}");
+    apply_control_ui();
+    true
+}
+
+wrap_task! {
+    struct RmbAgentChromeTakeoverTask {
+        dw_id: u64,
+    }
+    impl Task {
+        fn execute(&self) {
+            agent_chrome_takeover(self.dw_id);
+        }
+    }
+}
+
+/// Posted from the Agent window's chrome delegates (never runs CEF view updates directly
+/// inside a button callback).
+fn post_agent_chrome_takeover(dw_id: u64) {
+    let mut task = RmbAgentChromeTakeoverTask::new(dw_id);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
 wrap_button_delegate! {
     struct RmbDwCloseTab {
         dw_id: u64,
@@ -9633,6 +9946,7 @@ wrap_button_delegate! {
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            post_agent_chrome_takeover(self.dw_id);
             if let Some(browser) = detached_browser(self.dw_id) {
                 if browser.can_go_back() != 0 {
                     browser.go_back();
@@ -9653,6 +9967,7 @@ wrap_button_delegate! {
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            post_agent_chrome_takeover(self.dw_id);
             if let Some(browser) = detached_browser(self.dw_id) {
                 if browser.can_go_forward() != 0 {
                     browser.go_forward();
@@ -9673,6 +9988,7 @@ wrap_button_delegate! {
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            post_agent_chrome_takeover(self.dw_id);
             if let Some(browser) = detached_browser(self.dw_id) {
                 browser.reload();
             }
@@ -9706,6 +10022,9 @@ wrap_textfield_delegate! {
                     let text = CefString::from(&tf.text()).to_string();
                     let target = normalize_address(&text);
                     rmb_log!("[rmb-nav] dw={} input={text:?} target={target:?}", self.dw_id);
+                    // 0.7.33: submitting a URL in the Agent window while the AI owns its page
+                    // counts as a manual takeover (the shield cannot be bypassed this way).
+                    post_agent_chrome_takeover(self.dw_id);
                     if !target.is_empty() {
                         if let Some(browser) = detached_browser(self.dw_id) {
                             if let Some(frame) = browser.main_frame() {
@@ -14651,7 +14970,7 @@ wrap_keyboard_handler! {
     impl KeyboardHandler {
         fn on_pre_key_event(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
             _os_event: Option<&mut cef::sys::MSG>,
             _is_keyboard_shortcut: Option<&mut i32>,
@@ -14738,10 +15057,17 @@ wrap_keyboard_handler! {
                 toggle_fullscreen();
                 return 1;
             }
-            // While the AI is in control, keys aimed at the page are swallowed too (only this
-            // page-scoped handler is affected: the address bar / tab bar still type normally).
-            if crate::control_input_locked() {
-                return 1;
+            // 0.7.33: while the AI owns input, keys aimed at a page of the locked Agent task
+            // window are swallowed (this page-scoped handler only: the address bar, tab bar
+            // and bottom-bar buttons are CEF Views controls and keep working, and the user's
+            // main-window pages are never swallowed). This also swallows F5 / Ctrl+R / F12 /
+            // Ctrl+Shift+I on the locked page so a stray refresh cannot wipe a form the AI is
+            // filling; the shell shortcuts above (Ctrl+F/H/J/P/N, Ctrl+Shift+T, zoom, F11)
+            // still run first.
+            if let Some(bid) = browser.map(|b| b.identifier()) {
+                if page_key_locked(bid) {
+                    return 1;
+                }
             }
             0
         }
@@ -16973,6 +17299,7 @@ mod tests {
             completed_until_ms: None,
             task_space: 0,
             needs_user: false,
+            shield_hint_until_ms: None,
         };
         let mut st = fresh();
         apply_control_task_op(&mut st, "start", Some("ICP备案".to_string()), 100);
@@ -17027,5 +17354,154 @@ mod tests {
         assert_eq!(dragged_slot(&same, 2, |_| true), 4);
         // Dragging the last tab to the far left -> first normal slot (pinned stay in front).
         assert_eq!(dragged_slot(&same, 4, |_| false), 2);
+    }
+
+    // ------------------------------------------------ 0.7.33 human / AI mutual exclusion
+
+    fn snap_of(
+        task_space: u64,
+        task_active: bool,
+        busy: bool,
+        taken_over: bool,
+        stopped: bool,
+        needs_user: bool,
+        completed: bool,
+    ) -> ControlSnap {
+        ControlSnap {
+            busy,
+            taken_over,
+            stopped,
+            title: String::new(),
+            tool: String::new(),
+            task_active,
+            completed,
+            task_space,
+            needs_user,
+            shield_hint: false,
+        }
+    }
+
+    fn fresh_control() -> ControlState {
+        ControlState {
+            last_activity_ms: None,
+            taken_over: false,
+            stopped: false,
+            tool: String::new(),
+            task_title: String::new(),
+            pointer: None,
+            pointer_seq: 0,
+            task_active: false,
+            completed_until_ms: None,
+            task_space: 0,
+            needs_user: false,
+            shield_hint_until_ms: None,
+        }
+    }
+
+    #[test]
+    fn agent_owns_input_matrix() {
+        // Mode 1 Busy of an Agent task Space: the only locked state.
+        let busy_task = snap_of(7, true, false, false, false, false, false);
+        assert!(agent_owns_input(&busy_task));
+        assert_eq!(agent_mode(&busy_task), 1);
+        let lease_only = snap_of(7, false, true, false, false, false, false);
+        assert!(agent_owns_input(&lease_only));
+        assert_eq!(agent_mode(&lease_only), 1);
+        // Mode 3 Taken: user is in control, page unlocked.
+        let taken = snap_of(7, true, false, true, false, false, false);
+        assert!(!agent_owns_input(&taken));
+        assert_eq!(agent_mode(&taken), 3);
+        // Mode 2 Stopped: unlocked.
+        let stopped = snap_of(7, true, false, false, true, false, false);
+        assert!(!agent_owns_input(&stopped));
+        assert_eq!(agent_mode(&stopped), 2);
+        // Mode 5 NeedsUser (handoff): page must stay clickable for scanning / typing.
+        let needs = snap_of(7, true, true, false, false, true, false);
+        assert!(!agent_owns_input(&needs));
+        assert_eq!(agent_mode(&needs), 5);
+        // Mode 4 Completed flash: unlocked.
+        let done = snap_of(7, false, false, false, false, false, true);
+        assert!(!agent_owns_input(&done));
+        assert_eq!(agent_mode(&done), 4);
+        // No Agent task Space: nothing is ever locked, even with a warm lease.
+        let no_space = snap_of(0, true, true, false, false, false, false);
+        assert!(!agent_owns_input(&no_space));
+        // Idle (nothing active): unlocked.
+        let idle = snap_of(7, false, false, false, false, false, false);
+        assert!(!agent_owns_input(&idle));
+    }
+
+    #[test]
+    fn primary_button_state_matrix() {
+        let now = 1_000u64;
+        // Mode 1 Busy → 接管: user takes control (mode 3), AI refused user_takeover.
+        let mut st = fresh_control();
+        apply_control_task_op(&mut st, "start", Some("t".to_string()), now);
+        st.task_space = 7;
+        assert_eq!(apply_primary_action(&mut st, false, now), 3);
+        assert!(st.taken_over && !st.needs_user && st.task_active);
+        assert!(st.last_activity_ms.is_some());
+        // Mode 3 Taken → 交还给 Agent: back to Busy (mode 1), task still active.
+        assert_eq!(apply_primary_action(&mut st, false, now + 10), 1);
+        assert!(!st.taken_over && !st.needs_user && st.task_active);
+        assert_eq!(st.last_activity_ms, Some(now + 10));
+        // Mode 5 NeedsUser → 接管: mode 3 (你正在控制), NOT back to Busy (0.7.32 bug).
+        apply_control_task_op(&mut st, "handoff", None, now + 20);
+        assert!(st.needs_user && st.task_active);
+        assert_eq!(apply_primary_action(&mut st, true, now + 30), 3);
+        assert!(st.taken_over && !st.needs_user && st.task_active);
+        // Handback again → mode 1, AI can continue.
+        assert_eq!(apply_primary_action(&mut st, false, now + 40), 1);
+        assert!(!st.taken_over && !st.needs_user);
+        // Mode 2 Stopped → 恢复 AI: clears stopped, resumes the same task.
+        st.stopped = true;
+        st.last_activity_ms = None;
+        assert_eq!(apply_primary_action(&mut st, false, now + 50), 1);
+        assert!(!st.stopped && st.task_active);
+        assert_eq!(st.last_activity_ms, Some(now + 50));
+        // Mode 2 with no task behind it: clears the bar state instead.
+        let mut stopped_idle = fresh_control();
+        stopped_idle.stopped = true;
+        stopped_idle.task_title = "x".to_string();
+        assert_eq!(apply_primary_action(&mut stopped_idle, false, now), 1);
+        assert!(!stopped_idle.stopped);
+        assert!(stopped_idle.last_activity_ms.is_none());
+        assert!(stopped_idle.task_title.is_empty());
+        // Mode 4 Completed: no primary button, clicking changes nothing.
+        let mut done = fresh_control();
+        done.completed_until_ms = Some(now + 5_000);
+        done.task_title = "t".to_string();
+        assert_eq!(apply_primary_action(&mut done, false, now), 4);
+        assert!(!done.taken_over && !done.needs_user && !done.stopped);
+        assert_eq!(done.completed_until_ms, Some(now + 5_000));
+        // Busy with nothing running: 接管 does nothing.
+        let mut idle = fresh_control();
+        assert_eq!(apply_primary_action(&mut idle, false, now), 1);
+        assert!(!idle.taken_over);
+    }
+
+    #[test]
+    fn shield_blocks_point_rules() {
+        use crate::shield::blocks_point;
+        let rect = (100, 200, 800, 600); // physical screen px of the Agent page content
+        let owner = 0x1234isize; // the Agent window's top-level HWND
+        // Inside the page rect, on the owned Agent window's page class: blocked.
+        assert!(blocks_point((100, 200), rect, owner, owner, "Chrome_RenderWidgetHostHWND"));
+        assert!(blocks_point((899, 799), rect, owner, owner, "Chrome_WidgetWin_0"));
+        assert!(blocks_point((400, 400), rect, owner, owner, "Chrome_WidgetWin_1"));
+        assert!(blocks_point((400, 400), rect, owner, owner, "Intermediate D3D Window"));
+        // Outside the rect: above = tab strip / toolbar, below = bottom bar, sides: pass.
+        assert!(!blocks_point((99, 200), rect, owner, owner, "Chrome_RenderWidgetHostHWND"));
+        assert!(!blocks_point((100, 199), rect, owner, owner, "Chrome_WidgetWin_1"));
+        assert!(!blocks_point((900, 200), rect, owner, owner, "Chrome_RenderWidgetHostHWND"));
+        assert!(!blocks_point((100, 800), rect, owner, owner, "Chrome_RenderWidgetHostHWND"));
+        // Hit belongs to another top-level window (the user's main window): never blocked.
+        assert!(!blocks_point((200, 300), rect, owner, 0x9999, "Chrome_RenderWidgetHostHWND"));
+        // Owned window but not a page class (e.g. the pill): pass.
+        assert!(!blocks_point((200, 300), rect, owner, owner, "RmbControlPill"));
+        assert!(!blocks_point((200, 300), rect, owner, owner, ""));
+        // Degenerate rect / missing owner: pass.
+        assert!(!blocks_point((0, 0), (0, 0, 0, 0), owner, owner, "Chrome_RenderWidgetHostHWND"));
+        assert!(!blocks_point((200, 300), rect, 0, 0, "Chrome_RenderWidgetHostHWND"));
     }
 }
