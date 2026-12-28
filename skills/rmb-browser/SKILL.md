@@ -18,6 +18,7 @@ description: 用 RM浏览器（rmb-shell）打开网页、截图、视觉走查�
      同标题 `start` 被拒 `user_takeover`；用户直接操作完页面后让你继续时，同标题 `start` 清 `needsUser` 回 Busy（两条恢复路径见 `docs/task-semantics.md` §10）。
      锁定期间用户在 Agent 窗地址栏导航/后退/前进/刷新也算用户接管。
    - 0.7.34：Agent 任务窗底部又变回原生胶囊任务条（0.7.27 样式），并加了状态色窗口光晕与 AI 指针旁的动作气泡（都是纯视觉、点击穿透，不改任何工具语义）；`browser_task action=handoff` 时胶囊与光晕变琥珀色「需要你处理」。
+   - 0.7.35：主窗 ▦ Space 悬停预览卡改成 ego 样式——圆角卡片 + 阴影 + 圆角边框的真实页面缩略图（抓当前空间活动标签页的视图；抓不到降级为圆角站点卡），纯展示、点击穿透，不改任何工具语义与接口。
    - 每个工具结果都带 `state` 一行（如 `[space 2 "查天气" ready; tabs 1 active 0]`）：`user_control` = 用户已接手、`stopped` = 用户已终止、`finished` = 任务已结束。看到 `user_control` / `stopped` 就停下报告，不要绕过去重试（工具会返回 `user_takeover` / `task_stopped` 拒绝）。
    - 快照 `ref` 是**快照作用域**的：只对产出它的那次 `browser_snapshot` 有效，再拍快照或 `browser_eval` 之后旧 ref 全部作废；动作返回 `stale_ref` / `unknown_ref` 就重新 `browser_snapshot` 取新 ref，不要猜下标或沿用旧 ref。
 2. **没有 MCP 时用本目录脚本**：

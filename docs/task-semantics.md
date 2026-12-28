@@ -470,3 +470,51 @@ python tests/task_semantics.py \
 | `tests/agent_harness.py` | `agent_button_xy` 改为找 `RmbControlPill` 子窗 + `/control/dev/pill` 真按钮坐标（旧平条公式留作回退） |
 | `tests/agent_input_lock.py` / `tests/agent_window_lifecycle.py` | 底栏断言按「页面占满到窗底」更新；点击按钮传 `ctl_port` |
 | `README.md` / `shell/README.md` / `docs/agent-invocation.md` / `docs/RMB浏览器-安装与使用.txt` / `skills/rmb-browser/SKILL.md` | 0.7.34 口径同步 |
+
+## 12. 补章（0.7.35，2026-12-28）：Space 悬停预览卡改 ego 样式（圆角卡片 + 真实页面缩略图）
+
+> 依据：`任务书-0.7.35-Space预览卡圆角与真实缩略图-20261228.md`（用户 16:33 截图对比后原话「圆角 缩略图多好看」）。
+> 口径：**只换「怎么画」**——hover 触发/隐藏时序、卡片定位、0.7.33 输入锁/键盘锁/接管状态机、0.7.34 胶囊/光环/动作气泡、`/control/*` 接口一条不改。
+
+### 12.1 路线选择（路线 A：Win32 layered 窗口自绘）
+
+- 0.7.32 的预览卡是 CEF Views 拼的 `LabelButton` 条（纯色方块 + 直角 + 1px 面板边框）；CEF Views 画不了圆角、投影和位图，所以整体重写为新模块 `shell/src/space_preview.rs`。
+- 选**路线 A**（分层窗 `UpdateLayeredWindow` 逐像素 alpha 自绘），不选路线 B（独立 CEF 小窗渲染 HTML）：① 0.7.34 `aura.rs` 已有同款分层窗先例（`WS_POPUP` + `WS_EX_LAYERED|TRANSPARENT|NOACTIVATE|TOOLWINDOW` + DIB + `UpdateLayeredWindow`），`pill.rs`/`bubble.rs` 有 GDI 字体/圆角先例，照抄即可、零新依赖；② 不新增 CEF 窗口/子进程，hover 没有首帧闪烁和进程成本；③ 缩略图本来就要以位图形式贴进卡片，HTML 路线还得 base64 转 data URL，反而多一跳。
+
+### 12.2 窗口与几何（纯函数 `geom(scale)` / `paint_card`）
+
+- 窗口：`WS_POPUP` + `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，类名 `RmbSpacePreview`，`WM_NCHITTEST → HTTRANSPARENT`（点击穿透的第二道保险）。不抢焦点、不进任务栏/Alt-Tab。
+- 卡片 440×108 DIP、圆角 22 DIP、1 px 描边；窗口 = 卡片四周各留 26 DIP 投影边（`SHADOW_PAD`），投影下移 6 DIP、~16 DIP 模糊（浅色 alpha 56 / 深色 150）。
+- 缩略图 150×88 DIP、圆角 10 DIP、1 px 描边，卡片内垂直居中、左内边距 10 DIP；右侧文字列：空间名 16 px 半粗（行高 22） + 8 px 行距 + 副行 13 px（行高 18），副行 = 14 DIP 站点图标 + 6 DIP 间距 + 标签标题。全部按 `scale = 物理px/DIP` 换算（`geom()` 单测覆盖 1.0/1.25/1.5/2.0）。
+- 颜色全部取自 `ui_theme::colors()`（背景/描边/正文/次要文字），深浅主题各一套；降级底 = 空间色 14%（上）→ 4%（下）叠在卡片背景上（`lerp_rgb`）。
+
+### 12.3 缩略图抓取（仅 windows）
+
+- 候选：`EnumChildWindows(主窗)` 收集类名在 `Chrome_RenderWidgetHostHWND`(0) / `Chrome_WidgetWin_0`(1) / `Chrome_WidgetWin_1`(2) / `Intermediate D3D Window`(3) 的可见子窗；`rank_capture_targets` 过滤「与页面内容区重叠不足一半」（排除工具栏/tab 条），按 (类名优先级, 重叠面积) 排序，最多试 3 个。
+- 抓帧：`PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT=2)`（失败再试 flags=0），DIB 32 位自上而下；`PrintWindow` 不动 alpha，统一按不透明处理。
+- 黑图判定 `frame_is_blank`：7×5 采样网格 → 最亮 ≤12（全黑）/ 最亮-最暗 ≤3（单色未绘制）/ 平均 <6（几乎全黑）任一成立即视为失败，换下一个候选。
+- 缩放：`downscale_bgra` box 滤波到 `thumb_target_px(scale)`（1x 150×88、1.25x 188×110、1.5x 225×132、2x 300×176，封顶 2x）。
+- 预算与缓存 `ThumbCache`：键 `(space_id, tab_id, url, title)`；同键且有帧 → `Reuse`（不重抓）；抓帧耗时 > `SLOW_CAPTURE_MS`(150 ms) → 丢帧并记 slow → 该页 `Fallback`（不再重试）；抓到但空白 → `Fallback`；换空间/标签/URL/标题 → `Capture`。
+- 不给 `/control/*` 加接口、不改 `headless.rs`、不另起 CEF 实例、不引新 crate（`shell/Cargo.toml` 只给已有的 `windows-sys` 多开 `Win32_Storage_Xps` 特性，`PrintWindow` 在该模块下；`png` 解码用已有依赖）。
+
+### 12.4 降级（`fallback_for`）
+
+- 抓不到帧时**不退回纯色方块**：圆角缩略图框内画「空间色淡渐变底 + 居中 44 DIP 放大图标 + 下方 11 DIP host 小字」，缩略图 1 px 描边照旧。
+- 选什么：有新标签页 → 地球图标 + 「新标签页」；无 host 有标题 → 地球 + 标题；有 host 且有缓存 favicon → favicon + host；有 host 无 favicon → 地球 + host。favicon 走 `favicon::host_key` / `favicon::bytes_for_url`（**只读复用**，抓取策略没动）。
+- 副行图标：有 favicon 用 favicon，否则地球（两行都始终有站点元素）。
+
+### 12.5 坐标与兼容
+
+- 卡片位置照旧：Space 按钮（`ui.space_chip`）下方 8 DIP、右移 84 DIP、按主窗客户区收边；CEF 逻辑（DIP）→ 物理像素改走**实时**比例（`tab_bar.bounds_in_screen()` 宽 vs `GetClientRect` 宽，与 `map_screen_point_to_cef` 同一口径，DPI 变化后不会错位），取不到时回退 `pill::dpi_scale()`。`SPACE_PREVIEW_RECT` 仍是 DIP 卡片矩形，供 `update_space_preview` 判定「光标在卡片上」。
+- hover 时序 `SPACE_PREVIEW_DELAY_MS`(110 ms) / `SPACE_PREVIEW_LEAVE_MS`(130 ms)、`SPACE_PREVIEW_SINCE`、`schedule_space_preview_tick`、`close_space_preview` 全部保留；关闭主窗时 `space_preview::destroy()`。
+- 弃用清理：`SpacePreviewUi` / `ensure_space_preview` / `apply_space_preview_content` / `preview_text_label` / `truncate_chars` / `RmbPreviewBox` / `RmbPreviewWindowDelegate` 删除；`main.rs` 的 `CreateRoundRectRgn` / `SetWindowRgn` / `HWND_TOPMOST` / `WS_EX_TOPMOST` / `SWP_SHOWWINDOW` 导入随之移除。
+
+### 12.6 变更文件（0.7.35）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/space_preview.rs`（新） | 跨平台纯逻辑（几何与 DPI、`ThumbKey`/`ThumbCache`、`frame_is_blank`、`class_rank`/`rank_capture_targets`、`fallback_for`、`downscale_bgra`、`resize_bilinear`、`paint_card`、`colorref`/`lerp_rgb`/`over`）+ `mod win`（分层窗、DIB、`PrintWindow` 抓帧、GDI 文字 + alpha 还原、`show`/`hide`/`destroy`）+ 11 条单测 |
+| `shell/src/main.rs` | 删 CEF Views 预览卡全部代码；新增 `main_window_cef_transform` / `cef_to_physical_rect` / `space_preview_info`；`show_space_preview` / `hide_space_preview` / `close_space_preview_window` 改调 `space_preview::{show,hide,destroy}`；`mod space_preview;` |
+| `shell/Cargo.toml` | `windows-sys` 加 `Win32_Storage_Xps` 特性（`PrintWindow`） |
+| `README.md` / `shell/README.md` / `docs/RMB浏览器-安装与使用.txt` / `skills/rmb-browser/SKILL.md` | 0.7.35 口径同步（Space hover 预览：圆角卡片 + 页面缩略图） |
+| `Cargo.toml` / `Cargo.lock` / `shell/Cargo.toml` / `shell/Cargo.lock` / `shell/rmb.rc` | 0.7.34 → 0.7.35 |
