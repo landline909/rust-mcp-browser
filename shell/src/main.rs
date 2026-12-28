@@ -13855,7 +13855,7 @@ wrap_browser_view_delegate! {
                     .and_then(|v| v.browser())
                     .map(|b| b.identifier())
                     .unwrap_or(-1);
-                let parent_view = browser_view.map(|v| v.clone());
+                let parent_view = browser_view.map(|v| (*v).clone());
                 if register_popup_tab(parent_browser_id, parent_view, popup.clone(), &url) {
                     return 1;
                 }
