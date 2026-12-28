@@ -344,7 +344,6 @@ def launch_shell(exe, cdp_port, control_port, data_dir):
     env["RMB_USER_DATA_DIR"] = data_dir
     env["RMB_REMOTE_DEBUG_PORT"] = str(cdp_port)
     env["RMB_CONTROL_PORT"] = str(control_port)
-    env["RMB_UPDATE_URL"] = ""
     # Always a normal visible window (no hidden mode); drop inherited overrides.
     env.pop("RMB_HIDDEN", None)
     env["RMB_SHOW_WINDOW"] = "1"

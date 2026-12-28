@@ -1833,8 +1833,6 @@ impl BrowserSession {
         cmd.env("RMB_USER_DATA_DIR", &profile_env);
         cmd.env("RMB_REMOTE_DEBUG_PORT", cdp.to_string());
         cmd.env("RMB_CONTROL_PORT", ctl.to_string());
-        // Empty RMB_UPDATE_URL disables the shell's startup update prompt (never pop a box).
-        cmd.env("RMB_UPDATE_URL", "");
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -1864,7 +1862,6 @@ impl BrowserSession {
                 plain.env("RMB_USER_DATA_DIR", &profile_env);
                 plain.env("RMB_REMOTE_DEBUG_PORT", cdp.to_string());
                 plain.env("RMB_CONTROL_PORT", ctl.to_string());
-                plain.env("RMB_UPDATE_URL", "");
                 plain
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())

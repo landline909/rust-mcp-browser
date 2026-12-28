@@ -332,7 +332,6 @@ struct UiHandles {
     /// True while the ego-style history & search panel is open.
     panel_open: bool,
     tab_bar: Panel,
-    tab_bar_layout: BoxLayout,
     content: Panel,
     content_layout: BoxLayout,
     address: Textfield,
@@ -642,6 +641,36 @@ fn main_window_hwnd() -> Option<windows_sys::Win32::Foundation::HWND> {
     })
 }
 
+/// Screen bounds of a child of the hand-laid-out tab bar: `View::bounds()` is bar-local and
+/// CEF's `bounds_in_screen()` mis-reports such children (it returns the bar's own rect), so
+/// the bar origin is added here instead.
+fn tab_bar_child_screen(bar_screen: &Rect, v: &View) -> Rect {
+    let b = v.bounds();
+    Rect {
+        x: bar_screen.x + b.x,
+        y: bar_screen.y + b.y,
+        width: b.width,
+        height: b.height,
+    }
+}
+
+/// Screen rect of a child of the hand-laid-out tab bar, read from the bounds cache written by
+/// `layout_tab_bar` (CEF's own child bounds may still hold a stale FillLayout pass).
+fn tab_bar_child_cached(ui: &UiHandles, idx: i32) -> Option<Rect> {
+    let bar = View::from(&ui.tab_bar).bounds_in_screen();
+    TAB_BOUNDS.with(|b| {
+        b.borrow()
+            .iter()
+            .find(|(i, _)| *i == idx)
+            .map(|(_, r)| Rect {
+                x: bar.x + r.x,
+                y: bar.y + r.y,
+                width: r.width,
+                height: r.height,
+            })
+    })
+}
+
 /// True when the DIP screen point lies on the empty strip of the tab bar.
 fn drag_strip_contains(x: i32, y: i32) -> bool {
     UI.with(|cell| {
@@ -649,7 +678,21 @@ fn drag_strip_contains(x: i32, y: i32) -> bool {
         let Some(ui) = borrow.as_ref() else {
             return false;
         };
-        let b = View::from(&ui.drag_strip).bounds_in_screen();
+        let idx = if ui.overview_open {
+            4
+        } else {
+            match ui.active_space_ref() {
+                Some(sp) => sp.tabs.len() as i32 + 3,
+                None => return false,
+            }
+        };
+        let b = match tab_bar_child_cached(ui, idx) {
+            Some(r) => r,
+            None => {
+                let bar = View::from(&ui.tab_bar).bounds_in_screen();
+                tab_bar_child_screen(&bar, &View::from(&ui.drag_strip))
+            }
+        };
         b.width > 0 && b.height > 0 && x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
     })
 }
@@ -661,6 +704,8 @@ struct TabDragState {
     tab_id: u64,
     start_x: i32,
     start_y: i32,
+    /// Cursor offset from the chip's left edge (logical px) so the chip does not jump on grab.
+    grab_dx: i32,
     active: bool,
 }
 
@@ -670,7 +715,7 @@ thread_local! {
 
 /// Tab chip under the CEF screen point `(x, y)`, ignoring its close / audio buttons so a
 /// click there keeps its own meaning. Used to start a tab drag.
-fn tab_drag_hit(x: i32, y: i32) -> Option<(u64, u64)> {
+fn tab_drag_hit(x: i32, y: i32) -> Option<(u64, u64, i32)> {
     UI.with(|cell| {
         let borrow = cell.borrow();
         let ui = borrow.as_ref()?;
@@ -678,19 +723,33 @@ fn tab_drag_hit(x: i32, y: i32) -> Option<(u64, u64)> {
             return None;
         }
         let space = ui.spaces.get(ui.active_space)?;
-        let inside = |b: Rect| {
+        let inside = |b: &Rect| {
             b.width > 0 && b.height > 0 && x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
         };
-        for t in &space.tabs {
-            if !inside(View::from(&t.tab_panel).bounds_in_screen()) {
+        for (pos, t) in space.tabs.iter().enumerate() {
+            let Some(pb) = tab_bar_child_cached(ui, 1 + pos as i32) else { continue };
+            if !inside(&pb) {
                 continue;
             }
-            if inside(View::from(&t.close_button).bounds_in_screen())
-                || inside(View::from(&t.audio_button).bounds_in_screen())
-            {
+            // Close / audio buttons live inside the tab panel, so add the panel origin.
+            let cb = View::from(&t.close_button).bounds();
+            let ab = View::from(&t.audio_button).bounds();
+            let close = Rect {
+                x: pb.x + cb.x,
+                y: pb.y + cb.y,
+                width: cb.width,
+                height: cb.height,
+            };
+            let audio = Rect {
+                x: pb.x + ab.x,
+                y: pb.y + ab.y,
+                width: ab.width,
+                height: ab.height,
+            };
+            if inside(&close) || inside(&audio) {
                 return None;
             }
-            return Some((space.id, t.id));
+            return Some((space.id, t.id, x - pb.x));
         }
         None
     })
@@ -725,6 +784,7 @@ fn tab_drag_outside(x: i32, y: i32) -> bool {
 }
 
 /// Live reorder while a tab chip is dragged: move the dragged tab to the slot under cursor.
+/// The other tabs glide to their new slots (ease-out) instead of snapping.
 fn drag_tab_to(x: i32) -> bool {
     let mut moved = false;
     UI.with(|cell| {
@@ -735,6 +795,13 @@ fn drag_tab_to(x: i32) -> bool {
         let Some(from) = ui.spaces[si].tabs.iter().position(|t| t.id == state.tab_id) else {
             return;
         };
+        let Some(geom) = compute_tab_bar_geom(ui) else { return };
+        let bar_x = View::from(&ui.tab_bar).bounds_in_screen().x;
+        let centers: std::collections::HashMap<u64, i32> = geom
+            .slots
+            .iter()
+            .map(|(id, sx, w)| (*id, bar_x + sx + w / 2))
+            .collect();
         let pinned = ui.spaces[si].tabs[from].pinned;
         let same: Vec<usize> = ui.spaces[si]
             .tabs
@@ -746,22 +813,76 @@ fn drag_tab_to(x: i32) -> bool {
         let target = {
             let tabs = &ui.spaces[si].tabs;
             dragged_slot(&same, from, |i| {
-                let b = View::from(&tabs[i].tab_panel).bounds_in_screen();
-                x > b.x + b.width / 2
+                centers.get(&tabs[i].id).map(|c| x > *c).unwrap_or(false)
             })
         };
         if target == from {
             return;
         }
+        // Start the glide from the tabs' current visual positions (cached hand layout; CEF's
+        // own `bounds()` can already be the FillLayout-stretched rect).
+        let cached = TAB_BOUNDS.with(|b| b.borrow().clone());
+        for (pos, t) in ui.spaces[si].tabs.iter().enumerate() {
+            let child_idx = 1 + pos as i32;
+            let cur = cached
+                .iter()
+                .find(|(i, _)| *i == child_idx)
+                .map(|(_, r)| r.x as f32)
+                .unwrap_or_else(|| View::from(&t.tab_panel).bounds().x as f32);
+            TAB_ANIM_X.with(|m| {
+                m.borrow_mut().insert(t.id, cur);
+            });
+        }
         let entry = ui.spaces[si].tabs.remove(from);
         let tid = entry.id;
         ui.spaces[si].tabs.insert(target, entry);
-        rebuild_tab_bar(ui);
+        layout_tab_bar(ui, false);
         update_tab_styles(ui);
         dbg_ui!("[rmb-tabdrag] move tab={tid} {} -> {}", from, target);
         moved = true;
     });
     moved
+}
+
+/// While a tab chip is dragged, let it follow the cursor along the strip (lifted above its
+/// neighbours). `x`/`y` are CEF logical screen coordinates.
+fn drag_tab_follow(x: i32, y: i32) {
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else { return };
+        let Some(state) = TAB_DRAG.with(|c| c.get()) else { return };
+        let Some(sp) = ui.spaces.iter().find(|s| s.id == state.space_id) else { return };
+        let Some(t) = sp.tabs.iter().find(|t| t.id == state.tab_id) else { return };
+        let bar = View::from(&ui.tab_bar).bounds_in_screen();
+        let Some(geom) = compute_tab_bar_geom(ui) else { return };
+        let Some(&(_, _, w)) = geom.slots.iter().find(|(id, ..)| *id == state.tab_id) else {
+            return;
+        };
+        let max_x = (bar.width - w).max(0);
+        let bx = (x - bar.x - state.grab_dx).clamp(0, max_x);
+        // Slight lift while pulled below the strip (tear-off gesture).
+        let by = if y > bar.y + bar.height { TAB_PILL_Y + 3 } else { TAB_PILL_Y };
+        let r = Rect {
+            x: bx,
+            y: by,
+            width: w,
+            height: 32,
+        };
+        View::from(&t.tab_panel).set_bounds(Some(&r));
+        DRAG_CHIP_BOUNDS.with(|c| c.set(Some((bx, by, w, 32))));
+        let child_idx = sp.tabs.iter().position(|x| x.id == t.id).unwrap_or(0) as i32 + 1;
+        TAB_BOUNDS.with(|b| {
+            let mut b = b.borrow_mut();
+            if let Some(e) = b.iter_mut().find(|(i, _)| *i == child_idx) {
+                e.1 = r;
+            } else {
+                b.push((child_idx, r));
+            }
+        });
+        TAB_ANIM_X.with(|m| {
+            m.borrow_mut().insert(t.id, bx as f32);
+        });
+    });
 }
 
 thread_local! {
@@ -1258,10 +1379,10 @@ wrap_task! {
             let main_fg = self.main_fg != 0;
             if main_fg && pressed && !was_pressed && self.inside != 0 {
                 TAB_DRAG.with(|c| c.set(None));
-                if drag_strip_contains(x, y) {
-                    #[cfg(windows)]
-                    handle_drag_strip_press(x, y);
-                } else if let Some((space_id, tab_id)) = tab_drag_hit(x, y) {
+                DRAG_CHIP_BOUNDS.with(|c| c.set(None));
+                // A tab chip owns its own hit test first: its panel sits inside the bar, which
+                // also contains the empty drag strip.
+                if let Some((space_id, tab_id, grab_dx)) = tab_drag_hit(x, y) {
                     let single = UI.with(|cell| {
                         cell.borrow()
                             .as_ref()
@@ -1285,14 +1406,19 @@ wrap_task! {
                                 tab_id,
                                 start_x: x,
                                 start_y: y,
+                                grab_dx,
                                 active: false,
                             }))
                         });
                     }
+                } else if drag_strip_contains(x, y) {
+                    #[cfg(windows)]
+                    handle_drag_strip_press(x, y);
                 }
             }
             if self.pressed == 0 || !main_fg {
                 let dragged = TAB_DRAG.with(|c| c.take());
+                DRAG_CHIP_BOUNDS.with(|c| c.set(None));
                 if let Some(st) = dragged.filter(|s| s.active) {
                     let tear_off =
                         self.pressed == 0 && main_fg && self.inside != 0 && tab_drag_outside(x, y);
@@ -1300,7 +1426,10 @@ wrap_task! {
                         detach_tab_now(st.tab_id, self.x, self.y);
                     } else {
                         UI.with(|cell| {
-                            if let Some(ui) = cell.borrow().as_ref() {
+                            let mut borrow = cell.borrow_mut();
+                            if let Some(ui) = borrow.as_mut() {
+                                // Glide the dropped chip back into its slot.
+                                layout_tab_bar(ui, false);
                                 session_save_now(ui);
                             }
                         });
@@ -1314,9 +1443,27 @@ wrap_task! {
                     st.active = true;
                     dbg_ui!("[rmb-tabdrag] activate tab={} at ({x},{y})", st.tab_id);
                     TAB_DRAG.with(|c| c.set(Some(st)));
+                    // Lift the held chip above its neighbours and remember where every tab
+                    // currently sits so the others glide from these positions.
+                    UI.with(|cell| {
+                        let borrow = cell.borrow();
+                        if let Some(ui) = borrow.as_ref() {
+                            if let Some(sp) = ui.spaces.iter().find(|s| s.id == st.space_id) {
+                                for t in &sp.tabs {
+                                    let cur = View::from(&t.tab_panel).bounds().x as f32;
+                                    TAB_ANIM_X.with(|m| {
+                                        m.borrow_mut().insert(t.id, cur);
+                                    });
+                                }
+                            }
+                        }
+                    });
                 }
-                if st.active && !tab_drag_outside(x, y) {
-                    drag_tab_to(x);
+                if st.active {
+                    drag_tab_follow(x, y);
+                    if !tab_drag_outside(x, y) {
+                        drag_tab_to(x);
+                    }
                 }
             } else if let Some((px, py)) = PENDING_RESTORE_DRAG.with(|c| c.get()) {
                 if (px - x).abs() >= 4 || (py - y).abs() >= 4 {
@@ -3651,87 +3798,341 @@ fn clear_children(panel: &Panel) {
 }
 
 thread_local! {
-    /// Title width (px) chosen per tab by `layout_tab_widths`. Empty -> default 160.
+    /// Title width (px) chosen per tab by `layout_tab_bar`. Empty -> default 160.
     static TAB_TITLE_W: RefCell<std::collections::HashMap<u64, i32>> =
         RefCell::new(std::collections::HashMap::new());
+    /// Animated left edge (bar-local px) of each tab panel while tabs glide to a new slot.
+    static TAB_ANIM_X: RefCell<std::collections::HashMap<u64, f32>> =
+        RefCell::new(std::collections::HashMap::new());
+    /// One animation tick task is in flight while true.
+    static TAB_ANIM_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+    /// Last hand-computed bounds (child index, rect) of every tab-bar child. CEF gives a
+    /// delegate panel a default FillLayout that resets all children to the panel rect on
+    /// every layout pass, so `RmbTabBarPanel::on_layout_changed` re-applies this cache.
+    static TAB_BOUNDS: RefCell<Vec<(i32, Rect)>> = const { RefCell::new(Vec::new()) };
+    /// Re-entrancy guard while re-applying `TAB_BOUNDS` from `on_layout_changed`.
+    static TAB_BOUNDS_APPLYING: Cell<bool> = const { Cell::new(false) };
+    /// Bounds of the chip currently held by a tab drag (follows the cursor): x, y, w, h.
+    static DRAG_CHIP_BOUNDS: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
 }
 
-/// Fixed part of one tab chip: favicon slot (20) + close button (24).
-const TAB_CHROME_W: i32 = 44;
+/// Height of the tab strip (3 + 32px pill + 3).
+const TAB_BAR_H: i32 = 38;
+const TAB_PILL_Y: i32 = 3;
+/// Fixed part of one tab chip: inner padding 6+6 + favicon slot 20 + close button 24.
+const TAB_CHROME_W: i32 = 56;
 /// Narrowest a tab title may get before the title is dropped entirely.
 const TAB_TITLE_MIN_W: i32 = 0;
 const TAB_TITLE_MAX_W: i32 = 160;
 /// The flex drag strip between the tab chips and the window buttons still keeps this much room.
 const TAB_DRAG_MIN_W: i32 = 100;
-/// Width a pinned tab keeps for itself (icon + pinned chip).
+/// Width a pinned tab keeps for itself (favicon + pinned chip).
 const TAB_PINNED_W: i32 = 148;
+/// Gap between two tab-bar children (matches the old BoxLayout spacing of 2).
+const TAB_GAP: i32 = 2;
 
-/// Split the tab bar's free width evenly between the (non-pinned) tabs of the active Space.
-/// Every fixed chip (mode, +, menu, hide, Space, window buttons) and the drag strip's minimum
-/// keep their own width; the rest is shared between the tabs. A tab is favicon + title + close,
-/// so its title shrinks (160 -> 0) instead of CEF squeezing a chip and clipping its favicon.
-fn layout_tab_widths(ui: &mut UiHandles) {
-    if ui.overview_open {
-        return;
-    }
-    let bar_w = ui.tab_bar.bounds().width;
+/// Manual geometry of the normal tab bar: fixed chips get explicit bounds and every tab gets
+/// its slot. The bar has no BoxLayout so tabs can glide (ease-out) between slots instead of
+/// snapping, and the dragged tab can follow the cursor.
+struct TabBarGeom {
+    /// (child index, x, y, w, h) for every non-tab child, in child order.
+    fixed: Vec<(i32, i32, i32, i32, i32)>,
+    /// (tab id, x, w) in Space order.
+    slots: Vec<(u64, i32, i32)>,
+    title_w: i32,
+}
+
+fn compute_tab_bar_geom(ui: &UiHandles) -> Option<TabBarGeom> {
+    let bar = ui.tab_bar.bounds();
+    let bar_w = bar.width;
+    let bar_h = if bar.height > 0 { bar.height } else { TAB_BAR_H };
     if bar_w <= 0 {
-        return;
+        return None;
     }
-    let tabs: Vec<(u64, bool)> = match ui.active_space_ref() {
-        Some(sp) => sp.tabs.iter().map(|t| (t.id, t.pinned)).collect(),
-        None => return,
-    };
-    let n = tabs.len();
+    let tabs: Vec<(u64, bool)> = ui
+        .active_space_ref()?
+        .tabs
+        .iter()
+        .map(|t| (t.id, t.pinned))
+        .collect();
+    let n = tabs.len() as i32;
     if n == 0 {
-        return;
+        return None;
     }
     let count = ui.tab_bar.child_view_count() as i32;
     // Normal bar: [mode][tabs x n][+][tab menu][drag][hide bm][Space][-][max][x] => n + 9 views.
-    // Any other child count means the overview bar or a half-rebuilt bar: leave it alone.
-    if count != n as i32 + 9 {
-        return;
+    if count != n + 9 {
+        return None;
     }
-    let drag_idx = n as i32 + 3;
-    let spacing = 2 * (count - 1);
-    let mut others = TAB_DRAG_MIN_W;
+    let drag_idx = n + 3;
+    let mut fixed_pref: Vec<(i32, i32, i32)> = Vec::new(); // (child idx, w, h)
+    let mut fixed_w = 0i32;
     for i in 0..count {
-        if (1..=n as i32).contains(&i) || i == drag_idx {
+        if (1..=n).contains(&i) {
             continue;
         }
-        if let Some(v) = ui.tab_bar.child_view_at(i) {
-            others += v.bounds().width;
-        }
+        let Some(v) = ui.tab_bar.child_view_at(i) else { continue };
+        let ps = v.preferred_size();
+        let w = if i == drag_idx { TAB_DRAG_MIN_W } else { ps.width.max(0) };
+        let h = if ps.height > 0 { ps.height } else { 28 };
+        fixed_pref.push((i, w, h));
+        fixed_w += w;
     }
-    let pinned_w = tabs.iter().filter(|(_, p)| *p).count() as i32 * TAB_PINNED_W;
-    let flexible = tabs.iter().filter(|(_, p)| !*p).count() as i32;
-    let title_w = if flexible > 0 {
-        let avail = bar_w - others - spacing - pinned_w;
-        let per = (avail / flexible).max(TAB_CHROME_W);
+    let gap_total = TAB_GAP * (count - 1);
+    let pinned_n = tabs.iter().filter(|(_, p)| *p).count() as i32;
+    let flex_n = n - pinned_n;
+    let pinned_total = pinned_n * TAB_PINNED_W;
+    let avail = bar_w - (fixed_w - TAB_DRAG_MIN_W) - gap_total - pinned_total - TAB_DRAG_MIN_W;
+    let per = if flex_n > 0 {
+        (avail / flex_n).max(TAB_CHROME_W)
+    } else {
+        TAB_CHROME_W
+    };
+    let title_w = if flex_n > 0 {
         (per - TAB_CHROME_W).clamp(TAB_TITLE_MIN_W, TAB_TITLE_MAX_W)
     } else {
         TAB_TITLE_MAX_W
     };
-    let mut changed = false;
-    for (id, pinned) in &tabs {
-        if *pinned {
-            let prev = TAB_TITLE_W.with(|m| m.borrow_mut().remove(id));
-            if prev.is_some() {
-                changed = true;
-            }
+    let flex_tab_w = TAB_CHROME_W + title_w;
+    let tabs_total: i32 = tabs
+        .iter()
+        .map(|(_, p)| if *p { TAB_PINNED_W } else { flex_tab_w })
+        .sum();
+    let non_drag_fixed: i32 = fixed_pref
+        .iter()
+        .filter(|(i, ..)| *i != drag_idx)
+        .map(|(_, w, _)| *w)
+        .sum();
+    let drag_w = (bar_w - non_drag_fixed - tabs_total - gap_total).max(TAB_DRAG_MIN_W.min(bar_w));
+    // Only give the drag strip exactly what is left (it may exceed the minimum).
+    let drag_w = drag_w.max(0);
+
+    let mut fixed = Vec::with_capacity(fixed_pref.len());
+    let mut slots = Vec::with_capacity(tabs.len());
+    let mut x = 0i32;
+    let mut fi = 0usize;
+    let mut ti = 0usize;
+    for i in 0..count {
+        if (1..=n).contains(&i) {
+            let w = if tabs[ti].1 { TAB_PINNED_W } else { flex_tab_w };
+            slots.push((tabs[ti].0, x, w));
+            x += w + TAB_GAP;
+            ti += 1;
+        } else {
+            let (_, fw, fh) = fixed_pref[fi];
+            fi += 1;
+            let w = if i == drag_idx { drag_w } else { fw };
+            let h = fh.min(bar_h).max(1);
+            let y = ((bar_h - h) / 2).max(0);
+            fixed.push((i, x, y, w, h));
+            x += w + TAB_GAP;
+        }
+    }
+    Some(TabBarGeom {
+        fixed,
+        slots,
+        title_w,
+    })
+}
+
+/// Place the overview-mode tab bar (spacer + title + refresh + update + drag + window buttons).
+fn layout_overview_tab_bar(ui: &mut UiHandles) {
+    let bar = ui.tab_bar.bounds();
+    let bar_w = bar.width;
+    let bar_h = if bar.height > 0 { bar.height } else { TAB_BAR_H };
+    if bar_w <= 0 {
+        return;
+    }
+    let count = ui.tab_bar.child_view_count() as i32;
+    // [spacer][title][refresh][update][drag][Space][-][max][x] => 9 views.
+    if count != 9 {
+        return;
+    }
+    let mut widths: Vec<(i32, i32, i32)> = Vec::new();
+    let mut fixed_w = 0i32;
+    for i in 0..count {
+        if i == 0 || i == 4 {
             continue;
         }
-        let prev = TAB_TITLE_W.with(|m| m.borrow_mut().insert(*id, title_w));
-        if prev != Some(title_w) {
-            changed = true;
+        if let Some(v) = ui.tab_bar.child_view_at(i) {
+            let ps = v.preferred_size();
+            widths.push((i, ps.width.max(0), ps.height.max(1)));
+            fixed_w += ps.width.max(0);
+        }
+    }
+    let gap_total = TAB_GAP * (count - 1);
+    let free = (bar_w - fixed_w - gap_total).max(0);
+    let spacer_w = free * 13 / 21;
+    let drag_w = free - spacer_w;
+    let mut x = 0i32;
+    let mut bounds: Vec<(i32, Rect)> = Vec::new();
+    for i in 0..count {
+        let (w, h) = if i == 0 {
+            (spacer_w, 28)
+        } else if i == 4 {
+            (drag_w, 28)
+        } else {
+            widths
+                .iter()
+                .find(|(idx, ..)| *idx == i)
+                .map(|(_, w, h)| (*w, *h))
+                .unwrap_or((28, 28))
+        };
+        let h = h.min(bar_h).max(1);
+        let y = ((bar_h - h) / 2).max(0);
+        let r = Rect { x, y, width: w, height: h };
+        if let Some(v) = ui.tab_bar.child_view_at(i) {
+            v.set_bounds(Some(&r));
+        }
+        bounds.push((i, r));
+        x += w + TAB_GAP;
+    }
+    TAB_BOUNDS.with(|b| *b.borrow_mut() = bounds);
+}
+
+/// Lay out the tab bar. `step == true` advances the tab glide animation by one tick.
+fn layout_tab_bar(ui: &mut UiHandles, step: bool) {
+    if ui.overview_open {
+        layout_overview_tab_bar(ui);
+        return;
+    }
+    let Some(geom) = compute_tab_bar_geom(ui) else {
+        return;
+    };
+    let title_w = geom.title_w;
+    let mut changed = false;
+    {
+        let Some(sp) = ui.active_space_ref() else { return };
+        for t in &sp.tabs {
+            if t.pinned {
+                if TAB_TITLE_W.with(|m| m.borrow_mut().remove(&t.id)).is_some() {
+                    changed = true;
+                }
+            } else if TAB_TITLE_W.with(|m| m.borrow_mut().insert(t.id, title_w)) != Some(title_w) {
+                changed = true;
+            }
         }
     }
     if changed {
         if let Some(sp) = ui.active_space_ref() {
             for t in &sp.tabs {
-                View::from(&t.tab_panel).invalidate_layout();
                 View::from(&t.title_button).invalidate_layout();
             }
+        }
+    }
+    let mut bounds: Vec<(i32, Rect)> = Vec::with_capacity(geom.fixed.len() + geom.slots.len());
+    for (idx, x, y, w, h) in &geom.fixed {
+        let r = Rect {
+            x: *x,
+            y: *y,
+            width: *w,
+            height: *h,
+        };
+        if let Some(v) = ui.tab_bar.child_view_at(*idx) {
+            v.set_bounds(Some(&r));
+        }
+        bounds.push((*idx, r));
+    }
+    let dragging = TAB_DRAG.with(|c| c.get()).filter(|s| s.active).map(|s| s.tab_id);
+    let drag_chip = DRAG_CHIP_BOUNDS.with(|c| c.get());
+    let mut targets: std::collections::HashMap<u64, (i32, i32)> =
+        std::collections::HashMap::new();
+    for (id, x, w) in &geom.slots {
+        targets.insert(*id, (*x, *w));
+    }
+    let mut anim = TAB_ANIM_X.with(|m| m.borrow().clone());
+    anim.retain(|id, _| targets.contains_key(id));
+    let mut pending = false;
+    if let Some(sp) = ui.active_space_ref() {
+        for (pos, t) in sp.tabs.iter().enumerate() {
+            let child_idx = 1 + pos as i32;
+            let Some(&(tx, w)) = targets.get(&t.id) else { continue };
+            if Some(t.id) == dragging {
+                // The drag code owns its bounds and animation entry while the button is held.
+                let r = match drag_chip {
+                    Some((bx, by, bw, bh)) => Rect {
+                        x: bx,
+                        y: by,
+                        width: bw,
+                        height: bh,
+                    },
+                    None => Rect {
+                        x: tx,
+                        y: TAB_PILL_Y,
+                        width: w,
+                        height: 32,
+                    },
+                };
+                bounds.push((child_idx, r));
+                continue;
+            }
+            let target = tx as f32;
+            let mut cur = anim.get(&t.id).copied().unwrap_or(target);
+            if step {
+                let d = target - cur;
+                cur += d * 0.42;
+                if (target - cur).abs() < 0.8 {
+                    cur = target;
+                }
+            }
+            if (target - cur).abs() > 0.01 {
+                pending = true;
+            }
+            anim.insert(t.id, cur);
+            let r = Rect {
+                x: cur.round() as i32,
+                y: TAB_PILL_Y,
+                width: w,
+                height: 32,
+            };
+            View::from(&t.tab_panel).set_bounds(Some(&r));
+            bounds.push((child_idx, r));
+        }
+    }
+    TAB_BOUNDS.with(|b| *b.borrow_mut() = bounds);
+    TAB_ANIM_X.with(|m| *m.borrow_mut() = anim);
+    if pending {
+        // Neighbours keep gliding to their new slots even while another chip is held.
+        schedule_tab_anim();
+    }
+}
+
+wrap_task! {
+    struct RmbTabAnimTask {}
+    impl Task {
+        fn execute(&self) {
+            TAB_ANIM_SCHEDULED.with(|c| c.set(false));
+            UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if let Some(ui) = borrow.as_mut() {
+                    layout_tab_bar(ui, true);
+                }
+            });
+        }
+    }
+}
+
+/// Step the tab glide animation ~60 fps until every tab reached its slot.
+fn schedule_tab_anim() {
+    let already = TAB_ANIM_SCHEDULED.with(|c| {
+        if c.get() {
+            true
+        } else {
+            c.set(true);
+            false
+        }
+    });
+    if already {
+        return;
+    }
+    let mut task = RmbTabAnimTask::new();
+    match task_runner_get_for_thread(ThreadId::UI) {
+        Some(runner) => {
+            runner.post_delayed_task(Some(&mut task), 16);
+        }
+        None => {
+            TAB_ANIM_SCHEDULED.with(|c| c.set(false));
+            post_task(ThreadId::UI, Some(&mut task));
         }
     }
 }
@@ -3743,20 +4144,20 @@ wrap_task! {
             UI.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 if let Some(ui) = borrow.as_mut() {
-                    layout_tab_widths(ui);
+                    layout_tab_bar(ui, false);
                 }
             });
         }
     }
 }
 
-/// Re-fit tab title widths after the window was resized (CEF re-lays out on its own; give the
-/// new tab-bar bounds a moment to land first).
+/// Re-fit the tab bar after the window was resized (CEF re-lays out on its own; give the
+/// new tab-bar bounds a moment to land first, then place every chip by hand).
 fn schedule_tab_widths() {
     let mut task = RmbTabWidthsTask::new();
     match task_runner_get_for_thread(ThreadId::UI) {
         Some(runner) => {
-            runner.post_delayed_task(Some(&mut task), 80);
+            runner.post_delayed_task(Some(&mut task), 16);
         }
         None => {
             post_task(ThreadId::UI, Some(&mut task));
@@ -3767,11 +4168,55 @@ fn schedule_tab_widths() {
 /// Number of fixed chips in front of the tabs in the tab bar: the left mode button.
 const TAB_BAR_LEADING: i32 = 1;
 
+wrap_panel_delegate! {
+    struct RmbTabBarPanel {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 800, height: TAB_BAR_H }
+        }
+        fn on_layout_changed(&self, view: Option<&mut View>, _new_bounds: Option<&Rect>) {
+            // A CEF panel owned by a delegate gets a default FillLayout, so every layout pass
+            // (window resize, address or title updates) stretches all children to the bar's
+            // full rect. Put the hand-computed bounds back. Everything here is thread-local so
+            // it stays safe to run while the `UI` cell is mutably borrowed.
+            let Some(panel) = view.as_ref().and_then(|v| v.as_panel()) else { return };
+            if TAB_BOUNDS_APPLYING.with(|c| c.replace(true)) {
+                return;
+            }
+            let cache = TAB_BOUNDS.with(|b| b.borrow().clone());
+            // Re-applying bounds can itself trigger one more FillLayout pass, so verify the
+            // result and repeat until every child sits where `layout_tab_bar` put it.
+            for _ in 0..6 {
+                for (idx, r) in &cache {
+                    if let Some(v) = panel.child_view_at(*idx) {
+                        let b = v.bounds();
+                        if b.x != r.x || b.y != r.y || b.width != r.width || b.height != r.height {
+                            v.set_bounds(Some(r));
+                        }
+                    }
+                }
+                let ok = cache.iter().all(|(idx, r)| {
+                    panel.child_view_at(*idx).map_or(true, |v| {
+                        let b = v.bounds();
+                        b.x == r.x && b.y == r.y && b.width == r.width && b.height == r.height
+                    })
+                });
+                if ok {
+                    break;
+                }
+            }
+            TAB_BOUNDS_APPLYING.with(|c| c.set(false));
+        }
+    }
+    impl PanelDelegate {}
+}
+
 /// Rebuild the top bar (ego layout).
 /// Normal:  [mode ▾][tabs…][+][tab ▾][drag][藏][▦ Space][—][□][×]
 /// Overview:[spacer]["N Space"][⟳][检查更新][drag][▦ Space][—][□][×]  (no tabs / address bar)
 fn rebuild_tab_bar(ui: &mut UiHandles) {
     clear_children(&ui.tab_bar);
+    TAB_BOUNDS.with(|b| b.borrow_mut().clear());
     // Tab pills are re-registered below; drop the targets of tabs that no longer exist.
     HOVER_FIXED.with(|cell| cell.borrow_mut().retain(|h| h.tab == 0));
     if ui.overview_open {
@@ -3779,7 +4224,6 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
             .set_text(Some(&CefString::from(format!("{} Space", ui.spaces.len()).as_str())));
         let mut spacer = View::from(&ui.overview_spacer);
         ui.tab_bar.add_child_view(Some(&mut spacer));
-        ui.tab_bar_layout.set_flex_for_view(Some(&mut spacer), 13);
         let mut title = View::from(&ui.overview_title);
         ui.tab_bar.add_child_view(Some(&mut title));
         let mut refresh = View::from(&ui.overview_refresh_chip);
@@ -3788,7 +4232,6 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
         ui.tab_bar.add_child_view(Some(&mut update));
         let mut drag = View::from(&ui.drag_strip);
         ui.tab_bar.add_child_view(Some(&mut drag));
-        ui.tab_bar_layout.set_flex_for_view(Some(&mut drag), 8);
         let mut space_v = View::from(&ui.space_chip);
         ui.tab_bar.add_child_view(Some(&mut space_v));
         let mut wmin = View::from(&ui.win_min_chip);
@@ -3797,6 +4240,7 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
         ui.tab_bar.add_child_view(Some(&mut wmax));
         let mut wclose = View::from(&ui.win_close_chip);
         ui.tab_bar.add_child_view(Some(&mut wclose));
+        layout_tab_bar(ui, false);
         return;
     }
     let mut mode_v = View::from(&ui.mode_chip);
@@ -3822,7 +4266,6 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
     ui.tab_bar.add_child_view(Some(&mut tab_menu));
     let mut drag = View::from(&ui.drag_strip);
     ui.tab_bar.add_child_view(Some(&mut drag));
-    ui.tab_bar_layout.set_flex_for_view(Some(&mut drag), 1);
     let mut hide_bm = View::from(&ui.hide_bm_chip);
     ui.tab_bar.add_child_view(Some(&mut hide_bm));
     let mut space_v = View::from(&ui.space_chip);
@@ -3833,7 +4276,7 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
     ui.tab_bar.add_child_view(Some(&mut wmax));
     let mut wclose = View::from(&ui.win_close_chip);
     ui.tab_bar.add_child_view(Some(&mut wclose));
-    layout_tab_widths(ui);
+    layout_tab_bar(ui, false);
 }
 
 // ---------------------------------------------------------------- bookmarks
@@ -8296,7 +8739,7 @@ fn register_new_tab_ex(
             };
             register_tab_hover(&View::from(&t.tab_panel), &t.tab_panel, t.id, normal);
         }
-        layout_tab_widths(ui);
+        layout_tab_bar(ui, false);
         true
     });
     if !inserted {
@@ -8527,6 +8970,7 @@ fn open_extra_window(url: &str) {
     let mut wd = RmbWindowDelegate::new(
         RefCell::new(Some(view.clone())),
         RefCell::new(None),
+        RefCell::new(None),
         ShowState::NORMAL,
     );
     let win = window_create_top_level(Some(&mut wd));
@@ -8538,6 +8982,447 @@ fn open_extra_window(url: &str) {
         })
     });
     dbg_ui!("[rmb-window] extra window browser={browser_id} url={url}");
+}
+
+// ---------------------------------------------------------------- detached (torn-off) windows
+//
+// A tab torn out of the tab strip becomes a normal browser window: its own tab strip (single
+// tab pill) + toolbar (back / forward / reload / address bar) above the live BrowserView.
+// The OS frame stays (native caption: drag, resize, min/max/close), so only the page chrome is
+// built here. Handles live in `DETACHED`, keyed by a monotonic `dw_id` that every delegate
+// captures; page title / URL updates are routed here from `handle_title_change` /
+// `handle_address_change` when the browser is not a tab of the main window.
+
+struct DetachedWindow {
+    dw_id: u64,
+    browser_id: i32,
+    window: Option<Window>,
+    view: BrowserView,
+    tab_panel: Panel,
+    tab_icon: LabelButton,
+    tab_title: LabelButton,
+    tab_close: LabelButton,
+    address: Textfield,
+    #[allow(dead_code)]
+    back: LabelButton,
+    #[allow(dead_code)]
+    forward: LabelButton,
+    #[allow(dead_code)]
+    reload: LabelButton,
+    title: String,
+    url: String,
+    profile_dir: PathBuf,
+}
+
+thread_local! {
+    static DETACHED: RefCell<Vec<DetachedWindow>> = const { RefCell::new(Vec::new()) };
+    static NEXT_DW_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+fn detached_browser(dw_id: u64) -> Option<Browser> {
+    DETACHED.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|d| d.dw_id == dw_id)
+            .and_then(|d| d.view.browser())
+    })
+}
+
+fn close_detached_window(dw_id: u64) {
+    let win = DETACHED.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|d| d.dw_id == dw_id)
+            .and_then(|d| d.window.clone())
+    });
+    if let Some(win) = win {
+        if win.is_closed() == 0 {
+            win.close();
+        }
+        return;
+    }
+    DETACHED.with(|cell| {
+        if let Some(d) = cell.borrow().iter().find(|d| d.dw_id == dw_id) {
+            if let Some(b) = d.view.browser() {
+                if let Some(h) = b.host() {
+                    h.close_browser(1);
+                }
+            }
+        }
+    });
+}
+
+wrap_button_delegate! {
+    struct RmbDwCloseTab {
+        dw_id: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 24, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            dbg_ui!("[rmb-dw] close tab dw={}", self.dw_id);
+            close_detached_window(self.dw_id);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbDwTabFocus {
+        dw_id: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 160, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            DETACHED.with(|cell| {
+                if let Some(d) = cell.borrow().iter().find(|d| d.dw_id == self.dw_id) {
+                    View::from(&d.view).request_focus();
+                }
+            });
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbDwTabIcon {
+        dw_id: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 20, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            DETACHED.with(|cell| {
+                if let Some(d) = cell.borrow().iter().find(|d| d.dw_id == self.dw_id) {
+                    View::from(&d.view).request_focus();
+                }
+            });
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbDwBack {
+        dw_id: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 28, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            if let Some(browser) = detached_browser(self.dw_id) {
+                if browser.can_go_back() != 0 {
+                    browser.go_back();
+                }
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbDwForward {
+        dw_id: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 28, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            if let Some(browser) = detached_browser(self.dw_id) {
+                if browser.can_go_forward() != 0 {
+                    browser.go_forward();
+                }
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbDwReload {
+        dw_id: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 28, height: 32 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            if let Some(browser) = detached_browser(self.dw_id) {
+                browser.reload();
+            }
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct RmbDwAddress {
+        dw_id: u64,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 600, height: 32 }
+        }
+    }
+    impl TextfieldDelegate {
+        fn on_key_event(
+            &self,
+            textfield: Option<&mut Textfield>,
+            event: Option<&KeyEvent>,
+        ) -> i32 {
+            let (Some(tf), Some(ev)) = (textfield, event) else {
+                return 0;
+            };
+            if ev.type_ != KeyEventType::KEYDOWN && ev.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            match ev.windows_key_code {
+                13 => {
+                    let text = CefString::from(&tf.text()).to_string();
+                    let target = normalize_address(&text);
+                    rmb_log!("[rmb-nav] dw={} input={text:?} target={target:?}", self.dw_id);
+                    if !target.is_empty() {
+                        if let Some(browser) = detached_browser(self.dw_id) {
+                            if let Some(frame) = browser.main_frame() {
+                                frame.load_url(Some(&CefString::from(target.as_str())));
+                            }
+                        }
+                    }
+                    1
+                }
+                27 => {
+                    if let Some(browser) = detached_browser(self.dw_id) {
+                        if let Some(frame) = browser.main_frame() {
+                            let current = CefString::from(&frame.url()).to_string();
+                            tf.set_text(Some(&CefString::from(visible_url(&current))));
+                        }
+                    }
+                    1
+                }
+                _ => 0,
+            }
+        }
+    }
+}
+
+/// Chrome handles of a detached window (kept alive by `DETACHED`).
+struct DetachedChrome {
+    root: Panel,
+    content: Panel,
+    tab_panel: Panel,
+    tab_icon: LabelButton,
+    tab_title: LabelButton,
+    tab_close: LabelButton,
+    back: LabelButton,
+    forward: LabelButton,
+    reload: LabelButton,
+    address: Textfield,
+}
+
+/// Build the page chrome of a detached window: [tab strip][toolbar][content].
+fn build_detached_chrome(dw_id: u64, title: &str, url: &str) -> Option<DetachedChrome> {
+    let c = ui_theme::colors();
+    let short = tab_label(title, false);
+
+    let mut ti_delegate = RmbDwTabIcon::new(dw_id);
+    let tab_icon = label_button_create(Some(&mut ti_delegate), Some(&CefString::from("")))?;
+    tab_icon.set_background_color(c.tab_active);
+    tab_icon.set_tooltip_text(Some(&CefString::from(title)));
+    favicon::set_icon_image(&tab_icon, None);
+
+    let mut tt_delegate = RmbDwTabFocus::new(dw_id);
+    let tab_title =
+        label_button_create(Some(&mut tt_delegate), Some(&CefString::from(short.as_str())))?;
+    tab_title.set_background_color(c.tab_active);
+    tab_title.set_tooltip_text(Some(&CefString::from(title)));
+    for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        tab_title.set_text_color(state, c.text_active);
+    }
+
+    let mut tc_delegate = RmbDwCloseTab::new(dw_id);
+    let tab_close = label_button_create(Some(&mut tc_delegate), Some(&CefString::from("")))?;
+    tab_close.set_background_color(c.tab_active);
+    tab_close.set_tooltip_text(Some(&CefString::from("关闭标签页")));
+    set_icon_states(&tab_close, 0xE8BB, ICON_DARK, ICON_RED, ICON_RED, 14);
+
+    let tab_panel = panel_create(None)?;
+    tab_panel.set_background_color(c.tab_active);
+    tab_panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_horizontal_spacing: 6,
+        inside_border_vertical_spacing: 3,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut v = View::from(&tab_icon);
+    tab_panel.add_child_view(Some(&mut v));
+    let mut v = View::from(&tab_title);
+    tab_panel.add_child_view(Some(&mut v));
+    let mut v = View::from(&tab_close);
+    tab_panel.add_child_view(Some(&mut v));
+
+    let strip = panel_create(None)?;
+    strip.set_background_color(c.tab_bar);
+    strip.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_insets: Insets { top: 3, left: 6, bottom: 3, right: 6 },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut tp = View::from(&tab_panel);
+    strip.add_child_view(Some(&mut tp));
+
+    let mut bd = RmbDwBack::new(dw_id);
+    let back = label_button_create(Some(&mut bd), Some(&CefString::from("")))?;
+    back.set_background_color(c.toolbar);
+    back.set_tooltip_text(Some(&CefString::from("后退")));
+    set_icon_states(&back, 0xE72B, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+
+    let mut fd = RmbDwForward::new(dw_id);
+    let forward = label_button_create(Some(&mut fd), Some(&CefString::from("")))?;
+    forward.set_background_color(c.toolbar);
+    forward.set_tooltip_text(Some(&CefString::from("前进")));
+    set_icon_states(&forward, 0xE72A, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+
+    let mut rd = RmbDwReload::new(dw_id);
+    let reload = label_button_create(Some(&mut rd), Some(&CefString::from("")))?;
+    reload.set_background_color(c.toolbar);
+    reload.set_tooltip_text(Some(&CefString::from("刷新")));
+    set_icon_states(&reload, 0xE72C, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+
+    let mut ad = RmbDwAddress::new(dw_id);
+    let address = textfield_create(Some(&mut ad))?;
+    address.set_placeholder_text(Some(&CefString::from("搜索或输入网址")));
+    address.set_background_color(c.address_bg);
+    if !visible_url(url).is_empty() {
+        address.set_text(Some(&CefString::from(visible_url(url))));
+    }
+
+    let toolbar = panel_create(None)?;
+    toolbar.set_background_color(c.toolbar);
+    let toolbar_layout = toolbar.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_insets: Insets { top: 2, left: 6, bottom: 2, right: 6 },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    for btn in [&back, &forward, &reload] {
+        let mut v = View::from(btn);
+        toolbar.add_child_view(Some(&mut v));
+    }
+    let mut av = View::from(&address);
+    toolbar.add_child_view(Some(&mut av));
+    toolbar_layout.set_flex_for_view(Some(&mut av), 1);
+
+    let content = panel_create(None)?;
+    content.set_background_color(c.bg);
+    content.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 1,
+        ..Default::default()
+    }))?;
+
+    let root = panel_create(None)?;
+    root.set_background_color(c.tab_bar);
+    let root_layout = root.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        default_flex: 0,
+        ..Default::default()
+    }))?;
+    let mut sv = View::from(&strip);
+    root.add_child_view(Some(&mut sv));
+    let mut tv = View::from(&toolbar);
+    root.add_child_view(Some(&mut tv));
+    let mut cv = View::from(&content);
+    root.add_child_view(Some(&mut cv));
+    root_layout.set_flex_for_view(Some(&mut cv), 1);
+
+    Some(DetachedChrome {
+        root,
+        content,
+        tab_panel,
+        tab_icon,
+        tab_title,
+        tab_close,
+        back,
+        forward,
+        reload,
+        address,
+    })
+}
+
+/// Title change for a torn-off window (returns true when the browser belongs to one).
+fn detached_update_title(browser_id: i32, title: &str) -> bool {
+    let mut found = false;
+    DETACHED.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        for d in borrow.iter_mut() {
+            if d.browser_id != browser_id {
+                continue;
+            }
+            found = true;
+            let t = title.trim();
+            let full = if t.is_empty() {
+                title_from_url(&d.url)
+            } else {
+                t.to_string()
+            };
+            d.title = full.clone();
+            let short = tab_label(&full, false);
+            d.tab_title.set_text(Some(&CefString::from(short.as_str())));
+            d.tab_title.set_tooltip_text(Some(&CefString::from(full.as_str())));
+            d.tab_icon.set_tooltip_text(Some(&CefString::from(full.as_str())));
+            if let Some(w) = d.window.as_ref() {
+                let caption = if full.is_empty() {
+                    "RMBrowser".to_string()
+                } else {
+                    format!("{full} - RMBrowser")
+                };
+                w.set_title(Some(&CefString::from(caption.as_str())));
+            }
+        }
+    });
+    found
+}
+
+/// URL change for a torn-off window: sync the address bar + tab favicon.
+fn detached_update_address(browser_id: i32, url: &str) -> bool {
+    let mut found = false;
+    DETACHED.with(|cell| {
+        let borrow = cell.borrow();
+        for d in borrow.iter() {
+            if d.browser_id != browser_id {
+                continue;
+            }
+            found = true;
+            d.address.set_text(Some(&CefString::from(visible_url(url))));
+            match favicon::bytes_for_url(&d.profile_dir, url) {
+                Some(bytes) => favicon::set_icon_image(&d.tab_icon, Some(&bytes)),
+                None => favicon::set_icon_image(&d.tab_icon, None),
+            }
+        }
+    });
+    found
 }
 
 /// Tear a tab out of the active window: its live BrowserView moves into a new top-level window
@@ -8597,13 +9482,13 @@ fn detach_tab_now(tab_id: u64, cursor_px: i32, cursor_py: i32) {
     }
     let view = tab.browser_view.clone();
     let browser_id = view.browser().map(|b| b.identifier()).unwrap_or(-1);
-    let mut wd = RmbWindowDelegate::new(
-        RefCell::new(Some(view.clone())),
-        RefCell::new(None),
-        ShowState::NORMAL,
-    );
-    let Some(win) = window_create_top_level(Some(&mut wd)) else {
-        dbg_ui!("[rmb-tabdrag] tear-off window creation failed; closing moved tab browser");
+    let dw_id = NEXT_DW_ID.with(|c| {
+        let v = c.get();
+        c.set(v + 1);
+        v
+    });
+    let Some(chrome) = build_detached_chrome(dw_id, &tab.title, &tab.url) else {
+        dbg_ui!("[rmb-tabdrag] tear-off chrome build failed; closing moved tab browser");
         if let Some(b) = view.browser() {
             if let Some(h) = b.host() {
                 h.close_browser(1);
@@ -8611,8 +9496,59 @@ fn detach_tab_now(tab_id: u64, cursor_px: i32, cursor_py: i32) {
         }
         return;
     };
-    if !tab.title.is_empty() {
-        win.set_title(Some(&CefString::from(tab.title.as_str())));
+    {
+        let mut bv = View::from(&view);
+        chrome.content.add_child_view(Some(&mut bv));
+    }
+    let profile_dir = UI.with(|c| c.borrow().as_ref().map(|u| u.profile_dir.clone()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    DETACHED.with(|cell| {
+        cell.borrow_mut().push(DetachedWindow {
+            dw_id,
+            browser_id,
+            window: None,
+            view: view.clone(),
+            tab_panel: chrome.tab_panel.clone(),
+            tab_icon: chrome.tab_icon.clone(),
+            tab_title: chrome.tab_title.clone(),
+            tab_close: chrome.tab_close.clone(),
+            address: chrome.address.clone(),
+            back: chrome.back.clone(),
+            forward: chrome.forward.clone(),
+            reload: chrome.reload.clone(),
+            title: tab.title.clone(),
+            url: tab.url.clone(),
+            profile_dir,
+        });
+    });
+    let mut wd = RmbWindowDelegate::new(
+        RefCell::new(Some(view.clone())),
+        RefCell::new(None),
+        RefCell::new(Some(chrome.root)),
+        ShowState::NORMAL,
+    );
+    let Some(win) = window_create_top_level(Some(&mut wd)) else {
+        dbg_ui!("[rmb-tabdrag] tear-off window creation failed; closing moved tab browser");
+        DETACHED.with(|c| c.borrow_mut().retain(|d| d.dw_id != dw_id));
+        if let Some(b) = view.browser() {
+            if let Some(h) = b.host() {
+                h.close_browser(1);
+            }
+        }
+        return;
+    };
+    DETACHED.with(|cell| {
+        if let Some(d) = cell.borrow_mut().iter_mut().find(|d| d.dw_id == dw_id) {
+            d.window = Some(win.clone());
+        }
+    });
+    {
+        let caption = if tab.title.trim().is_empty() {
+            "RMBrowser".to_string()
+        } else {
+            format!("{} - RMBrowser", tab.title.trim())
+        };
+        win.set_title(Some(&CefString::from(caption.as_str())));
     }
     #[cfg(windows)]
     {
@@ -10057,7 +10993,10 @@ fn handle_title_change(browser: &mut Browser, title: &str) -> bool {
         window.set_title(Some(&CefString::from(full.as_str())));
         return true;
     }
-    // Not a tab of the main window: may be an extra window opened with Ctrl+N.
+    // Not a tab of the main window: a torn-off (detached) window first, then Ctrl+N popups.
+    if detached_update_title(browser_id, title) {
+        return true;
+    }
     EXTRA_WINDOWS.with(|cell| {
         for ew in cell.borrow().iter() {
             if ew.browser_id == browser_id {
@@ -10137,6 +11076,8 @@ fn handle_address_change(browser: &mut Browser, url: &str) {
             return;
         };
         let Some((si, ti)) = ui.locate(browser_id, browser_view.as_ref()) else {
+            // Not a tab of the main window: a torn-off (detached) window may own this browser.
+            detached_update_address(browser_id, url);
             return;
         };
         let profile_dir = ui.profile_dir.clone();
@@ -11869,6 +12810,9 @@ wrap_window_delegate! {
         browser_view: RefCell<Option<BrowserView>>,
         // Root container (tab bar + toolbar + content) for the main window; None for popup windows.
         root: RefCell<Option<Panel>>,
+        // Chrome container of a torn-off (detached) tab window: not the main window, but the
+        // BrowserView lives inside this root instead of being the window's only child.
+        detached_root: RefCell<Option<Panel>>,
         initial_show_state: ShowState,
     }
 
@@ -11907,6 +12851,7 @@ wrap_window_delegate! {
                 }
                 drop(root);
                 init_control_ui(window);
+                schedule_tab_widths();
                 // Keyboard shortcuts (main window only).
                 window.set_accelerator(CMD_NEW_TAB, 0x54, 0, 1, 0, 1); // Ctrl+T
                 window.set_accelerator(CMD_CLOSE_TAB, 0x57, 0, 1, 0, 1); // Ctrl+W
@@ -11920,6 +12865,10 @@ wrap_window_delegate! {
                 for digit in 1..=9i32 {
                     window.set_accelerator(CMD_SPACE_BASE + digit, 0x31 + (digit - 1), 0, 1, 0, 1);
                 }
+            } else if let Some(detached) = self.detached_root.borrow().as_ref() {
+                // Torn-off tab window: our own tab strip + toolbar + content, native OS frame.
+                let mut view = View::from(detached);
+                window.add_child_view(Some(&mut view));
             } else {
                 // Popup window: plain browser view.
                 let browser_view = self.browser_view.borrow();
@@ -12011,6 +12960,7 @@ wrap_window_delegate! {
                         }
                     }
                 });
+                DETACHED.with(|cell| cell.borrow_mut().clear());
                 UI.with(|ui| {
                     ui.borrow_mut().take();
                 });
@@ -12245,6 +13195,7 @@ wrap_browser_view_delegate! {
             let mut window_delegate = RmbWindowDelegate::new(
                 RefCell::new(Some(popup)),
                 RefCell::new(None),
+                RefCell::new(None),
                 ShowState::NORMAL,
             );
             window_create_top_level(Some(&mut window_delegate));
@@ -12261,6 +13212,7 @@ wrap_browser_view_delegate! {
             };
             let browser_id = browser.identifier();
             EXTRA_WINDOWS.with(|cell| cell.borrow_mut().retain(|w| w.browser_id != browser_id));
+            DETACHED.with(|cell| cell.borrow_mut().retain(|d| d.browser_id != browser_id));
             let bv = browser_view.cloned();
             // Only tabs registered in the main window are cleaned up here; popups are ignored.
             let removed = remove_tab_by_browser(browser_id, bv.as_ref());
@@ -13616,21 +14568,12 @@ wrap_browser_process_handler! {
             }
 
             // --- tab bar ---
-            let tab_bar = panel_create(None).expect("create tab bar panel");
+            // The tab bar is laid out by hand (`layout_tab_bar`): explicit child bounds let
+            // tabs glide to their new slot while dragging instead of snapping. The delegate
+            // only supplies the strip's fixed height (3 + 32px pill + 3 = 38px).
+            let mut tab_bar_delegate = RmbTabBarPanel::new();
+            let tab_bar = panel_create(Some(&mut tab_bar_delegate)).expect("create tab bar panel");
             tab_bar.set_background_color(ui_theme::colors().tab_bar);
-            let tab_bar_layout = tab_bar
-                .set_to_box_layout(Some(&BoxLayoutSettings {
-                    horizontal: 1,
-                    between_child_spacing: 2,
-                    // CEF 158 overwrites *_spacing with inside_border_insets (default 0):
-                    // 3 + 32px pill + 3 = 38px, so the active pill is centred with 3px
-                    // white above and below instead of touching the window edge.
-                    inside_border_insets: Insets { top: 3, left: 0, bottom: 3, right: 0 },
-                    cross_axis_alignment: AxisAlignment::CENTER,
-                    default_flex: 0,
-                    ..Default::default()
-                }))
-                .expect("tab bar box layout");
             let mut new_tab_delegate = RmbNewTabButton::new();
             let new_tab_button = label_button_create(
                 Some(&mut new_tab_delegate),
@@ -13786,7 +14729,6 @@ wrap_browser_process_handler! {
                     overview_spacer: overview_spacer.clone(),
                     panel_open: false,
                     tab_bar: tab_bar.clone(),
-                    tab_bar_layout,
                     content: content.clone(),
                     content_layout,
                     address: address.clone(),
@@ -13854,6 +14796,7 @@ wrap_browser_process_handler! {
             let mut window_delegate = RmbWindowDelegate::new(
                 RefCell::new(None),
                 RefCell::new(Some(root)),
+                RefCell::new(None),
                 if hidden_launch() { ShowState::HIDDEN } else { ShowState::NORMAL },
             );
             window_create_top_level(Some(&mut window_delegate));
