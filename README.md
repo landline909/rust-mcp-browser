@@ -341,6 +341,22 @@ python tests/smoke.py [target/debug/rust-mcp-browser.exe]
 RMB_CDP_PORT=9222 python tests/smoke.py target/release/rust-mcp-browser.exe
 ```
 
+### Agent 窗口与冷启动回归（0.7.28 起，需 Windows 桌面）
+
+```bash
+# 独立 Agent 窗口 + 底栏四态（自起隔离壳：临时 profile，CDP 9347 / control 9348；
+# 会真实移动鼠标点击底栏按钮并落图 tests/out/agent-lifecycle-*.png）
+python tests/agent_window_lifecycle.py [path-to-rust-mcp-browser.exe] [path-to-rmb-shell.exe] [--no-shots]
+
+# 冷启动：无壳时 MCP 首个调用自动拉起可见壳（临时 profile + RMB_CDP_PROBE_PORTS=9，
+# 不附着也不触碰用户正在用的 9222/9223 实例）
+python tests/mcp_cold_start.py [path-to-rust-mcp-browser.exe] [path-to-rmb-shell.exe] [--out DIR]
+```
+
+- `agent_window_lifecycle.py`：`browser_task start` → `browser_open tests/fixture.html` → 快照 → 真实点击底栏「接管」（AI 调用被拒 `user_takeover`）→「交还给 Agent」→「终止任务」（`task_stopped`）→「恢复 AI」→ `browser_task end` → Agent 窗口消失、`/control/state` `space:0 taskActive:false`、主窗口仍 Space 1 / 地址栏不变、用户页仍在。成功输出 `AGENT WINDOW LIFECYCLE OK`。
+- `mcp_cold_start.py`：断言 `initialize` 的 `serverInfo.name == "RMBrowser"`、从 MCP stderr 日志解析冷启动拉起的壳 pid / CDP / control 端口、可见主窗口与 Agent 窗口出现、本地 fixture 打开并快照、`end` 后 Agent 窗口消失但壳仍在主窗口 Space 1 存活。成功输出 `COLD START OK (launch …s, shell pid …, cdp …, control …)`。
+- 两个脚本共用 `tests/agent_harness.py`（stdio JSON-RPC 客户端、`/control` HTTP、Win32 找窗 / 截图 / 真实点击）。2026-12-28 对 0.7.28 安装版实跑通过（lifecycle 全流程、cold start 1.5 s）。
+
 ## 已知限制
 
 - 下载仅支持普通 HTTP(S) 文件；`browser_downloads wait` 以文件系统轮询判定完成（大小稳定 250ms 且非临时后缀），不跟踪进度百分比。
