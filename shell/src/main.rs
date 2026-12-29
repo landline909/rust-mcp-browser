@@ -40,6 +40,10 @@ mod perms;
 mod platform;
 #[cfg(not(windows))]
 mod platform_linux;
+#[cfg(not(windows))]
+mod bubble_linux;
+#[cfg(not(windows))]
+mod x11_linux;
 mod session;
 mod settings;
 mod shield;
@@ -772,11 +776,28 @@ struct DragState {
     wy: i32,
 }
 
-#[cfg(windows)]
+/// Linux: cursor anchor and window origin in CEF screen coordinates (DIP), plus the window
+/// size to keep. `sent` remembers the last position handed to `Window::set_bounds` so idle
+/// poll ticks do not re-apply it.
+#[cfg(not(windows))]
+#[derive(Clone, Copy)]
+struct DragState {
+    cx: i32,
+    cy: i32,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    wh: i32,
+    sent: (i32, i32),
+}
+
 thread_local! {
     /// Active title-strip drag: while the button is held, each poll tick moves the window by
     /// the cursor delta from this anchor.
     static WINDOW_DRAG: Cell<Option<DragState>> = const { Cell::new(None) };
+    /// Linux: ticks left before a restored (was maximized) window is anchored for dragging.
+    #[cfg(not(windows))]
+    static PENDING_DRAG_START: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Start following the cursor ourselves. Handing the drag to the OS via
@@ -807,6 +828,32 @@ fn begin_window_drag() {
     }
 }
 
+/// Linux: anchor the drag at the current cursor and window bounds. The cursor is physical
+/// px (XQueryPointer) mapped to CEF screen DIP like every other hit test; `Window::bounds()`
+/// and `Window::set_bounds()` share that space.
+#[cfg(not(windows))]
+fn begin_window_drag() {
+    let Some(win) = MAIN_WINDOW.with(|c| c.borrow().clone()) else { return };
+    let Some((px, py)) = cursor_pos() else { return };
+    let (cx, cy) = physical_screen_to_cef(px, py);
+    let rb = win.bounds();
+    if rb.width <= 0 || rb.height <= 0 {
+        return;
+    }
+    WINDOW_DRAG.with(|c| {
+        c.set(Some(DragState {
+            cx,
+            cy,
+            wx: rb.x,
+            wy: rb.y,
+            ww: rb.width,
+            wh: rb.height,
+            sent: (rb.x, rb.y),
+        }))
+    });
+    dbg_ui!("[rmb-drag] begin at ({},{}) size {}x{}", rb.x, rb.y, rb.width, rb.height);
+}
+
 /// One poll tick while the button is held: move the window by the cursor delta.
 #[cfg(windows)]
 fn drive_window_drag() {
@@ -829,6 +876,33 @@ fn drive_window_drag() {
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
+}
+
+/// Linux: one poll tick while the button is held: move the window by the cursor delta with
+/// `Window::set_bounds` (CEF Views keeps its own layout in sync, unlike a raw XMoveWindow).
+#[cfg(not(windows))]
+fn drive_window_drag() {
+    let Some(d) = WINDOW_DRAG.with(|c| c.get()) else { return };
+    let Some((px, py)) = cursor_pos() else { return };
+    let (cx, cy) = physical_screen_to_cef(px, py);
+    let nx = d.wx + (cx - d.cx);
+    let ny = d.wy + (cy - d.cy);
+    if (nx, ny) == d.sent {
+        return;
+    }
+    let Some(win) = MAIN_WINDOW.with(|c| c.borrow().clone()) else { return };
+    win.set_bounds(Some(&Rect {
+        x: nx,
+        y: ny,
+        width: d.ww,
+        height: d.wh,
+    }));
+    WINDOW_DRAG.with(|c| {
+        if let Some(mut cur) = c.get() {
+            cur.sent = (nx, ny);
+            c.set(Some(cur));
+        }
+    });
 }
 
 /// A press on the strip of a maximized window only becomes a drag after the pointer moves a
@@ -867,6 +941,15 @@ fn restore_and_drag() {
         }
         begin_window_drag();
     }
+}
+
+/// Linux: restore first and anchor the drag a few poll ticks later once CEF has applied the
+/// restored bounds (`PENDING_DRAG_START` in `RmbHoverTask::execute`).
+#[cfg(not(windows))]
+fn restore_and_drag() {
+    let Some(win) = MAIN_WINDOW.with(|c| c.borrow().clone()) else { return };
+    win.restore();
+    PENDING_DRAG_START.with(|c| c.set(4));
 }
 
 /// Hide the main window for an AI quiet launch: no taskbar button (WS_EX_TOOLWINDOW) and no
@@ -1175,11 +1258,33 @@ fn toggle_maximize_restore() {
             dbg_ui!("[rmb-drag] toggle zoomed={}", zoomed as i32);
             ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
         }
-    }    refresh_max_button();
+    }
+    // Linux: CEF Views window maximize/restore map to _NET_WM_STATE / ConfigureNotify.
+    #[cfg(not(windows))]
+    if let Some(win) = MAIN_WINDOW.with(|c| c.borrow().clone()) {
+        let zoomed = win.is_maximized() != 0;
+        dbg_ui!("[rmb-drag] toggle zoomed={}", zoomed as i32);
+        if zoomed {
+            win.restore();
+        } else {
+            win.maximize();
+        }
+    }
+    refresh_max_button();
+}
+
+/// True when the main window is currently maximized (zoom state).
+#[cfg(windows)]
+fn main_window_is_maximized() -> bool {
+    main_window_hwnd().map(|h| unsafe { IsZoomed(h) != 0 }).unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn main_window_is_maximized() -> bool {
+    MAIN_WINDOW.with(|c| c.borrow().as_ref().map(|w| w.is_maximized() != 0).unwrap_or(false))
 }
 
 /// A press on the tab-bar drag strip: double-click toggles maximize, single press drags.
-#[cfg(windows)]
 fn handle_drag_strip_press(x: i32, y: i32) {
     let dbl = LAST_DRAG_PRESS.with(|c| {
         if let Some((t, px, py)) = c.get() {
@@ -1193,13 +1298,12 @@ fn handle_drag_strip_press(x: i32, y: i32) {
     if dbl {
         LAST_DRAG_PRESS.with(|c| c.set(None));
         PENDING_RESTORE_DRAG.with(|c| c.set(None));
-        #[cfg(windows)]
         WINDOW_DRAG.with(|c| c.set(None));
         toggle_maximize_restore();
         return;
     }
     LAST_DRAG_PRESS.with(|c| c.set(Some((Instant::now(), x, y))));
-    let zoomed = main_window_hwnd().map(|h| unsafe { IsZoomed(h) != 0 }).unwrap_or(false);
+    let zoomed = main_window_is_maximized();
     if zoomed {
         // Wait for movement: a plain click (or the first half of a double-click) must not
         // restore the window; see the pending check in RmbHoverTask::execute.
@@ -1603,28 +1707,82 @@ fn physical_screen_to_cef(px: i32, py: i32) -> (i32, i32) {
     })
 }
 
+/// Linux: same live mapping as the Win32 path, with the X11 top-level window's root origin
+/// and pixel size standing in for `ClientToScreen`/`GetClientRect` (on Xvfb at 1x both sides
+/// are identical, so this reduces to the identity; it keeps hit tests aligned if the CEF
+/// layout scale ever differs from the X pixel size).
 #[cfg(not(windows))]
 fn physical_screen_to_cef(px: i32, py: i32) -> (i32, i32) {
-    let scale = pill::dpi_scale();
-    ((px as f32 / scale).round() as i32, (py as f32 / scale).round() as i32)
+    let mapped = UI.with(|cell| {
+        let borrow = cell.borrow();
+        let ui = borrow.as_ref()?;
+        let hwnd = MAIN_WINDOW_HWND.load(Ordering::Relaxed);
+        if hwnd == 0 {
+            return None;
+        }
+        let (ox, oy, ow, _oh) = x11_linux::window_geometry(hwnd)?;
+        let tb = View::from(&ui.tab_bar).bounds_in_screen();
+        map_screen_point_to_cef((tb.x, tb.y), tb.width, (ox, oy), ow, px, py)
+    });
+    mapped.unwrap_or_else(|| {
+        let scale = pill::dpi_scale();
+        ((px as f32 / scale).round() as i32, (py as f32 / scale).round() as i32)
+    })
 }
 
-/// Cursor position in CEF screen coordinates (matches CEF View::bounds_in_screen()).
+/// Raw cursor position in physical screen pixels (`GetCursorPos` / XQueryPointer root px).
 #[cfg(windows)]
-fn cursor_dip() -> (i32, i32) {
+fn cursor_pos() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
     unsafe {
         if GetCursorPos(&mut pt) != 0 {
-            return physical_screen_to_cef(pt.x, pt.y);
+            return Some((pt.x, pt.y));
         }
     }
-    (-100_000, -100_000)
+    None
 }
 
-/// Linux skeleton: no X11 cursor query yet (the hover poller that uses this is Windows-only).
 #[cfg(not(windows))]
+fn cursor_pos() -> Option<(i32, i32)> {
+    x11_linux::cursor_pos()
+}
+
+/// Whether the primary mouse button is held right now (`GetAsyncKeyState(VK_LBUTTON)` /
+/// XQueryPointer's `Button1Mask`).
+#[cfg(windows)]
+fn left_button_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+fn left_button_down() -> bool {
+    x11_linux::button_down()
+}
+
+/// Native id of the foreground window: HWND on Windows, X11 window id on Linux. When X has
+/// no focus owner at all (bare Xvfb without a window manager reports None/PointerRoot) the
+/// main window is reported so hover feedback still works there.
+#[cfg(windows)]
+fn foreground_window_id() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+#[cfg(not(windows))]
+fn foreground_window_id() -> isize {
+    let fg = x11_linux::foreground_window();
+    if fg == 0 {
+        MAIN_WINDOW_HWND.load(Ordering::Relaxed)
+    } else {
+        fg
+    }
+}
+
+/// Cursor position in CEF screen coordinates (matches CEF View::bounds_in_screen()).
 fn cursor_dip() -> (i32, i32) {
-    (-100_000, -100_000)
+    match cursor_pos() {
+        Some((px, py)) => physical_screen_to_cef(px, py),
+        None => (-100_000, -100_000),
+    }
 }
 
 wrap_task! {
@@ -1670,7 +1828,6 @@ wrap_task! {
                     });
                     if single {
                         // Nothing to reorder with one tab: dragging its chip moves the window.
-                        #[cfg(windows)]
                         handle_drag_strip_press(x, y);
                     } else {
                         dbg_ui!("[rmb-tabdrag] press tab={tab_id} at ({x},{y})");
@@ -1686,7 +1843,6 @@ wrap_task! {
                         });
                     }
                 } else if drag_strip_contains(x, y) {
-                    #[cfg(windows)]
                     handle_drag_strip_press(x, y);
                 }
             }
@@ -1710,8 +1866,9 @@ wrap_task! {
                     }
                 }
                 PENDING_RESTORE_DRAG.with(|c| c.set(None));
-                #[cfg(windows)]
                 WINDOW_DRAG.with(|c| c.set(None));
+                #[cfg(not(windows))]
+                PENDING_DRAG_START.with(|c| c.set(0));
             } else if let Some(mut st) = TAB_DRAG.with(|c| c.get()) {
                 if !st.active && ((x - st.start_x).abs() >= 4 || (y - st.start_y).abs() >= 4) {
                     st.active = true;
@@ -1742,11 +1899,21 @@ wrap_task! {
             } else if let Some((px, py)) = PENDING_RESTORE_DRAG.with(|c| c.get()) {
                 if (px - x).abs() >= 4 || (py - y).abs() >= 4 {
                     PENDING_RESTORE_DRAG.with(|c| c.set(None));
-                    #[cfg(windows)]
                     restore_and_drag();
                 }
             } else {
-                #[cfg(windows)]
+                // Linux: a restored (was maximized) window needs a few ticks before CEF's
+                // restored bounds are readable, then the drag anchors on those bounds.
+                #[cfg(not(windows))]
+                {
+                    let n = PENDING_DRAG_START.with(|c| c.get());
+                    if n > 0 {
+                        PENDING_DRAG_START.with(|c| c.set(n - 1));
+                        if n == 1 {
+                            begin_window_drag();
+                        }
+                    }
+                }
                 drive_window_drag();
             }
             apply_hover(x, y, pressed, self.force != 0);
@@ -1768,13 +1935,6 @@ wrap_task! {
 /// only when something changes. `force` is set when the window (re)gains foreground so every
 /// chip's normal colour is repainted even if CEF reset backgrounds on a theme change.
 fn start_hover_poller() {
-    #[cfg(not(windows))]
-    {
-        // Linux skeleton: cursor / foreground polling needs an X11 implementation; the
-        // control server, CDP and CEF Views window work without it.
-        let _ = 0;
-    }
-    #[cfg(windows)]
     std::thread::spawn(move || {
         let mut last: Option<(i32, i32, i32, bool, bool, bool)> = None;
         let mut was_fg = false;
@@ -1784,20 +1944,17 @@ fn start_hover_poller() {
                 (0, -100_000, -100_000, false, false, false);
             let hwnd = MAIN_WINDOW_HWND.load(Ordering::Relaxed);
             if hwnd != 0 {
-                unsafe {
-                    let fg = GetForegroundWindow() as isize;
-                    let main_fg = fg == hwnd;
-                    let fg_match = main_fg || ui_kit::is_dialog_window(fg);
-                    let force = fg_match && !was_fg;
-                    was_fg = fg_match;
-                    if fg_match {
-                        let mut pt = POINT::default();
-                        if GetCursorPos(&mut pt) != 0 {
-                            // Physical pixels: RmbHoverTask::execute maps them into CEF's
-                            // logical screen space on the UI thread against the live layout.
-                            let pressed = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
-                            cur = (1, pt.x, pt.y, pressed, force, main_fg);
-                        }
+                let fg = foreground_window_id();
+                let main_fg = fg == hwnd;
+                let fg_match = main_fg || ui_kit::is_dialog_window(fg);
+                let force = fg_match && !was_fg;
+                was_fg = fg_match;
+                if fg_match {
+                    if let Some((px, py)) = cursor_pos() {
+                        // Physical pixels: RmbHoverTask::execute maps them into CEF's logical
+                        // screen space on the UI thread against the live layout.
+                        let pressed = left_button_down();
+                        cur = (1, px, py, pressed, force, main_fg);
                     }
                 }
             }
@@ -8181,7 +8338,7 @@ fn refresh_max_button() {
     #[cfg(windows)]
     let maximized = main_window_hwnd().map(|h| unsafe { IsZoomed(h) != 0 }).unwrap_or(false);
     #[cfg(not(windows))]
-    let maximized = false;
+    let maximized = main_window_is_maximized();
     UI.with(|cell| {
         if let Some(ui) = cell.borrow().as_ref() {
             let glyph = if maximized { 0xE923u32 } else { 0xE922u32 };
@@ -10498,6 +10655,17 @@ fn detach_tab_now(tab_id: u64, cursor_px: i32, cursor_py: i32) {
                 }
             }
         }
+    }
+    #[cfg(not(windows))]
+    {
+        // Drop the new window under the cursor so the detached tab appears where it was let go.
+        let w = 1040;
+        let h = 700;
+        let (sw, sh) = x11_linux::screen_size().unwrap_or((1280, 800));
+        let x = (cursor_px - w / 4).clamp(0, (sw - w).max(0));
+        let y = (cursor_py - 16).clamp(0, (sh - h).max(0));
+        win.set_bounds(Some(&Rect { x, y, width: w, height: h }));
+        dbg_ui!("[rmb-tabdrag] detach window at ({x},{y}) size {w}x{h}");
     }
     EXTRA_WINDOWS.with(|cell| {
         cell.borrow_mut().push(ExtraWindow {
