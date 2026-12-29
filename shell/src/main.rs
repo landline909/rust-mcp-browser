@@ -23,6 +23,7 @@ mod backup_ui;
 mod bookmarks;
 mod bubble;
 mod char_lock;
+mod dl_toast;
 mod downloads;
 mod favicon;
 mod headless;
@@ -570,6 +571,8 @@ struct UiHandles {
     zoom_toast: LabelButton,
     star_button: LabelButton,
     key_button: LabelButton,
+    /// 0.7.41: toolbar 下载内容 button — recoloured blue while downloading / unread done.
+    download_button: LabelButton,
     bookmarks_bar: Panel,
     bookmarks: Vec<bookmarks::Bookmark>,
     bookmarks_meta: bookmarks::Meta,
@@ -5022,6 +5025,8 @@ fn icon_png(glyph: u32, color: u32, size: u32) -> Option<&'static [u8]> {
         (0xE8D7, ICON_DARK, 16) => include_bytes!("icons/e8d7_1f1f1f_16.png"),
         (0xE896, ICON_GRAY, 16) => include_bytes!("icons/e896_5f6368_16.png"),
         (0xE896, ICON_DARK, 16) => include_bytes!("icons/e896_1f1f1f_16.png"),
+        (0xE896, ICON_BLUE, 16) => include_bytes!("icons/e896_1a73e8_16.png"),
+        (0xE896, ICON_BLUE_SOFT, 16) => include_bytes!("icons/e896_8ab4f8_16.png"),
         (0xE8A9, ICON_GRAY, 16) => include_bytes!("icons/e8a9_5f6368_16.png"),
         (0xE8A9, ICON_DARK, 16) => include_bytes!("icons/e8a9_1f1f1f_16.png"),
         (0xE8A9, ICON_BLUE, 16) => include_bytes!("icons/e8a9_1a73e8_16.png"),
@@ -14392,8 +14397,49 @@ wrap_task! {
                 }
                 View::from(&ui.download_bar).invalidate_layout();
             });
+            // 0.7.41: toolbar download button state + 360-style bottom-right toast.
+            match it.state.as_str() {
+                "downloading" | "paused" => {
+                    DL_BUSY.store(true, Ordering::Relaxed);
+                }
+                "done" => {
+                    DL_BUSY.store(false, Ordering::Relaxed);
+                    DL_UNREAD.store(true, Ordering::Relaxed);
+                }
+                _ => {
+                    DL_BUSY.store(false, Ordering::Relaxed);
+                }
+            }
+            update_download_button();
+            dl_toast::notify(&it);
         }
     }
+}
+
+/// 0.7.41: download button state — blue while a download is running, and blue again with an
+/// unread "new download" until the user opens the downloads window (`clear_download_unread`).
+static DL_BUSY: AtomicBool = AtomicBool::new(false);
+static DL_UNREAD: AtomicBool = AtomicBool::new(false);
+
+fn update_download_button() {
+    UI.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ui) = borrow.as_ref() else {
+            return;
+        };
+        if DL_BUSY.load(Ordering::Relaxed) || DL_UNREAD.load(Ordering::Relaxed) {
+            let color = if ui_theme::is_dark() { ICON_BLUE_SOFT } else { ICON_BLUE };
+            set_icon_states(&ui.download_button, 0xE896, color, color, color, 16);
+        } else {
+            set_icon_states(&ui.download_button, 0xE896, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+        }
+    });
+}
+
+/// Called when the downloads window opens: the finished downloads have been seen.
+pub(crate) fn clear_download_unread() {
+    DL_UNREAD.store(false, Ordering::Relaxed);
+    update_download_button();
 }
 
 /// Avoid silently overwriting an existing file in the download folder (Chrome/Edge
@@ -16036,6 +16082,7 @@ wrap_browser_process_handler! {
                     zoom_toast: zoom_toast.clone(),
                     star_button: star_button.clone(),
                     key_button: key_button.clone(),
+                    download_button: download_button.clone(),
                     bookmarks_bar: bookmarks_bar.clone(),
                     bookmarks: initial_bookmarks,
                     bookmarks_meta: initial_meta,

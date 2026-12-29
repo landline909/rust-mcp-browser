@@ -742,3 +742,38 @@ python tests/task_semantics.py \
   - 再点一次 → 生成 `模板 (1).xlsx`，原文件未被覆盖；
   - 真实点击 ✕ → 下载栏收起、页面恢复全高（截图确认）；
   - 日志 `[rmb-download] updated … state=done valid=1 in_progress=0 complete=1`（小文件完成回调约在数秒内到达）。
+
+## 18. 0.7.41：下载提示 360 风格（右下角气泡 + 下载按钮高亮）
+
+### 18.1 语义
+
+- 主窗口右下角新增浮动的「下载提示卡片」（`dl_toast.rs`，分层窗 `RmbDlToast`，owner 为主窗口，`WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`，不抢焦点、不进任务栏；主窗口最小化时随之隐藏）：
+  - 下载开始即弹出（0.7.40 的底部下载栏 `download_bar` 保持原样，作为持久状态条）；
+  - 下载中：左侧进度环 + 标题「正在下载」+ 文件名 + `45% · 1.2 MB / 2.4 MB` + 进度条；
+  - 完成：绿勾 + 「下载完成」+ 文件名 + `2.0 KB · 已保存到下载文件夹` + 主按钮「打开」+ 次按钮「打开文件夹」；
+  - 中断 / 取消：红叹号 + 「下载中断」/「已取消下载」+ 次按钮「查看下载」（打开下载窗口）；
+  - 自动收起：终态（完成/失败）10 秒后收起；鼠标悬停在卡片上时暂停计时（离开后约 1.4 秒收起）；点 ✕ 立即收起；
+  - 点「打开」→ `shell_open(path)`；「打开文件夹」→ `reveal_in_explorer(path)`；动作后收起卡片。
+- 更新顺序保护：气泡只接受当前下载或更新的下载记录（`notify` 里 `c.id < cur.id && visible` 直接忽略），CEF 对老下载的延迟 `done` 回调不会顶替屏幕上较新下载的卡片。
+- 工具栏下载按钮（`UiHandles.download_button`）：下载中或「有新下载未查看」时蓝色（`0xE896` 蓝版图标），打开下载窗口（`open_downloads_window` → `clear_download_unread`）后恢复灰色。
+- 与 0.7.40 底部下载栏的分工：气泡是即时提示（会消失），底部栏是持久状态（带 打开/文件夹/✕，可一直留到手动关闭）。
+
+### 18.2 变更文件（0.7.41）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/dl_toast.rs`（新） | `content_for(&Item)` + 单测；`notify`；Win32 分层窗（SDF 圆角/阴影/进度环/进度条/按钮/✕，GDI 文本，200ms 定时器处理悬停暂停与自动收起，点击命中测试） |
+| `shell/src/main.rs` | `mod dl_toast`；`RmbDownloadBarTask` 末尾更新 `DL_BUSY/DL_UNREAD` + `update_download_button()` + `dl_toast::notify(&it)`；`UiHandles.download_button` 字段；`clear_download_unread()`；`icon_png` 加 `(0xE896, ICON_BLUE/ICON_BLUE_SOFT, 16)` |
+| `shell/src/ui_windows.rs` | `open_downloads_window` 开头 `crate::clear_download_unread()` |
+| `shell/src/icons/e896_1a73e8_16.png`、`e896_8ab4f8_16.png`（新） | 蓝色下载图标（由 `e896_5f6368_16.png` 重新着色） |
+| 版本文件 | `Cargo.toml` / `shell/Cargo.toml` / `build-installer.sh` / `rmb-browser.nsi` / `shell/rmb.rc` / 两个 `Cargo.lock` → 0.7.41 |
+| 文档 | `README.md`、本文件 §18、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md`、`update.json` |
+
+### 18.3 验证（0.7.41）
+
+- shell 单测 **108 passed**（+1 `dl_toast::tests::content_maps_each_state`）；MCP 单测 **6 passed**。
+- `mcp_cold_start.py` / `task_semantics.py` / `task_space_isolation.py` / `smoke.py` 全过。
+- 隔离实例（临时 profile + 本地 HTTP 页 + `RMB_DOWNLOAD_DIR`）：
+  - 点击下载后 0.2s 内右下角出现气泡；下载中卡片截图（进度环 20%、`20% · 58.6 KB / 293.0 KB`、进度条）；完成后卡片截图（绿勾、`下载完成`、`11.8 KB · 已保存到下载文件夹`、`打开`/`打开文件夹`）；
+  - 真实点击「打开文件夹」→ Explorer 打开下载目录并收起卡片；真实点击 ✕ → 立即收起；
+  - 完成态无操作 10 秒后自动隐藏（验证 21s 时已不可见）；二次下载生成 `模板 (1).xlsx`；暗色主题渲染正常；日志无 `UpdateLayeredWindow failed`。

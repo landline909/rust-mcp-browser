@@ -1058,6 +1058,7 @@ wrap_window_delegate! {
 }
 
 pub fn open_downloads_window() {
+    crate::clear_download_unread();
     let existing = DOWNLOADS_UI.with(|cell| cell.borrow().as_ref().and_then(|u| u.window.clone()));
     if focus_existing(&existing) {
         downloads_refresh();
