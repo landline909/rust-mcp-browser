@@ -686,3 +686,27 @@ python tests/task_semantics.py \
 | 文档 | `README.md`、本文件 §15、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md` |
 
 - shell 单测 **105 passed**；MCP 单测 **6 passed**；`mcp_cold_start.py` → `COLD START OK`；`task_semantics.py` → `TASK SEMANTICS OK`；`task_space_isolation.py` → `TASK SPACE ISOLATION OK`；`smoke.py` → `SMOKE OK`。
+
+## 16. 0.7.39：AI 任务弹出开关（`/control/space?op=use` 开关）
+
+### 16.1 语义
+
+- 主窗口标签栏在「显示收藏栏」按钮和「▦ 空间」按钮之间新增「AI 任务弹出」开关（火花图标，`0xE8A7`）。
+- 设置项 `settings.json` → `agent_popout`（`bool`，默认 `true`；旧配置缺省为开，保持 0.7.37/0.7.38 行为）。
+- **开（按钮蓝色）**：`/control/space?op=use` 对 Agent 任务空间照旧 `switch_space_now` → `focus_agent_window`（恢复普通窗口样式 + ShowWindow + 置前）；点击开关切到开时，当前已隐藏的 Agent 任务窗也会立即弹出。
+- **关（按钮灰色）**：`/control/space?op=use` 对 `origin=="agent"` 的空间不再弹出，返回 `{"ok":true,"id":<id>,"silent":true}`，日志 `[rmb-space] op=use silent (agent_popout off)`；Agent 任务窗保持 0.7.37 的隐藏静默（不显示、不进任务栏、不抢焦点）。用户在空间总览 / 历史记录里手动点开该空间仍走 `switch_space_now`，不受此开关影响；普通（非 Agent）空间的 `op=use` 不受影响。
+
+### 16.2 变更文件（0.7.39）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/settings.rs` | 新增 `agent_popout: bool`（`#[serde(default = "default_true")]`，默认 `true`） |
+| `shell/src/main.rs` | `UiHandles` 加 `agent_popout_button/chip`；`RmbAgentPopoutButton` + `RmbToggleAgentPopoutTask` + `toggle_agent_popout()`；`update_agent_popout_button()`（蓝=开 / 灰=关 + tooltip）；`rebuild_tab_bar` 普通栏在 hide_bm 与 space 之间插入；`compute_tab_bar_geom` 子视图 `n+9 → n+10`、`drag_idx n+3 → n+4`；`RmbAiSpaceTask` 的 `use` 分支按 `origin=="agent" && !agent_popout` 静默返回；`icon_png` 加 `0xE8A7` 五套颜色（`icons/e8a7_*`，V4 精工 `ai` 图标） |
+| 版本文件 | `Cargo.toml` / `shell/Cargo.toml` / `build-installer.sh` / `rmb-browser.nsi` / `shell/rmb.rc` / 两个 `Cargo.lock` → 0.7.39 |
+| 文档 | `README.md`、本文件 §16、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md` |
+
+### 16.3 验证（0.7.39）
+
+- shell 单测 **105 passed**（`settings::tests::defaults_and_unknown_values` 补 `agent_popout` 默认 true）；MCP 单测 **6 passed**。
+- `mcp_cold_start.py` / `task_semantics.py` / `task_space_isolation.py` / `smoke.py` 全过（默认开，既有 `op=use` 路径不变）。
+- 隔离探针（临时，已删）：默认开 → 建任务空间（Agent 窗隐藏）→ `op=use` 返回 `{ok:true}` 且窗口可见；真实点击新按钮 → `settings.json` `agent_popout=false` → `op=use` 返回 `{ok:true, silent:true}`；再点 → `agent_popout=true` → `op=use` 恢复弹出。

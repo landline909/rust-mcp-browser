@@ -1,9 +1,9 @@
 {
-  "version": "0.7.38",
-  "url": "https://rmb.supay.tech/RMBrowser-Setup-0.7.38.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMBrowser-Setup-0.7.38.exe",
-  "sha256": "0eb80e4e1c62bfcabdeb0c112513a96121345206d3f2611b4973b8d5a365a570",
-  "size": 152917540,
+  "version": "0.7.39",
+  "url": "https://rmb.supay.tech/RMBrowser-Setup-0.7.39.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMBrowser-Setup-0.7.39.exe",
+  "sha256": "d81cd3126c54e83803cfd44d2be593941dc4502e4a137c6a6487d5806369f079",
+  "size": 152884687,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 自动清理旧空间备份：升级后启动时会自动清掉旧的 spaces.bak-* 空间迁移备份（只保留本次迁移刚生成的那份，下次启动自动清掉；每个可能几百 MB，本机实测释放 585 MB）。\n- 安装新版时清理旧版本留下的 exe 备份（如 rmb-shell.exe.0.7.31.bak，约 27 MB）。\n- 其余功能与 0.7.37 完全相同（AI 任务窗后台静默、browser_key 修复、全页截图、快照 ref 稳定等）。"
+  "notes": "更新内容：\n- 工具栏「显示收藏」和「空间」按钮之间新增「AI 任务弹出」开关（火花图标）：\n  · 开（蓝色）：Agent 调用 /control/space?op=use 会直接弹出任务窗；\n  · 关（灰色）：Agent 不能以弹出方式调用，任务全部在空间内静默（空间总览里手动点开仍可查看）。\n- 默认开（保持 0.7.37/0.7.38 行为）；开关状态会保存，重启后保留。\n- 其余功能同 0.7.38。"
 }

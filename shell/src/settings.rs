@@ -55,6 +55,11 @@ pub struct Settings {
     /// "light" (default) / "dark" / "auto"; unknown values normalise to "light" on load.
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 0.7.39: allow `/control/space?op=use` to pop the Agent task window out (toolbar toggle
+    /// between the bookmarks-bar button and the Space button). `true` = op=use shows/focuses
+    /// the Agent window; `false` = silent, op=use never shows it and tasks stay in their Space.
+    #[serde(default = "default_true")]
+    pub agent_popout: bool,
 }
 
 impl Default for Settings {
@@ -67,6 +72,7 @@ impl Default for Settings {
             bookmarks_bar: true,
             save_passwords: true,
             theme: default_theme(),
+            agent_popout: true,
         }
     }
 }
@@ -176,6 +182,7 @@ mod tests {
         assert_eq!(s.startup, "newtab");
         assert!(s.bookmarks_bar);
         assert!(s.save_passwords);
+        assert!(s.agent_popout);
         assert_eq!(s.theme, "light");
         let tmp = std::env::temp_dir().join(format!("rmb-settings-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);

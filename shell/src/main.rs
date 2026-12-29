@@ -538,6 +538,9 @@ struct UiHandles {
     /// Hide/show bookmarks bar button, placed left of the Space button (`藏` / `显`).
     hide_bm_button: LabelButton,
     hide_bm_chip: Panel,
+    /// 0.7.39: AI task pop-out toggle (between the bookmarks-bar button and the Space button).
+    agent_popout_button: LabelButton,
+    agent_popout_chip: Panel,
     /// Custom window controls (ego draws them in the tab bar; the window is frameless).
     win_min_button: LabelButton,
     win_max_button: LabelButton,
@@ -2770,16 +2773,27 @@ wrap_task! {
                     }),
                 },
                 "use" => {
-                    let exists = UI.with(|cell| {
+                    let (exists, is_agent) = UI.with(|cell| {
                         cell.borrow()
                             .as_ref()
-                            .map(|ui| ui.space_index_of(self.id).is_some())
-                            .unwrap_or(false)
+                            .map(|ui| {
+                                ui.space_index_of(self.id)
+                                    .map(|i| (true, ui.spaces[i].origin == "agent"))
+                                    .unwrap_or((false, false))
+                            })
+                            .unwrap_or((false, false))
                     });
-                    if exists {
+                    if !exists {
+                        serde_json::json!({ "ok": false, "id": self.id })
+                    } else if is_agent && !settings_now().agent_popout {
+                        // 0.7.39: toolbar AI pop-out toggle is OFF — the Agent may not pop its
+                        // task window out via op=use; everything stays silent in its Space.
+                        dbg_ui!("[rmb-space] op=use silent (agent_popout off) id={}", self.id);
+                        serde_json::json!({ "ok": true, "id": self.id, "silent": true })
+                    } else {
                         switch_space_now(self.id);
+                        serde_json::json!({ "ok": true, "id": self.id })
                     }
-                    serde_json::json!({ "ok": exists, "id": self.id })
                 }
                 // finish({keep}) left this Space to the user: flip ownership so the overview
                 // marks it 「AI 留下」 and persist it in spaces.json.
@@ -4312,6 +4326,22 @@ fn update_space_button(ui: &UiHandles) {
     ui.space_button.set_tooltip_text(None);
 }
 
+/// Refresh the AI task pop-out toggle (0.7.39): blue sparkle = `/control/space?op=use` may
+/// pop the Agent window out; grey = silent (op=use never shows it, tasks stay in their Space).
+fn update_agent_popout_button(ui: &UiHandles) {
+    let on = settings_now().agent_popout;
+    if on {
+        set_icon_states(&ui.agent_popout_button, 0xE8A7, ICON_BLUE, ICON_BLUE, ICON_BLUE, 16);
+    } else {
+        set_icon_states(&ui.agent_popout_button, 0xE8A7, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
+    }
+    ui.agent_popout_button.set_tooltip_text(Some(&CefString::from(if on {
+        "AI 任务弹出：开（/control/space?op=use 会直接弹出任务窗）"
+    } else {
+        "AI 任务弹出：关（Agent 任务全部在空间内静默，op=use 不弹出）"
+    })));
+}
+
 /// Refresh the bookmarks-bar toggle (`藏` while the bar is visible, `显` while hidden).
 fn update_hide_bm_button(ui: &UiHandles) {
     let shown = settings_now().bookmarks_bar;
@@ -4373,6 +4403,7 @@ fn update_tab_styles(ui: &UiHandles) {
     update_space_button(ui);
     update_mode_button(ui);
     update_hide_bm_button(ui);
+    update_agent_popout_button(ui);
     for (si, space) in ui.spaces.iter().enumerate() {
         if si != ui.active_space {
             continue;
@@ -4491,11 +4522,11 @@ fn compute_tab_bar_geom(ui: &UiHandles) -> Option<TabBarGeom> {
         return None;
     }
     let count = ui.tab_bar.child_view_count() as i32;
-    // Normal bar: [mode][tabs x n][+][tab menu][drag][hide bm][Space][-][max][x] => n + 9 views.
-    if count != n + 9 {
+    // Normal bar: [mode][tabs x n][+][tab menu][drag][hide bm][AI popout][Space][-][max][x] => n + 10 views.
+    if count != n + 10 {
         return None;
     }
-    let drag_idx = n + 3;
+    let drag_idx = n + 4;
     let mut fixed_pref: Vec<(i32, i32, i32)> = Vec::new(); // (child idx, w, h)
     let mut fixed_w = 0i32;
     for i in 0..count {
@@ -4899,6 +4930,8 @@ fn rebuild_tab_bar(ui: &mut UiHandles) {
     ui.tab_bar.add_child_view(Some(&mut drag));
     let mut hide_bm = View::from(&ui.hide_bm_chip);
     ui.tab_bar.add_child_view(Some(&mut hide_bm));
+    let mut agent_popout = View::from(&ui.agent_popout_chip);
+    ui.tab_bar.add_child_view(Some(&mut agent_popout));
     let mut space_v = View::from(&ui.space_chip);
     ui.tab_bar.add_child_view(Some(&mut space_v));
     let mut wmin = View::from(&ui.win_min_chip);
@@ -4988,6 +5021,11 @@ fn icon_png(glyph: u32, color: u32, size: u32) -> Option<&'static [u8]> {
         (0xE8A9, ICON_BLUE_SOFT, 16) => include_bytes!("icons/e8a9_8ab4f8_16.png"),
         (0xE8A9, ICON_RED_SOFT, 16) => include_bytes!("icons/e8a9_f28b82_16.png"),
         (0xE8A9, ICON_GREEN_SOFT, 16) => include_bytes!("icons/e8a9_81c995_16.png"),
+        (0xE8A7, ICON_GRAY, 16) => include_bytes!("icons/e8a7_5f6368_16.png"),
+        (0xE8A7, ICON_DARK, 16) => include_bytes!("icons/e8a7_1f1f1f_16.png"),
+        (0xE8A7, ICON_BLUE, 16) => include_bytes!("icons/e8a7_1a73e8_16.png"),
+        (0xE8A7, ICON_GRAY_DARK, 16) => include_bytes!("icons/e8a7_9aa0a6_16.png"),
+        (0xE8A7, ICON_DARK_DARK, 16) => include_bytes!("icons/e8a7_e8eaed_16.png"),
         (0xE921, ICON_GRAY, 16) => include_bytes!("icons/e921_5f6368_16.png"),
         (0xE921, ICON_DARK, 16) => include_bytes!("icons/e921_1f1f1f_16.png"),
         (0xE922, ICON_GRAY, 16) => include_bytes!("icons/e922_5f6368_16.png"),
@@ -7313,6 +7351,36 @@ wrap_task! {
     }
 }
 
+wrap_task! {
+    struct RmbToggleAgentPopoutTask {}
+    impl Task {
+        fn execute(&self) {
+            toggle_agent_popout();
+        }
+    }
+}
+
+/// Flip the AI task pop-out setting (`/control/space?op=use` may pop the Agent window out),
+/// persist it and repaint the toolbar toggle. Turning it ON also pops out Agent windows that
+/// are currently hidden, since the task may already be running in the background.
+fn toggle_agent_popout() {
+    let on = settings_mutate(|s| s.agent_popout = !s.agent_popout).agent_popout;
+    if on {
+        let ids: Vec<u64> = AGENT_WINDOWS.with(|cell| {
+            cell.borrow().iter().map(|w| w.space_id).collect()
+        });
+        for id in ids {
+            focus_agent_window(id);
+        }
+    }
+    UI.with(|cell| {
+        if let Some(ui) = cell.borrow().as_ref() {
+            update_agent_popout_button(ui);
+        }
+    });
+    dbg_ui!("[rmb-ui] agent popout={on}");
+}
+
 /// Flip the bookmarks bar setting (same switch as 设置 → 书签栏), persist, rebuild and update `藏/显`.
 fn toggle_bookmarks_bar() {
     let shown = settings_mutate(|s| s.bookmarks_bar = !s.bookmarks_bar).bookmarks_bar;
@@ -8002,6 +8070,21 @@ wrap_button_delegate! {
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             let mut task = RmbHideBmTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RmbAgentPopoutButton {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 28, height: 28 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            let mut task = RmbToggleAgentPopoutTask::new();
             post_task(ThreadId::UI, Some(&mut task));
         }
     }
@@ -15354,6 +15437,21 @@ wrap_browser_process_handler! {
             )
             .expect("create hide bookmarks chip");
 
+            let mut agent_popout_delegate = RmbAgentPopoutButton::new();
+            let agent_popout_button =
+                label_button_create(Some(&mut agent_popout_delegate), Some(&CefString::from("")))
+                    .expect("create agent popout button");
+            set_icon_states(&agent_popout_button, 0xE8A7, ICON_BLUE, ICON_BLUE, ICON_BLUE, 16);
+            let agent_popout_chip = make_bar_chip(
+                &agent_popout_button,
+                2,
+                2,
+                ui_theme::colors().tab_bar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
+            )
+            .expect("create agent popout chip");
+
             let mut space_button_delegate = RmbSpaceGridButton::new();
             let space_button =
                 label_button_create(Some(&mut space_button_delegate), Some(&CefString::from("")))
@@ -15673,6 +15771,8 @@ wrap_browser_process_handler! {
                     mode_chip: mode_chip.clone(),
                     hide_bm_button: hide_bm_button.clone(),
                     hide_bm_chip: hide_bm_chip.clone(),
+                    agent_popout_button: agent_popout_button.clone(),
+                    agent_popout_chip: agent_popout_chip.clone(),
                     win_min_button: win_min_button.clone(),
                     win_max_button: win_max_button.clone(),
                     win_close_button: win_close_button.clone(),
