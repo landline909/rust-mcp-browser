@@ -1,9 +1,9 @@
 {
-  "version": "0.7.42",
-  "url": "https://rmb.supay.tech/RMBrowser-Setup-0.7.42.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMBrowser-Setup-0.7.42.exe",
-  "sha256": "9a0366c2278d11713e5c90872ced9fbaed8eb161e32c0c69e767a3eaa77cf233",
-  "size": 152919265,
+  "version": "0.7.43",
+  "url": "https://rmb.supay.tech/RMBrowser-Setup-0.7.43.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMBrowser-Setup-0.7.43.exe",
+  "sha256": "8b7f984ddf1c9217bf4c94a8d2b5e7fdbc57cec5d8b49b6e6d667cfca313856b",
+  "size": 152265128,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 修复严重卡死：0.7.41 里点击右下角下载提示卡片的「打开」/「打开文件夹」按钮，遇到系统「打开文件 - 安全警告」（下载的 exe 等）时整个浏览器会白屏无响应。\n  · 按钮动作改为在后台线程执行，不再阻塞界面线程，点完卡片立即收起；\n  · 下载的 exe 现在照常弹出系统安全警告确认框，确认后正常启动。\n- 其余功能同 0.7.41。"
+  "notes": "更新内容：\n- 支持网页视频播放：内置 Chromium 158 内核开启 H.264 / AAC（MP4）专有编解码器，网页里的 MP4 视频（H.264 画面 + AAC 音频）现在可以直接播放，MSE（H.264/AAC）也可用；\n- 其余功能同 0.7.42（修复下载提示卡片点「打开」卡死等）。"
 }

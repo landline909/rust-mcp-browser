@@ -814,3 +814,34 @@ dbghelp 栈（UI 线程 tid 34216，主窗 `Chrome_WidgetWin_1`）：
 - shell 单测 **108 passed**；MCP 单测 **6 passed**。
 - `mcp_cold_start.py` / `task_semantics.py` / `task_space_isolation.py` / `smoke.py` 全过。
 - 隔离实例探针（本地 HTTP 页 + `RMB_DOWNLOAD_DIR` + `RMB_USER_DATA_DIR`，按卡片实际 rect 反推缩放点按钮，`PostMessage(WM_LBUTTONDOWN)`）：下载完成态点击「打开」→ 系统默认程序新进程出现、卡片 `IsWindowVisible=false`、`SendMessageTimeout(main, WM_NULL, SMTO_ABORTIFHUNG)=True`；点击「打开文件夹」→ 新 `CabinetWClass` 资源管理器窗口出现、卡片收起；无 MOTW 的 txt 同样 PASS；日志无 `UpdateLayeredWindow failed`。
+
+## 20. 0.7.43：自编译 CEF 158 开启 H.264/AAC，网页视频可播放
+
+### 20.1 现象与根因
+
+- 现象：0.7.42 及更早版本打开带 MP4 视频的网页无法播放；`document.createElement('video').canPlayType('video/mp4; codecs="avc1.42E01E"')` 与 `audio/mp4; codecs="mp4a.40.2"` 均返回 `""`，`MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E, mp4a.40.2"')` 为 `false`；`video/webm`、`av01`、`audio/mpeg` 正常。
+- 根因：内置的官方预编译 CEF 158（Chromium 158.0.8127.108）默认 `proprietary_codecs=false`，未编入 H.264 / AAC。该限制来自官方构建参数，无法用命令行开关补回。
+
+### 20.2 修复（构建与载荷）
+
+- 自行从源码编译 CEF 158（Chromium `158.0.8127.108` + CEF `8127` 分支，`cef/tools/gclient_hook.py` 生成工程），`args.gn` 关键项：`is_official_build=true`、`proprietary_codecs=true`、`ffmpeg_branding="Chrome"`、`is_component_build=false`、`chrome_pgo_phase=0`。
+- 产物 `libcef.dll` 319,895,552 B（原官方 302,505,984 B）；同步替换 `chrome_elf.dll`、`chrome_100_percent.pak`、`chrome_200_percent.pak`、`resources.pak`、`icudtl.dat`、`v8_context_snapshot.bin`、`locales/*.pak`（REL_DIR 与安装载荷 `D:/AI/workbuddy/tools/rmb-payload` 由 `installer/build-installer.sh` 重建）。`d3dcompiler_47.dll`、`dxcompiler.dll`、`vk_swiftshader.dll`、`vulkan-1.dll` 沿用官方同版本文件。
+- 包体未增反降：`RMBrowser-Setup-0.7.43.exe` 152,265,128 B（0.7.42 为 152,919,265 B）。
+- 已知边界：不支持 DRM（Widevine/EME）加密流；HEVC/H.265 仍未启用。
+
+### 20.3 验证（0.7.43）
+
+- 隔离实例（独立 profile + 新 `libcef.dll` + 本地 HTTP 页）CDP 实测：
+  - `avc1.42E01E` / `avc1.4D401E` / `avc1.64001F` / `video/mp4; codecs="avc1.42E01E, mp4a.40.2"` / `audio/mp4; codecs="mp4a.40.2"` 全部 `probably`；`MediaSource` H.264、H.264+AAC、AAC 均 `true`；WebM VP9/VP8 保持 `probably`。
+  - 真实播放本地 H.264+AAC MP4（640×360，3s）：`loadedmetadata → loadeddata → canplay → playing → timeupdate… → ended`，`videoWidth=640/videoHeight=360`，无 error；`drawImage` 取帧平均亮度 ~378（非黑）；`currentTime` 回跳 2.5s 续播至 `ended` 正常。
+  - AAC：`AudioContext.decodeAudioData(test.m4a)` 成功，`duration=2s`、`sampleRate=44100`、`length=88200`（单声道）。
+- shell 单测 **108 passed**、MCP 单测 **6 passed**；`smoke.py` / `task_semantics.py` / `task_space_isolation.py` / `mcp_cold_start.py` 全过。
+- `RMBrowser-Setup-0.7.43.exe` 152,265,128 B，sha256 `8b7f984ddf1c9217bf4c94a8d2b5e7fdbc57cec5d8b49b6e6d667cfca313856b`；本机 `/S` 覆盖安装 rc=0，安装目录 `libcef.dll` 哈希一致、`rmb-shell.exe` 哈希与 release 一致；四端（`tools/rmb-setup/`、共享盘、OEC `/opt/portal/`、公网 118 `/var/www/rmb-download/`）一致；公网 `update.json` 0.7.43。
+
+### 20.4 变更文件（0.7.43）
+
+| 文件 | 改动 |
+|---|---|
+| `libcef.dll` 等 CEF 运行库 | 自编译 CEF 158（`proprietary_codecs=true ffmpeg_branding=Chrome`）替换官方包 |
+| 版本文件 | `Cargo.toml` / `shell/Cargo.toml` / `installer/build-installer.sh` / `installer/rmb-browser.nsi` / `shell/rmb.rc` / 两个 `Cargo.lock` / `update.json` → 0.7.43 |
+| 文档 | `README.md`、本文件 §20、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md`、`update.json` |
