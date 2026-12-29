@@ -416,16 +416,20 @@ fn migrate_space_dirs(profile_dir: &std::path::Path, stamp: &str) -> SpaceDirMig
     report
 }
 
-/// 0.7.38: keep only the newest `spaces.bak-<stamp>` migration backup; older ones are full
-/// copies of the legacy per-Space profiles (hundreds of MB) and would otherwise pile up
-/// forever. Names are `YYYYMMDD-HHMMSS`, so lexicographic order is chronological.
+/// 0.7.38: remove old `spaces.bak-<stamp>` migration backups. Each backup is a full copy of
+/// the legacy per-Space profiles (hundreds of MB) and they would otherwise pile up forever.
+/// `keep` names the backup created by THIS startup's migration (if any); everything else is
+/// deleted — so a fresh backup survives one launch cycle as a safety net, then goes away.
 /// Returns `(removed_dirs, freed_bytes)`.
-fn prune_spaces_backups(profile_dir: &std::path::Path, keep: usize) -> (usize, u64) {
+fn prune_spaces_backups(profile_dir: &std::path::Path, keep: Option<&str>) -> (usize, u64) {
     let mut backups: Vec<(String, PathBuf)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(profile_dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if name.starts_with("spaces.bak-") && e.path().is_dir() {
+                if Some(name.as_str()) == keep {
+                    continue;
+                }
                 backups.push((name, e.path()));
             }
         }
@@ -433,8 +437,7 @@ fn prune_spaces_backups(profile_dir: &std::path::Path, keep: usize) -> (usize, u
     backups.sort_by(|a, b| a.0.cmp(&b.0));
     let mut removed = 0usize;
     let mut freed = 0u64;
-    while backups.len() > keep {
-        let (name, path) = backups.remove(0);
+    for (name, path) in backups {
         let bytes = dir_size_bytes(&path);
         if std::fs::remove_dir_all(&path).is_ok() {
             removed += 1;
@@ -15284,19 +15287,22 @@ wrap_browser_process_handler! {
             // pruned below); spaces.json is backed up first.
             let startup_stamp = backup::local_stamp();
             let mut spaces_backed_up = false;
+            let mut fresh_backup: Option<String> = None;
             if !legacy_space_dirs(&profile_dir).is_empty() {
                 if let Some(bak) = backup_spaces_json(&profile_dir, &startup_stamp) {
                     rmb_log!("[rmb-migrate] backed up spaces.json -> {}", bak.display());
                     spaces_backed_up = true;
                 }
                 let _ = migrate_space_dirs(&profile_dir, &startup_stamp);
+                fresh_backup = Some(format!("spaces.bak-{startup_stamp}"));
             }
             // 0.7.38: old `spaces.bak-*` backups (each a full old-profile copy, hundreds of
-            // MB) are pruned on startup in the background; only the newest one is kept.
+            // MB) are pruned on startup in the background; only a backup created by this
+            // very startup's migration is kept (one launch cycle as a safety net).
             {
                 let p = profile_dir.clone();
                 std::thread::spawn(move || {
-                    let (removed, freed) = prune_spaces_backups(&p, 1);
+                    let (removed, freed) = prune_spaces_backups(&p, fresh_backup.as_deref());
                     if removed > 0 {
                         rmb_log!(
                             "[rmb-migrate] pruned {} old backup(s), {} MB freed",
@@ -17212,7 +17218,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_spaces_backups_keeps_only_the_newest() {
+    fn prune_spaces_backups_keeps_only_the_fresh_backup() {
         let dir = std::env::temp_dir().join(format!(
             "rmb-space-prune-{}-{}",
             std::process::id(),
@@ -17222,26 +17228,32 @@ mod tests {
                 .unwrap_or(0)
         ));
         let old = dir.join("spaces.bak-20261228-100000");
-        let new = dir.join("spaces.bak-20261229-095040");
+        let fresh = dir.join("spaces.bak-20261229-095040");
         std::fs::create_dir_all(old.join("space-1")).unwrap();
         std::fs::write(old.join("space-1").join("Cache"), vec![0u8; 4096]).unwrap();
-        std::fs::create_dir_all(new.join("space-2")).unwrap();
-        std::fs::write(new.join("space-2").join("Preferences"), b"{}").unwrap();
+        std::fs::create_dir_all(fresh.join("space-2")).unwrap();
+        std::fs::write(fresh.join("space-2").join("Preferences"), b"{}").unwrap();
         std::fs::create_dir_all(dir.join("Default")).unwrap();
         std::fs::create_dir_all(dir.join("not-a-backup")).unwrap();
         std::fs::create_dir_all(dir.join("space-3")).unwrap();
 
-        let (removed, freed) = prune_spaces_backups(&dir, 1);
+        // A migration this startup: the fresh backup is kept, the older one is removed.
+        let (removed, freed) = prune_spaces_backups(&dir, Some("spaces.bak-20261229-095040"));
         assert_eq!(removed, 1);
         assert!(freed >= 4096);
         assert!(!old.exists(), "older backup must be removed");
-        assert!(new.join("space-2").join("Preferences").exists());
+        assert!(fresh.join("space-2").join("Preferences").exists());
         assert!(dir.join("Default").exists());
         assert!(dir.join("not-a-backup").exists());
         assert!(dir.join("space-3").exists(), "live profile dirs are untouched");
 
-        let (removed2, _) = prune_spaces_backups(&dir, 1);
-        assert_eq!(removed2, 0, "idempotent when only one backup is left");
+        // Next startup without a migration: the leftover backup goes too.
+        let (removed2, freed2) = prune_spaces_backups(&dir, None);
+        assert_eq!(removed2, 1);
+        assert!(freed2 > 0);
+        assert!(!fresh.exists(), "no-migration startup removes leftover backups");
+        let (removed3, _) = prune_spaces_backups(&dir, None);
+        assert_eq!(removed3, 0, "idempotent when no backup is left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

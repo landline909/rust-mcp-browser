@@ -652,8 +652,8 @@ python tests/task_semantics.py \
 ### 15.1 `spaces.bak-*` 保留策略
 
 - 0.7.32 迁移旧「每空间独立 profile」时把 `space-<id>` / `spaces/` 挪进 `<profile>/spaces.bak-<stamp>/`（不删）。每个备份是旧 profile 的完整副本（本机实测 `spaces.bak-20261229-095040/` = 585 MB），不会自动过期。
-- 0.7.38：启动时在后台线程调用 `prune_spaces_backups(profile_dir, 1)`（`shell/src/main.rs`），按名字（`YYYYMMDD-HHMMSS`，字典序即时间序）只保留最新一份，其余 `remove_dir_all`（失败只记日志）。不动 `Default/`、`space-*`、无关目录；`spaces.json.bak-*` 很小，未纳入。
-- 单测 `prune_spaces_backups_keeps_only_the_newest`：两条备份只删旧的那条；`Default` / `not-a-backup` / `space-3` 保留；再跑一次为幂等（删除 0）。
+- 0.7.38：启动时在后台线程调用 `prune_spaces_backups(profile_dir, fresh_backup)`（`shell/src/main.rs`）。`fresh_backup` = 本次启动刚因迁移生成的那份 `spaces.bak-<startup_stamp>`（没迁移则 `None`）；除它以外的 `spaces.bak-*` 全部 `remove_dir_all`（失败只记日志）。即：迁移当次启动留下新备份当安全网，下一次启动（无迁移）连它一起清掉。不动 `Default/`、`space-*`、无关目录；`spaces.json.bak-*` 很小，未纳入。
+- 单测 `prune_spaces_backups_keeps_only_the_fresh_backup`：传 `Some(新备份)` → 删旧留新；传 `None` → 删残留；再跑一次幂等；`Default` / `not-a-backup` / `space-3` 始终保留。
 
 ### 15.2 安装器旧 exe 备份
 

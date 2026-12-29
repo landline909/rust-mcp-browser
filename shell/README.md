@@ -43,7 +43,7 @@ What it does today:
 ## Version history (latest first)
 
 - **0.7.38** — Disk cleanup only; browser and tool behaviour is unchanged from 0.7.37:
-  - Startup prunes old `spaces.bak-<stamp>` migration backups (keeps the newest, deletes the rest on a background thread; `shell/src/main.rs::prune_spaces_backups`, unit test `prune_spaces_backups_keeps_only_the_newest`). Each backup is a full copy of the old per-Space profiles — 585 MB on the test machine after 0.7.32.
+  - Startup prunes old `spaces.bak-<stamp>` migration backups on a background thread (`shell/src/main.rs::prune_spaces_backups`, unit test `prune_spaces_backups_keeps_only_the_fresh_backup`): only a backup created by this very startup's migration survives; every other backup — including last run's — is deleted. Each backup is a full copy of the old per-Space profiles — 585 MB on the test machine after 0.7.32.
   - The installer deletes leftover `rmb-shell.exe.*.bak` / `rust-mcp-browser.exe.*.bak` files from older releases.
   - **Deliberately unchanged (measured):** the 0.7.37 anti-throttle set (`disable-background-timer-throttling`, `disable-backgrounding-occluded-windows`, `disable-renderer-backgrounding`, constant `--disable-features=CalculateNativeWinOcclusion`). A/B on a hidden Agent window with a rAF/setInterval probe page: with all four removed, full-page screenshots still succeeded 3/3 (0.85–0.93 s) but only 1/3 runs actually reached `visibilityState=hidden` (rAF 0, 1 Hz timers) — the rest stayed visible at full speed; and hiding the window through CEF `window.hide()` made full-page screenshots time out 4/4 at 20.01 s (the 0.7.36 symptom). So the set stays.
 - **0.7.37** — Silent background Agent windows and the keyboard/DOM fixes:
