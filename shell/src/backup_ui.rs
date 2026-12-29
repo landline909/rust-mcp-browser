@@ -1520,10 +1520,10 @@ wrap_window_delegate! {
             }
             crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("账号备份 · 邮箱 / 本地导出")));
-            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
+            ui_kit::apply_dark_title_bar(crate::window_handle_id(window));
             window.show();
             ui_kit::settle_surfaces();
-            let hwnd = window.window_handle().0 as isize;
+            let hwnd = crate::window_handle_id(window);
             *self.hwnd.borrow_mut() = hwnd;
             ui_kit::track_dialog_window(hwnd);
             window.center_window(Some(&Size { width: 840, height: 800 }));

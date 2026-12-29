@@ -620,10 +620,10 @@ wrap_window_delegate! {
             window.set_title(Some(&CefString::from("RMBrowser 设置")));
             // DWM only takes the dark caption attribute before the window is first shown
             // (measured on Windows 10 19044), so apply it ahead of `show`.
-            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
+            ui_kit::apply_dark_title_bar(crate::window_handle_id(window));
             window.show();
             ui_kit::settle_surfaces();
-            let hwnd = window.window_handle().0 as isize;
+            let hwnd = crate::window_handle_id(window);
             *self.hwnd.borrow_mut() = hwnd;
             ui_kit::track_dialog_window(hwnd);
             settings_refresh();
@@ -1024,10 +1024,10 @@ wrap_window_delegate! {
             }
             crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("RMBrowser 下载内容")));
-            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
+            ui_kit::apply_dark_title_bar(crate::window_handle_id(window));
             window.show();
             ui_kit::settle_surfaces();
-            let hwnd = window.window_handle().0 as isize;
+            let hwnd = crate::window_handle_id(window);
             *self.hwnd.borrow_mut() = hwnd;
             ui_kit::track_dialog_window(hwnd);
             downloads_refresh();
@@ -1356,10 +1356,10 @@ wrap_window_delegate! {
             }
             crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("RMBrowser 历史记录")));
-            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
+            ui_kit::apply_dark_title_bar(crate::window_handle_id(window));
             window.show();
             ui_kit::settle_surfaces();
-            let hwnd = window.window_handle().0 as isize;
+            let hwnd = crate::window_handle_id(window);
             *self.hwnd.borrow_mut() = hwnd;
             ui_kit::track_dialog_window(hwnd);
             history_window_refresh();

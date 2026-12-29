@@ -864,7 +864,11 @@ wrap_browser_process_handler! {
         fn on_context_initialized(&self) {
             hlog("on_context_initialized");
             let state = self.state.clone();
-            let mut window_info = WindowInfo::default().set_as_windowless(sys::HWND(std::ptr::null_mut()));
+            #[cfg(windows)]
+            let parent_handle = sys::HWND(std::ptr::null_mut());
+            #[cfg(not(windows))]
+            let parent_handle = 0 as sys::cef_window_handle_t;
+            let mut window_info = WindowInfo::default().set_as_windowless(parent_handle);
             window_info.window_name = CefString::from("rmb-headless");
             window_info.bounds = Rect {
                 x: 0,
@@ -1103,6 +1107,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // expects a Windows drive-letter path (`D://...`)
     fn local_path_becomes_file_url() {
         let u = normalize_url(r"D:\tmp\a b\页.html").unwrap();
         assert!(u.starts_with("file:///D:/tmp/a%20b/"), "got {u}");

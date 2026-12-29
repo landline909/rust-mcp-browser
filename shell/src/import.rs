@@ -777,7 +777,9 @@ mod tests {
         assert!(matches!(decrypt_chromium_blob(None, &blob), PwOutcome::Failed));
         // App-Bound entries are counted, never mis-decrypted.
         assert!(matches!(decrypt_chromium_blob(Some(&key), b"v20\x00\x01\x02"), PwOutcome::AppBound));
-        // Garbage (not DPAPI, not v10) → Failed.
+        // Garbage (not DPAPI, not v10) → Failed. Windows-only: the non-Windows DPAPI stub
+        // hands its input back unchanged, so it cannot classify an opaque blob here.
+        #[cfg(windows)]
         assert!(matches!(decrypt_chromium_blob(Some(&key), b"junk"), PwOutcome::Failed));
         assert!(matches!(decrypt_chromium_blob(Some(&key), b""), PwOutcome::Empty));
     }

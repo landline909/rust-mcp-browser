@@ -21,7 +21,10 @@ mod aura;
 mod backup;
 mod backup_ui;
 mod bookmarks;
+#[cfg(windows)]
 mod bubble;
+#[cfg(not(windows))]
+use platform_linux::bubble;
 mod char_lock;
 mod dl_toast;
 mod downloads;
@@ -35,6 +38,8 @@ mod overview_page;
 mod pill;
 mod perms;
 mod platform;
+#[cfg(not(windows))]
+mod platform_linux;
 mod session;
 mod settings;
 mod shield;
@@ -82,6 +87,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[cfg(windows)]
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
+// Win32 message-box result codes used by the password-save prompt. On non-Windows
+// `update_confirm3` is the stub below, which always answers IDCANCEL.
+#[cfg(not(windows))]
+const IDYES: i32 = 6;
+#[cfg(not(windows))]
+const IDNO: i32 = 7;
+#[cfg(not(windows))]
+const IDCANCEL: i32 = 2;
+
 fn debug_ui() -> bool {
     std::env::var_os("RMB_DEBUG_UI").is_some()
 }
@@ -90,6 +104,20 @@ fn debug_ui() -> bool {
 /// closed (double-click launch), in which case the write error is simply dropped.
 fn log_write(text: &str) {
     let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
+/// Raw native handle of a CEF top-level window as `isize`: the HWND on Windows, the X11 window
+/// id on Linux (CEF returns `HWND` there, `cef_window_handle_t = c_ulong` here).
+#[cfg(windows)]
+pub(crate) fn window_handle_id(window: &Window) -> isize {
+    window.window_handle().0 as isize
+}
+
+/// Raw native handle of a CEF top-level window as `isize`: the HWND on Windows, the X11 window
+/// id on Linux (CEF returns `HWND` there, `cef_window_handle_t = c_ulong` here).
+#[cfg(not(windows))]
+pub(crate) fn window_handle_id(window: &Window) -> isize {
+    window.window_handle() as isize
 }
 
 #[macro_export]
@@ -882,7 +910,7 @@ fn main_window_hwnd() -> Option<windows_sys::Win32::Foundation::HWND> {
     MAIN_WINDOW.with(|cell| {
         cell.borrow()
             .as_ref()
-            .map(|w| w.window_handle().0 as isize as windows_sys::Win32::Foundation::HWND)
+            .map(|w| window_handle_id(w) as windows_sys::Win32::Foundation::HWND)
     })
 }
 
@@ -1582,6 +1610,7 @@ fn physical_screen_to_cef(px: i32, py: i32) -> (i32, i32) {
 }
 
 /// Cursor position in CEF screen coordinates (matches CEF View::bounds_in_screen()).
+#[cfg(windows)]
 fn cursor_dip() -> (i32, i32) {
     let mut pt = POINT::default();
     unsafe {
@@ -1589,6 +1618,12 @@ fn cursor_dip() -> (i32, i32) {
             return physical_screen_to_cef(pt.x, pt.y);
         }
     }
+    (-100_000, -100_000)
+}
+
+/// Linux skeleton: no X11 cursor query yet (the hover poller that uses this is Windows-only).
+#[cfg(not(windows))]
+fn cursor_dip() -> (i32, i32) {
     (-100_000, -100_000)
 }
 
@@ -1733,6 +1768,13 @@ wrap_task! {
 /// only when something changes. `force` is set when the window (re)gains foreground so every
 /// chip's normal colour is repainted even if CEF reset backgrounds on a theme change.
 fn start_hover_poller() {
+    #[cfg(not(windows))]
+    {
+        // Linux skeleton: cursor / foreground polling needs an X11 implementation; the
+        // control server, CDP and CEF Views window work without it.
+        let _ = 0;
+    }
+    #[cfg(windows)]
     std::thread::spawn(move || {
         let mut last: Option<(i32, i32, i32, bool, bool, bool)> = None;
         let mut was_fg = false;
@@ -3108,7 +3150,7 @@ wrap_window_delegate! {
                 window.add_child_view(Some(&mut v));
             }
             #[cfg(windows)]
-            let hwnd = window.window_handle().0 as isize;
+            let hwnd = window_handle_id(window);
             #[cfg(windows)]
             self.hwnd.set(hwnd);
             #[cfg(windows)]
@@ -3392,7 +3434,7 @@ fn focus_agent_window(space_id: u64) -> bool {
             .iter()
             .find(|w| w.space_id == space_id)
             .and_then(|w| w.window.as_ref())
-            .map(|w| w.window_handle().0 as isize)
+            .map(|w| window_handle_id(w))
     });
     let Some(hwnd) = hwnd else {
         return false;
@@ -3662,7 +3704,7 @@ fn sync_agent_windows() {
                 visible = want_visible;
                 #[cfg(windows)]
                 if let Some(win) = w.window.as_ref() {
-                    let hwnd = win.window_handle().0 as isize;
+                    let hwnd = window_handle_id(win);
                     if hwnd != 0 && win.is_closed() == 0 && pill::parent_hwnd() != hwnd {
                         pill::init(hwnd, pill_action);
                     }
@@ -3726,7 +3768,7 @@ fn apply_exe_icon(_hwnd: isize) {}
 /// downloads / history / bookmarks / dialogs / popup windows showed CEF's default blue icon.
 #[cfg(windows)]
 pub(crate) fn apply_window_icon(window: &Window) {
-    apply_exe_icon(window.window_handle().0 as isize);
+    apply_exe_icon(window_handle_id(window));
 }
 
 #[cfg(not(windows))]
@@ -3734,7 +3776,7 @@ pub(crate) fn apply_window_icon(_window: &Window) {}
 
 /// Create the pill as a native child window over the page content. UI thread only.
 fn init_control_ui(window: &mut Window) -> Option<()> {
-    let hwnd = window.window_handle().0 as isize;
+    let hwnd = window_handle_id(window);
     MAIN_WINDOW_HWND.store(hwnd, Ordering::Relaxed);
     apply_exe_icon(hwnd);
     pill::init(hwnd, pill_action);
@@ -3756,7 +3798,7 @@ fn agent_shield_target(space_id: u64) -> Option<((i32, i32, i32, i32), isize)> {
         if win.is_closed() != 0 {
             return None;
         }
-        let hwnd = win.window_handle().0 as isize;
+        let hwnd = window_handle_id(win);
         if hwnd == 0 {
             return None;
         }
@@ -6519,11 +6561,11 @@ wrap_window_delegate! {
             }
             crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("收藏夹管理")));
-            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
+            ui_kit::apply_dark_title_bar(window_handle_id(window));
             window.show();
             window.center_window(Some(&Size { width: 840, height: 660 }));
             ui_kit::settle_surfaces();
-            let hwnd = window.window_handle().0 as isize;
+            let hwnd = window_handle_id(window);
             *self.hwnd.borrow_mut() = hwnd;
             ui_kit::track_dialog_window(hwnd);
             BM_UI.with(|cell| {
@@ -8712,7 +8754,7 @@ wrap_window_delegate! {
                 }
             }
             crate::apply_window_icon(window);
-            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
+            ui_kit::apply_dark_title_bar(window_handle_id(window));
             window.show();
             window.center_window(Some(&Size { width: 460, height: 250 }));
             SPACE_DIALOG.with(|cell| {
@@ -10430,7 +10472,7 @@ fn detach_tab_now(tab_id: u64, cursor_px: i32, cursor_py: i32) {
     #[cfg(windows)]
     {
         // Drop the new window under the cursor so the detached tab appears where it was let go.
-        let hwnd = win.window_handle().0 as isize as windows_sys::Win32::Foundation::HWND;
+        let hwnd = window_handle_id(&win) as windows_sys::Win32::Foundation::HWND;
         if !hwnd.is_null() {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
@@ -13712,7 +13754,7 @@ wrap_window_delegate! {
             }
             crate::apply_window_icon(window);
             window.set_title(Some(&CefString::from("RM浏览器 密码库")));
-            ui_kit::apply_dark_title_bar(window.window_handle().0 as isize);
+            ui_kit::apply_dark_title_bar(window_handle_id(window));
             window.show();
             VAULT_UI.with(|cell| {
                 if let Some(ui) = cell.borrow().as_ref() {
@@ -13857,7 +13899,7 @@ wrap_window_delegate! {
                 // in the same turn. WS_EX_TOOLWINDOW keeps it out of the taskbar and
                 // WS_EX_NOACTIVATE keeps focus where it was; hiding happens before the message
                 // loop paints anything.
-                let hwnd = window.window_handle().0 as isize;
+                let hwnd = window_handle_id(window);
                 #[cfg(windows)]
                 prepare_hidden_window_style(hwnd);
                 window.show();
@@ -15092,6 +15134,11 @@ wrap_context_menu_handler! {
 
 // ---------------------------------------------------------------- keyboard shortcuts (page area)
 
+#[cfg(windows)]
+type OsKeyEvent = cef::sys::MSG;
+#[cfg(not(windows))]
+type OsKeyEvent = cef::sys::XEvent;
+
 wrap_keyboard_handler! {
     struct RmbKeyboardHandler;
 
@@ -15100,7 +15147,7 @@ wrap_keyboard_handler! {
             &self,
             browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
-            os_event: Option<&mut cef::sys::MSG>,
+            os_event: Option<&mut OsKeyEvent>,
             _is_keyboard_shortcut: Option<&mut i32>,
         ) -> i32 {
             let Some(ev) = event else {
@@ -16545,6 +16592,17 @@ fn shell_open(path: &str) -> bool {
     r as isize > 32
 }
 
+/// Linux skeleton: hand the path to the desktop opener when one is installed.
+#[cfg(not(windows))]
+fn shell_open(path: &str) -> bool {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
 /// True when an update url points straight at an installer .exe (as opposed to a web page).
 fn is_installer_url(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or(url);
@@ -16567,6 +16625,12 @@ fn update_message(title: &str, text: &str) {
                 | MB_TOPMOST,
         );
     }
+}
+
+/// Linux skeleton: there is no native message box; write the message to the log instead.
+#[cfg(not(windows))]
+fn update_message(title: &str, text: &str) {
+    rmb_log!("[rmb-msg] {title}: {text}");
 }
 
 /// Yes/No prompt used by the manual update check.
@@ -17432,11 +17496,15 @@ mod tests {
         assert!(is_installer_url("https://example.com/a/setup.EXE?x=1"));
         assert!(!is_installer_url("https://github.com/landline909/rust-mcp-browser/releases"));
         assert!(!is_installer_url("https://example.com/download?file=setup.exe"));
-        assert_eq!(
-            update_installer_name("0.3.0", "https://rmb.supay.tech/RMBrowser-Setup-0.3.0.exe"),
-            "RMBrowser-Setup-0.3.0.exe"
-        );
-        assert_eq!(update_installer_name("0.3.0", ""), "RMBrowser-Setup-0.3.0.exe");
+        // The installer file name helper is Windows-only (`update_apply` is the only caller).
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                update_installer_name("0.3.0", "https://rmb.supay.tech/RMBrowser-Setup-0.3.0.exe"),
+                "RMBrowser-Setup-0.3.0.exe"
+            );
+            assert_eq!(update_installer_name("0.3.0", ""), "RMBrowser-Setup-0.3.0.exe");
+        }
     }
 
     #[test]
