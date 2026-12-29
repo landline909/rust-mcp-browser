@@ -646,3 +646,43 @@ python tests/task_semantics.py \
 - `tests/task_semantics.py` → `TASK SEMANTICS OK`；`tests/task_space_isolation.py` → `TASK SPACE ISOLATION OK`；`tests/smoke.py` → `SMOKE OK`；`tests/mcp_cold_start.py` → `COLD START OK`。
 - 隔离探针 `tests/out/_probe_key3.py` / `_probe_hidden_agent.py` / `_probe_fixes.py` / `_probe_mcp_shot.py` / `_probe_shot.py`（均为临时文件，发布前清理）。
 - 未跑：`tests/agent_input_lock.py` / `tests/agent_window_lifecycle.py` 的真鼠标/真键盘段——当前执行环境无交互前台（`GetForegroundWindow()==0`，截屏失败）；脚本已按新语义更新，需在有桌面的会话复跑。
+
+## 15. 0.7.38：旧备份清理 + 启动参数 A/B 结论（2026-12-29）
+
+### 15.1 `spaces.bak-*` 保留策略
+
+- 0.7.32 迁移旧「每空间独立 profile」时把 `space-<id>` / `spaces/` 挪进 `<profile>/spaces.bak-<stamp>/`（不删）。每个备份是旧 profile 的完整副本（本机实测 `spaces.bak-20261229-095040/` = 585 MB），不会自动过期。
+- 0.7.38：启动时在后台线程调用 `prune_spaces_backups(profile_dir, 1)`（`shell/src/main.rs`），按名字（`YYYYMMDD-HHMMSS`，字典序即时间序）只保留最新一份，其余 `remove_dir_all`（失败只记日志）。不动 `Default/`、`space-*`、无关目录；`spaces.json.bak-*` 很小，未纳入。
+- 单测 `prune_spaces_backups_keeps_only_the_newest`：两条备份只删旧的那条；`Default` / `not-a-backup` / `space-3` 保留；再跑一次为幂等（删除 0）。
+
+### 15.2 安装器旧 exe 备份
+
+- `installer/rmb-browser.nsi` 覆盖安装后：`Delete "$INSTDIR\${APP_EXE}.*.bak"` / `Delete "$INSTDIR\${MCP_EXE}.*.bak"`（清 0.7.31 时代 `rmb-shell.exe.0.7.31.bak` 等残留；`.old` 原本已清）。
+
+### 15.3 节流优化 A/B（未选，保持 0.7.37）
+
+`shell/src/main.rs::on_before_command_line_processing` 在 0.7.37 恒开三个 `disable-backgrounding-*` 开关 + `disable_features_value` 恒关 `CalculateNativeWinOcclusion`。为压缩 CPU（用户实测 3 站稳定 3.5% 单核）做了临时钩子 `RMB_THROTTLE_SKIP`（已删除）跑 A/B：隐藏 Agent 窗 + 本地探针页（400 行、rAF 计数、10 ms / 100 ms 定时器）测 4.5 s 增量与 `browser_screenshot full_page:true`。
+
+| 组合 | 页面 visibility | rAF / 3s | 10ms timer / 3s | full_page 截图 |
+|---|---|---|---|---|
+| 现状（0.7.37 全部开关） | visible | 180 | 300 | 0.88s ok |
+| 去掉 `disable-background-timer-throttling` | visible | 180 | 300 | 0.90s ok |
+| 再去掉 `disable-renderer-backgrounding` | visible | 180 | 300 | 0.88s ok |
+| 全去（含不关 occlusion） | visible→hidden 不定 | 180 或 0 | 300 或 3 | 3/3 ok（0.85–0.93s） |
+| 只留 occlusion 关闭 | visible | 180 | 300 | 0.89s ok |
+| 改用 CEF `window.hide()`（任何开关） | visible | 180 | 300 | **4/4 超时 20.01s** |
+
+- 全去后 3 次里仅 1 次页面真正进入 `hidden`（完全节流），另 2 次仍 `visible` 全速；节流不可靠。
+- 用 CEF `window.hide()`（`Window::hide()`）把窗口从 CEF 视图层隐藏会让 `Page.captureScreenshot` 等不到新帧 → 20s 超时（正是 0.7.36 的原始症状）；`Win32 ShowWindow(SW_HIDE)` 的 0.7.37 路径不会。该实验已回退。
+- 结论：**保持 0.7.37 的开关不动**，不发布节流改动。
+
+### 15.4 变更文件与验证（0.7.38）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/main.rs` | `prune_spaces_backups` + 启动后台线程调用 + 注释；单测 `prune_spaces_backups_keeps_only_the_newest` |
+| `installer/rmb-browser.nsi` | 覆盖后清 `rmb-shell.exe.*.bak` / `rust-mcp-browser.exe.*.bak` |
+| 版本文件 | `Cargo.toml` / `shell/Cargo.toml` / `build-installer.sh` / `rmb-browser.nsi` / `shell/rmb.rc` / 两个 `Cargo.lock` → 0.7.38 |
+| 文档 | `README.md`、本文件 §15、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md` |
+
+- shell 单测 **105 passed**；MCP 单测 **6 passed**；`mcp_cold_start.py` → `COLD START OK`；`task_semantics.py` → `TASK SEMANTICS OK`；`task_space_isolation.py` → `TASK SPACE ISOLATION OK`；`smoke.py` → `SMOKE OK`。

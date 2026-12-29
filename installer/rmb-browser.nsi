@@ -20,7 +20,7 @@ RequestExecutionLevel user
 !define APP_ID        "RMBBrowser"
 !define APP_EXE       "rmb-shell.exe"
 !define MCP_EXE       "rust-mcp-browser.exe"
-!define APP_VER       "0.7.37"
+!define APP_VER       "0.7.38"
 !define APP_PUBLISHER "RMB"
 !define APP_URL       "https://www.bing.com/"
 !define APP_ARGS      "--url=${APP_URL} --disable-gpu"
@@ -45,7 +45,7 @@ BrandingText "${APP_NAME} ${APP_VER}"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
-VIProductVersion "0.7.37.0"
+VIProductVersion "0.7.38.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VER}"
@@ -132,6 +132,9 @@ Section "RMBrowser（必需）" SEC_MAIN
   SetOverwrite on
   File /r "${PAYLOAD_DIR}\*.*"
   Delete "$INSTDIR\${MCP_EXE}.old"
+  ; 0.7.38: drop leftover exe backups from older releases (e.g. *.0.7.31.bak)
+  Delete "$INSTDIR\${APP_EXE}.*.bak"
+  Delete "$INSTDIR\${MCP_EXE}.*.bak"
 
   ; Start Menu
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"

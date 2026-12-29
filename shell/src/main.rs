@@ -368,8 +368,8 @@ struct SpaceDirMigration {
 /// 0.7.32: every Space now shares the profile's global CEF request context (one cookie jar).
 /// Legacy per-Space Chromium profiles (`<profile>/space-<id>`, plus any `<profile>/spaces/`
 /// directory) are moved aside into `<profile>/spaces.bak-<stamp>/` instead of deleted, so the
-/// user's main profile (cookies, logins, bookmarks) is never touched and the owner can clean
-/// the backup up manually after verifying the upgrade.
+/// user's main profile (cookies, logins, bookmarks) is never touched. 0.7.38: `prune_spaces_backups`
+/// keeps only the newest backup and removes older ones on startup.
 fn migrate_space_dirs(profile_dir: &std::path::Path, stamp: &str) -> SpaceDirMigration {
     let mut report = SpaceDirMigration::default();
     let legacy = legacy_space_dirs(profile_dir);
@@ -414,6 +414,40 @@ fn migrate_space_dirs(profile_dir: &std::path::Path, stamp: &str) -> SpaceDirMig
             .unwrap_or_default()
     );
     report
+}
+
+/// 0.7.38: keep only the newest `spaces.bak-<stamp>` migration backup; older ones are full
+/// copies of the legacy per-Space profiles (hundreds of MB) and would otherwise pile up
+/// forever. Names are `YYYYMMDD-HHMMSS`, so lexicographic order is chronological.
+/// Returns `(removed_dirs, freed_bytes)`.
+fn prune_spaces_backups(profile_dir: &std::path::Path, keep: usize) -> (usize, u64) {
+    let mut backups: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(profile_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("spaces.bak-") && e.path().is_dir() {
+                backups.push((name, e.path()));
+            }
+        }
+    }
+    backups.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    while backups.len() > keep {
+        let (name, path) = backups.remove(0);
+        let bytes = dir_size_bytes(&path);
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+            freed = freed.saturating_add(bytes);
+            rmb_log!(
+                "[rmb-migrate] pruned old backup {name} ({} MB)",
+                bytes / (1024 * 1024)
+            );
+        } else {
+            rmb_log!("[rmb-migrate] failed to prune old backup {name}");
+        }
+    }
+    (removed, freed)
 }
 
 /// 0.7.32 startup cleanup: drop historical empty Spaces from spaces.json.
@@ -15246,7 +15280,8 @@ wrap_browser_process_handler! {
                 grant_loopback_network(&global_ctx);
             }
             // 0.7.32 startup migration: legacy per-Space Chromium profiles are moved aside
-            // into spaces.bak-<stamp>/ (never deleted); spaces.json is backed up first.
+            // into spaces.bak-<stamp>/ (0.7.38: only the newest backup is kept, older ones are
+            // pruned below); spaces.json is backed up first.
             let startup_stamp = backup::local_stamp();
             let mut spaces_backed_up = false;
             if !legacy_space_dirs(&profile_dir).is_empty() {
@@ -15255,6 +15290,21 @@ wrap_browser_process_handler! {
                     spaces_backed_up = true;
                 }
                 let _ = migrate_space_dirs(&profile_dir, &startup_stamp);
+            }
+            // 0.7.38: old `spaces.bak-*` backups (each a full old-profile copy, hundreds of
+            // MB) are pruned on startup in the background; only the newest one is kept.
+            {
+                let p = profile_dir.clone();
+                std::thread::spawn(move || {
+                    let (removed, freed) = prune_spaces_backups(&p, 1);
+                    if removed > 0 {
+                        rmb_log!(
+                            "[rmb-migrate] pruned {} old backup(s), {} MB freed",
+                            removed,
+                            freed / (1024 * 1024)
+                        );
+                    }
+                });
             }
 
             // --- tab-bar controls (ego layout) ---
@@ -17158,6 +17208,40 @@ mod tests {
         // Main profile data is never touched.
         assert!(dir.join("Default").join("Cookies").exists());
         assert!(legacy_space_dirs(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_spaces_backups_keeps_only_the_newest() {
+        let dir = std::env::temp_dir().join(format!(
+            "rmb-space-prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let old = dir.join("spaces.bak-20261228-100000");
+        let new = dir.join("spaces.bak-20261229-095040");
+        std::fs::create_dir_all(old.join("space-1")).unwrap();
+        std::fs::write(old.join("space-1").join("Cache"), vec![0u8; 4096]).unwrap();
+        std::fs::create_dir_all(new.join("space-2")).unwrap();
+        std::fs::write(new.join("space-2").join("Preferences"), b"{}").unwrap();
+        std::fs::create_dir_all(dir.join("Default")).unwrap();
+        std::fs::create_dir_all(dir.join("not-a-backup")).unwrap();
+        std::fs::create_dir_all(dir.join("space-3")).unwrap();
+
+        let (removed, freed) = prune_spaces_backups(&dir, 1);
+        assert_eq!(removed, 1);
+        assert!(freed >= 4096);
+        assert!(!old.exists(), "older backup must be removed");
+        assert!(new.join("space-2").join("Preferences").exists());
+        assert!(dir.join("Default").exists());
+        assert!(dir.join("not-a-backup").exists());
+        assert!(dir.join("space-3").exists(), "live profile dirs are untouched");
+
+        let (removed2, _) = prune_spaces_backups(&dir, 1);
+        assert_eq!(removed2, 0, "idempotent when only one backup is left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
