@@ -165,6 +165,11 @@ def main():
         assert s0["taskActive"] is True and s0["space"] == task_space_id, s0
         wait_until(lambda: any(w[2][0] >= 600 and w[2][1] >= 400 for w in visible_windows_of_pid(shell_pid)),
                    15, desc="visible main window of the cold-started shell")
+        # 0.7.37: the Agent window starts hidden (silent background task); the user opens it
+        # from the Space list (`/control/space?op=use`).
+        assert find_visible_window(title)[0] is None, "Agent window must start hidden (silent background)"
+        used = ctl_request(ctl_port, "POST", f"/control/space?op=use&id={task_space_id}")
+        assert used.get("ok"), used
         hwnd, wtitle = wait_until(
             lambda: find_visible_window(title)[0] and find_visible_window(title), 15, desc="visible Agent window"
         )

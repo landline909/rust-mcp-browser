@@ -228,6 +228,12 @@ def main():
         assert st.get("ok") and st["space"]["id"] > 0, st
         task_space_id = st["space"]["id"]
         assert task_space_id != main_space_id, (task_space_id, main_space_id)
+        # 0.7.37: the Agent window starts hidden — silent background task, never a pop-up.
+        # The user opens it from the Space list / overview (`/control/space?op=use`), and it
+        # becomes a normal visible window again.
+        assert find_visible_window(TITLE)[0] is None, "Agent window must start hidden (silent background)"
+        used = ctl_request(CTL_PORT, "POST", f"/control/space?op=use&id={task_space_id}")
+        assert used.get("ok"), used
         hwnd, wtitle = wait_until(
             lambda: find_visible_window(TITLE)[0] and find_visible_window(TITLE), 12, desc="Agent window visible"
         )

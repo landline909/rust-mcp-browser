@@ -3054,14 +3054,22 @@ wrap_window_delegate! {
             let prev_fg = unsafe { GetForegroundWindow() };
             #[cfg(windows)]
             crate::place_agent_window(hwnd);
+            // 0.7.37: AI tasks run silently in the background (ego-style) — the Agent window is
+            // created hidden and out of the taskbar, so a task never pops a window over the
+            // user's work or steals focus. The user can open it any time from the Space list /
+            // overview: `focus_agent_window` restores a normal, visible window.
+            #[cfg(windows)]
+            crate::prepare_hidden_window_style(hwnd);
             window.show();
+            #[cfg(windows)]
+            crate::hide_main_window_native(hwnd);
             // 0.7.34: the task bar is the native GDI pill again (0.7.24–0.7.27 look), docked
             // bottom-centre of this window as a child; it follows the window's client size.
             #[cfg(windows)]
             crate::pill::init(hwnd, crate::pill_action);
-            // Do not steal keyboard focus from whatever the user was doing: the Agent window
-            // is visible and clickable, but the user's window keeps focus until they choose
-            // to interact with it.
+            // Never steal keyboard focus from whatever the user was doing: the Agent window
+            // is hidden by default, and even while being created the previous foreground
+            // window keeps focus.
             #[cfg(windows)]
             unsafe {
                 if !prev_fg.is_null() && prev_fg != hwnd as windows_sys::Win32::Foundation::HWND {
@@ -3294,7 +3302,29 @@ fn agent_window_exists(space_id: u64) -> bool {
     AGENT_WINDOWS.with(|cell| cell.borrow().iter().any(|w| w.space_id == space_id && w.window.as_ref().map(|w| w.is_closed() == 0).unwrap_or(false)))
 }
 
+/// 0.7.37: undo `prepare_hidden_window_style` when the user explicitly opens an Agent window
+/// from the Space list / overview — it becomes a normal taskbar window again.
+#[cfg(windows)]
+fn restore_shown_window_style(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    let h = hwnd as HWND;
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let app_window = 0x0004_0000isize; // WS_EX_APPWINDOW
+        let next = (ex & !(WS_EX_TOOLWINDOW as isize | WS_EX_NOACTIVATE as isize)) | app_window;
+        SetWindowLongPtrW(h, GWL_EXSTYLE, next);
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_shown_window_style(_hwnd: isize) {}
+
 /// Bring an Agent window to the foreground (e.g. Space chosen from the user's overview/history).
+/// 0.7.37: the window starts hidden (silent background task); this is the user's "open it" path,
+/// so it restores the normal window style and shows it.
 fn focus_agent_window(space_id: u64) -> bool {
     let hwnd = AGENT_WINDOWS.with(|cell| {
         cell.borrow()
@@ -3309,7 +3339,12 @@ fn focus_agent_window(space_id: u64) -> bool {
     #[cfg(windows)]
     unsafe {
         let h = hwnd as windows_sys::Win32::Foundation::HWND;
-        ShowWindow(h, windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW);
+        restore_shown_window_style(hwnd);
+        if IsIconic(h) != 0 {
+            ShowWindow(h, windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE);
+        } else {
+            ShowWindow(h, windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW);
+        }
         windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
     }
     true
@@ -3665,6 +3700,13 @@ fn agent_shield_target(space_id: u64) -> Option<((i32, i32, i32, i32), isize)> {
             return None;
         }
         let hwnd_w = hwnd as windows_sys::Win32::Foundation::HWND;
+        // 0.7.37: a hidden (silent background) Agent window has no on-screen page area — never
+        // arm the mouse/keyboard shields or the aura against an invisible window.
+        unsafe {
+            if IsWindowVisible(hwnd_w) == 0 || IsIconic(hwnd_w) != 0 {
+                return None;
+            }
+        }
         let mut origin = POINT::default();
         let mut rc = RECT::default();
         unsafe {
@@ -14738,19 +14780,25 @@ wrap_keyboard_handler! {
             &self,
             browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
-            _os_event: Option<&mut cef::sys::MSG>,
+            os_event: Option<&mut cef::sys::MSG>,
             _is_keyboard_shortcut: Option<&mut i32>,
         ) -> i32 {
             let Some(ev) = event else {
                 return 0;
             };
+            // 0.7.37: `os_event` is the native Windows MSG for keys that came from the real
+            // keyboard / IME (Some), and None for CDP-injected key events (`Input.dispatchKeyEvent`
+            // from the AI). The 0.7.33/0.7.36 page lock must only swallow *human* OS input — the
+            // AI's own CDP keys (browser_key: Enter / Tab / arrows / text) have to reach the
+            // locked Agent page, otherwise every `browser_key` call on a running task is dropped.
+            let from_os = os_event.is_some();
             if ev.type_ != KeyEventType::KEYDOWN && ev.type_ != KeyEventType::RAWKEYDOWN {
                 // 0.7.36: a CHAR (Windows WM_CHAR / IME result) carries no shell shortcut, so
                 // there is nothing to handle first — it is simply swallowed while the page is
                 // locked. 0.7.33 returned 0 here, which is why text still reached the locked
                 // Agent page (`keydown` count K stayed, `input.value` grew).
                 return match browser.map(|b| b.identifier()) {
-                    Some(bid) if page_key_locked(bid) => 1,
+                    Some(bid) if from_os && page_key_locked(bid) => 1,
                     _ => 0,
                 };
             }
@@ -14836,10 +14884,13 @@ wrap_keyboard_handler! {
             // main-window pages are never swallowed). This also swallows F5 / Ctrl+R / F12 /
             // Ctrl+Shift+I on the locked page so a stray refresh cannot wipe a form the AI is
             // filling; the shell shortcuts above (Ctrl+F/H/J/P/N, Ctrl+Shift+T, zoom, F11)
-            // still run first.
-            if let Some(bid) = browser.map(|b| b.identifier()) {
-                if page_key_locked(bid) {
-                    return 1;
+            // still run first. 0.7.37: only OS input is swallowed — CDP-injected key events
+            // (os_event None) pass through so the AI's `browser_key` works on its own page.
+            if from_os {
+                if let Some(bid) = browser.map(|b| b.identifier()) {
+                    if page_key_locked(bid) {
+                        return 1;
+                    }
                 }
             }
             0
@@ -15682,7 +15733,7 @@ const NO_HTTPS_UPGRADE_FEATURES: &[&str] = &[
 /// Merge our `--disable-features` entries with any value already on the command line
 /// (deduplicated, existing entries kept first). `hidden` also turns off native window
 /// occlusion so a hidden automation window keeps painting frames for CDP screenshots.
-fn disable_features_value(existing: &str, hidden: bool) -> String {
+fn disable_features_value(existing: &str, _hidden: bool) -> String {
     let mut out: Vec<String> = existing
         .split(',')
         .map(|s| s.trim().to_string())
@@ -15693,7 +15744,11 @@ fn disable_features_value(existing: &str, hidden: bool) -> String {
             out.push((*feat).to_string());
         }
     }
-    if hidden && !out.iter().any(|x| x == "CalculateNativeWinOcclusion") {
+    // 0.7.37: always off — Windows' native occlusion tracking stops painting frames for
+    // covered / minimized / hidden windows, which makes `Page.captureScreenshot`
+    // (`captureBeyondViewport: true`, full_page) stall waiting for a new frame. Agent windows
+    // now also start hidden (silent background tasks), so every window keeps painting.
+    if !out.iter().any(|x| x == "CalculateNativeWinOcclusion") {
         out.push("CalculateNativeWinOcclusion".to_string());
     }
     out.join(",")
@@ -15850,18 +15905,17 @@ wrap_app! {
                         cmd.append_switch(Some(&no_gpu));
                     }
                 }
-                if hidden_launch() {
-                    // A hidden window must keep painting frames for CDP screenshots: stop
-                    // Chromium from throttling / occluding renderers of an invisible window.
-                    for name in [
-                        "disable-background-timer-throttling",
-                        "disable-backgrounding-occluded-windows",
-                        "disable-renderer-backgrounding",
-                    ] {
-                        let s = CefString::from(name);
-                        if cmd.has_switch(Some(&s)) == 0 {
-                            cmd.append_switch(Some(&s));
-                        }
+                // 0.7.37: always keep occluded / hidden windows painting (full-page CDP
+                // screenshots stall when Chromium stops producing frames for them); Agent
+                // windows now also start hidden by default.
+                for name in [
+                    "disable-background-timer-throttling",
+                    "disable-backgrounding-occluded-windows",
+                    "disable-renderer-backgrounding",
+                ] {
+                    let s = CefString::from(name);
+                    if cmd.has_switch(Some(&s)) == 0 {
+                        cmd.append_switch(Some(&s));
                     }
                 }
                 // Keep the user's `http://` addresses on http (no HTTPS-First / HTTPS-Upgrades
@@ -16897,12 +16951,18 @@ mod tests {
         for f in ["HttpsUpgrades", "HttpsFirstMode", "HttpsOnlyMode"] {
             assert!(list.contains(&f), "{f} missing from {v}");
         }
-        assert!(!list.contains(&"CalculateNativeWinOcclusion"));
+        // 0.7.37: occlusion tracking is off in every launch (hidden / occluded windows must
+        // keep painting frames for CDP full-page screenshots).
+        assert!(list.contains(&"CalculateNativeWinOcclusion"));
         let merged = disable_features_value("Foo, HttpsUpgrades", true);
         let list2: Vec<&str> = merged.split(',').collect();
         assert_eq!(list2[0], "Foo");
         assert_eq!(list2.iter().filter(|x| **x == "HttpsUpgrades").count(), 1);
         assert!(list2.contains(&"CalculateNativeWinOcclusion"));
+        assert_eq!(
+            list2.iter().filter(|x| **x == "CalculateNativeWinOcclusion").count(),
+            1
+        );
     }
 
     #[test]

@@ -382,7 +382,11 @@ impl BrowserServer {
             .unwrap_or_else(browser::default_start_title);
         let prev_space = browser::current_space_id();
         browser::set_task_title(&task_title);
-        if let Some(ack) = browser::control_task("start", Some(&task_title)) {
+        // 0.7.37: check stopped / takeover BEFORE creating anything, but announce the task title
+        // after `new_ai_space`: the shell's `/control/task?op=start` overwrites `task_title`, so
+        // doing it first made `new_ai_space`'s same-title match see the *new* title and reuse
+        // the old task Space even for a different task (start "B" while "A" was still active).
+        if let Some(ack) = browser::control_state_ack() {
             if ack.stopped {
                 return Err(ErrorData::invalid_request(browser::TASK_STOPPED_MSG.to_string(), None));
             }
@@ -396,6 +400,17 @@ impl BrowserServer {
         // 0.7.32: reuse the shell's live task Space when the name matches (same-title start
         // resumes after handoff with its pages intact); only a new Space clears tab handles.
         let space = browser::new_ai_space(Some(&task_title));
+        if let Some(ack) = browser::control_task("start", Some(&task_title)) {
+            if ack.stopped {
+                return Err(ErrorData::invalid_request(browser::TASK_STOPPED_MSG.to_string(), None));
+            }
+            if ack.taken_over {
+                return Err(ErrorData::invalid_request(
+                    browser::USER_TAKEOVER_MSG.to_string(),
+                    None,
+                ));
+            }
+        }
         if let Some((id, _)) = &space {
             if *id != prev_space {
                 // A new task Space starts with no AI tabs: don't carry the previous task's handles.

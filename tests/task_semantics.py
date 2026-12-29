@@ -295,20 +295,22 @@ def main() -> int:
         val = call("browser_eval", {"expression": "document.getElementById('out').textContent"})
         assert val == "hello-sem", val
 
-        # eval invalidated the refs → acting on go_ref must fail with stale_ref
-        expect_err("browser_act", {"steps": [{"op": "click", "target": go_ref}]}, "stale_ref", "browser_snapshot")
+        # 0.7.37: refs are bound to the element — `browser_eval` no longer invalidates them,
+        # so acting on go_ref from the earlier snapshot still works.
+        act2 = call("browser_act", {"steps": [{"op": "click", "target": go_ref}]})
+        assert all(s["ok"] for s in act2["steps"]), act2
 
-        # new snapshot issues fresh (monotonic) refs; old ones stay stale
+        # a new snapshot keeps the same refs for the same elements (no renumbering)
         snap2 = call("browser_snapshot", {})
         refs2 = {e["ref"] for e in snap2["elements"]}
-        assert refs1.isdisjoint(refs2), (refs1, refs2)
+        assert refs2 == refs1, (sorted(refs1), sorted(refs2))
         go_ref2 = {e.get("id"): e for e in snap2["elements"] if e.get("id")}["go"]["ref"]
-        assert go_ref2 not in refs1, go_ref2
+        assert go_ref2 == go_ref, (go_ref, go_ref2)
         call("browser_act", {"steps": [{"op": "click", "target": go_ref2}]})
 
-        # another snapshot → go_ref2 is stale now
+        # another snapshot does not stale it either
         call("browser_snapshot", {})
-        expect_err("browser_act", {"steps": [{"op": "click", "target": go_ref2}]}, "stale_ref", "browser_snapshot")
+        call("browser_act", {"steps": [{"op": "click", "target": go_ref2}]})
 
         # navigation drops the document: old refs cannot hit anything (unknown_ref / stale_ref)
         snap3 = call("browser_snapshot", {})

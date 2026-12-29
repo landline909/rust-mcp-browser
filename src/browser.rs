@@ -957,23 +957,27 @@ pub struct BrowserSession {
     profile_dir: PathBuf,
     /// Files already returned by `browser_downloads op=wait`, keyed by path -> (bytes, mtime ms).
     seen_downloads: Arc<std::sync::Mutex<HashMap<PathBuf, (u64, u64)>>>,
+    /// 0.7.37: wall-clock start of this MCP session. `browser_downloads list` on the default
+    /// folder only shows files that appeared since then, so the user's own Downloads no
+    /// longer floods the AI's list.
+    session_start_ms: u64,
     /// Network policy + request log shared by launch and attach modes.
     net: NetShared,
 }
 
 const SNAPSHOT_JS: &str = r#"(() => {
   const MAX = __MAX__;
-  // Refs are snapshot-scoped: every snapshot hands out fresh monotonic numbers and remembers
-  // the previous ones, so acting on an old ref yields a clear stale_ref instead of silently
-  // hitting whatever element now sits at that position.
-  const prev = globalThis.__rmbEls instanceof Map ? Array.from(globalThis.__rmbEls.keys()) : [];
-  if (prev.length) {
-    const old = globalThis.__rmbOldRefs instanceof Set ? globalThis.__rmbOldRefs : new Set();
-    for (const k of prev) old.add(k);
-    globalThis.__rmbOldRefs = old;
-  }
-  const els = new Map();
+  // 0.7.37: a ref is bound to the element, not to one snapshot. The same element keeps the
+  // same ref across snapshots and across `browser_eval` calls, so a plan can fill a form
+  // step by step (snapshot -> act -> snapshot -> act ...) without renumbering. A ref only
+  // goes stale when its element leaves the document (or the page navigates).
+  const els = globalThis.__rmbEls instanceof Map ? globalThis.__rmbEls : new Map();
+  const refOf = globalThis.__rmbRefOf instanceof WeakMap ? globalThis.__rmbRefOf : new WeakMap();
   globalThis.__rmbEls = els;
+  globalThis.__rmbRefOf = refOf;
+  for (const [k, v] of Array.from(els)) {
+    if (!v || !v.isConnected) els.delete(k);
+  }
   let seq = typeof globalThis.__rmbRefSeq === 'number' ? globalThis.__rmbRefSeq : 0;
   const clean = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
   const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="combobox"],[role="tab"],[contenteditable="true"],[onclick]';
@@ -1024,7 +1028,8 @@ const SNAPSHOT_JS: &str = r#"(() => {
       name = ariaName || label;
     }
     name = clean(name).slice(0, 80);
-    const ref = 'e' + (++seq);
+    let ref = refOf.get(el);
+    if (!ref) { ref = 'e' + (++seq); refOf.set(el, ref); }
     els.set(ref, el);
     const item = { ref: ref, tag: tag };
     if (role) item.role = role;
@@ -1042,7 +1047,7 @@ const SNAPSHOT_JS: &str = r#"(() => {
   return { title: document.title, url: location.href, count: items.length, elements_total: total,
            elements: items, text: text, text_len_total: fullText.length,
            text_truncated: fullText.length > 2000,
-           refs_note: 'refs 仅对本次快照有效；再拍快照或调用 browser_eval 后旧 ref 作废（stale_ref）' };
+           refs_note: 'ref 与元素绑定：同一元素跨快照 / browser_eval 保持同一编号；元素脱离文档或页面跳转后作废（stale_ref）' };
 })()"#;
 
 const CLICK_JS: &str = r#"(() => {
@@ -1052,8 +1057,6 @@ const CLICK_JS: &str = r#"(() => {
     if (globalThis.__rmbEls instanceof Map && globalThis.__rmbEls.has(t)) {
       el = globalThis.__rmbEls.get(t);
       if (!el || !el.isConnected) return { ok: false, error: 'stale_ref: ' + t + ' 元素已脱离文档（页面已变化），请重新 browser_snapshot' };
-    } else if (globalThis.__rmbOldRefs instanceof Set && globalThis.__rmbOldRefs.has(t)) {
-      return { ok: false, error: 'stale_ref: ' + t + ' 来自旧快照，请重新 browser_snapshot' };
     } else {
       return { ok: false, error: 'unknown_ref: ' + t + '（请重新 browser_snapshot）' };
     }
@@ -1075,8 +1078,6 @@ const FILL_JS: &str = r#"(() => {
     if (globalThis.__rmbEls instanceof Map && globalThis.__rmbEls.has(t)) {
       el = globalThis.__rmbEls.get(t);
       if (!el || !el.isConnected) return { ok: false, error: 'stale_ref: ' + t + ' 元素已脱离文档（页面已变化），请重新 browser_snapshot' };
-    } else if (globalThis.__rmbOldRefs instanceof Set && globalThis.__rmbOldRefs.has(t)) {
-      return { ok: false, error: 'stale_ref: ' + t + ' 来自旧快照，请重新 browser_snapshot' };
     } else {
       return { ok: false, error: 'unknown_ref: ' + t + '（请重新 browser_snapshot）' };
     }
@@ -1113,8 +1114,6 @@ const UPLOAD_CHECK_JS: &str = r#"(() => {
     if (globalThis.__rmbEls instanceof Map && globalThis.__rmbEls.has(t)) {
       el = globalThis.__rmbEls.get(t);
       if (!el || !el.isConnected) return { ok: false, error: 'stale_ref: ' + t + ' 元素已脱离文档（页面已变化），请重新 browser_snapshot' };
-    } else if (globalThis.__rmbOldRefs instanceof Set && globalThis.__rmbOldRefs.has(t)) {
-      return { ok: false, error: 'stale_ref: ' + t + ' 来自旧快照，请重新 browser_snapshot' };
     } else {
       return { ok: false, error: 'unknown_ref: ' + t + '（请重新 browser_snapshot）' };
     }
@@ -1142,18 +1141,6 @@ const UPLOAD_HANDLE_JS: &str = r#"(() => {
     el = document.querySelector(t);
   }
   return el || null;
-})()"#;
-
-/// Drop the current snapshot's ref table after arbitrary JS ran in the page, so stale refs
-/// can never resolve to an element whose position may have changed.
-const INVALIDATE_REFS_JS: &str = r#"(() => {
-  if (globalThis.__rmbEls instanceof Map) {
-    const old = globalThis.__rmbOldRefs instanceof Set ? globalThis.__rmbOldRefs : new Set();
-    for (const k of globalThis.__rmbEls.keys()) old.add(k);
-    globalThis.__rmbOldRefs = old;
-    globalThis.__rmbEls = new Map();
-  }
-  return true;
 })()"#;
 
 fn unix_millis() -> u128 {
@@ -1497,6 +1484,15 @@ pub fn default_download_dir() -> PathBuf {
         }
     }
     std::env::temp_dir().join("rmb-downloads")
+}
+
+/// 0.7.37: true for the browser's own error page URLs (unreachable host / connection refused).
+fn is_browser_error_url(u: &str) -> bool {
+    let l = u.trim().to_ascii_lowercase();
+    l.starts_with("chrome-error://")
+        || l.starts_with("edge-error://")
+        || l.starts_with("about:neterror")
+        || l.starts_with("chrome://network-error")
 }
 
 fn is_partial_name(name: &str) -> bool {
@@ -1931,6 +1927,7 @@ impl BrowserSession {
             state: Arc::new(Mutex::new(None)),
             profile_dir,
             seen_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_start_ms: unix_millis() as u64,
             net: NetShared::new(),
         }
     }
@@ -2439,6 +2436,14 @@ impl BrowserSession {
         }
         let url_now = tab.url().await;
         let title = tab.title().await;
+        // 0.7.37: an unreachable address used to come back as a "successful" open whose url is
+        // `chrome-error://chromewebdata/` and whose title is just the host name. Report it as
+        // an error so the caller knows the page never loaded.
+        if is_browser_error_url(&url_now) {
+            return Err(anyhow!(
+                "failed to open {url}: the page could not be loaded (browser error page)"
+            ));
+        }
         Ok(json!({ "tab": idx, "url": url_now, "title": title }))
     }
 
@@ -2457,8 +2462,9 @@ impl BrowserSession {
             return Err(dialog_open_error(&d));
         }
         let v = tab.eval(expression).await?;
-        // Arbitrary page JS may rewrite the DOM: refs from earlier snapshots are stale now.
-        let _ = tab.eval(INVALIDATE_REFS_JS).await;
+        // 0.7.37: refs stay valid across `browser_eval` — they are bound to the element and
+        // validated with `isConnected` when an action uses them, so a follow-up act on a ref
+        // from the last snapshot no longer fails with stale_ref just because eval ran.
         Ok(v)
     }
 
@@ -2632,8 +2638,30 @@ impl BrowserSession {
                 "dialog": d,
             }));
         }
-        let url_now = tab.url().await;
-        let title = tab.title().await;
+        // 0.7.37: read url + title in one evaluation (two separate evals raced a navigation in
+        // flight: title came from the new page while url was still the old one) and, while the
+        // page is still loading after a click/key that triggered navigation, give it a moment
+        // to settle before reporting.
+        let mut url_now = tab.url().await;
+        let mut title = tab.title().await;
+        for _ in 0..8 {
+            let Ok(v) = tab
+                .eval("({ u: location.href, t: document.title, r: document.readyState })")
+                .await
+            else {
+                break;
+            };
+            if let Some(u) = v.get("u").and_then(|x| x.as_str()) {
+                url_now = u.to_string();
+            }
+            if let Some(t) = v.get("t").and_then(|x| x.as_str()) {
+                title = t.to_string();
+            }
+            if v.get("r").and_then(|x| x.as_str()) != Some("loading") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
         Ok(json!({ "steps": done, "url": url_now, "title": title }))
     }
 
@@ -3062,15 +3090,35 @@ impl BrowserSession {
             Some(d) => PathBuf::from(d),
             None => default_download_dir(),
         };
+        // 0.7.37: without an explicit `dir`, the default folder is the user's real Downloads —
+        // list only files that appeared during this session (or that `wait` already returned)
+        // instead of dumping every file the user ever downloaded.
+        let session_scoped = dir.map(str::trim).filter(|s| !s.is_empty()).is_none();
+        let since = self.session_start_ms.saturating_sub(1_500);
+        let in_scope = |p: &Path, m: &std::fs::Metadata| -> bool {
+            if !session_scoped {
+                return true;
+            }
+            if modified_ms(m) >= since {
+                return true;
+            }
+            self.seen_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(p)
+        };
         match op {
             "list" => {
-                let mut items = scan_downloads(&dir_buf);
+                let mut items: Vec<(PathBuf, std::fs::Metadata)> =
+                    scan_downloads(&dir_buf).into_iter().filter(|(p, m)| in_scope(p, m)).collect();
                 items.sort_by_key(|(_, m)| std::cmp::Reverse(modified_ms(m)));
                 let files: Vec<Value> = items.iter().map(|(p, m)| download_entry(p, m)).collect();
                 Ok(json!({
                     "dir": dir_buf.display().to_string(),
                     "count": files.len(),
                     "files": files,
+                    "scope": if session_scoped { "session" } else { "dir" },
+                    "session_since_ms": if session_scoped { json!(self.session_start_ms) } else { Value::Null },
                 }))
             }
             "wait" => {
@@ -3137,6 +3185,18 @@ impl BrowserSession {
                         files.push(entry);
                     }
                     if start.elapsed() >= timeout {
+                        files.retain(|f| {
+                            if !session_scoped {
+                                return true;
+                            }
+                            let p = PathBuf::from(f.get("path").and_then(|x| x.as_str()).unwrap_or(""));
+                            f.get("modified_ms").and_then(|x| x.as_u64()).unwrap_or(0) >= since
+                                || self
+                                    .seen_downloads
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .contains_key(&p)
+                        });
                         files.sort_by(|a, b| {
                             b["modified_ms"]
                                 .as_u64()

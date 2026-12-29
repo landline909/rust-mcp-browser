@@ -79,6 +79,8 @@ impl DialogState {
 
 /// Maximum number of entries kept in the network log ring buffer.
 const NET_LOG_CAP: usize = 400;
+/// 0.7.37: longest URL kept verbatim in a network log entry (chat-friendly width).
+const NET_LOG_URL_MAX: usize = 140;
 
 #[derive(Clone, Debug)]
 pub struct MockRule {
@@ -102,6 +104,18 @@ struct NetInner {
 
 impl NetInner {
     fn push_log(&mut self, mut entry: Value) {
+        // 0.7.37: long URLs (tracking params, data: URLs, signed links) made every page of the
+        // network log hundreds of characters wide. Keep a readable prefix and record the full
+        // length separately; the un-truncated URL is still used for matching before logging.
+        if let Some(u) = entry.get("url").and_then(|x| x.as_str()).map(str::to_string) {
+            let n = u.chars().count();
+            if n > NET_LOG_URL_MAX {
+                let mut short: String = u.chars().take(NET_LOG_URL_MAX).collect();
+                short.push('…');
+                entry["url"] = json!(short);
+                entry["url_len"] = json!(n);
+            }
+        }
         self.seq += 1;
         entry["seq"] = json!(self.seq);
         entry["t"] = json!(unix_ms());

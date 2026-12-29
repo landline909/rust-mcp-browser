@@ -370,6 +370,11 @@ def main() -> int:
         task_space_id = st["space"]["id"]
         assert task_space_id != main_space_id, (task_space_id, main_space_id)
         mcp.tool_ok("browser_open", {"url": agent_url})
+        # 0.7.37: the Agent window starts hidden (silent background task). Open it the way a
+        # user does from the Space list before driving the on-screen mouse/keyboard checks.
+        assert find_visible_window(TITLE)[0] is None, "Agent window must start hidden (silent background)"
+        used = ctl_request(CTL_PORT, "POST", f"/control/space?op=use&id={task_space_id}")
+        assert used.get("ok"), used
         hwnd = wait_until(lambda: agent_hwnd() or None, 15, desc="Agent window visible")
         wait_page("agent", n=0, k=0, v="", desc="agent page loaded")
         rc = window_rect(hwnd)

@@ -44,39 +44,36 @@
 - 状态行本身不做任何拒绝；拒绝仍由既有守卫完成（接管 → `-32600 user_takeover`，终止 → `-32600 task_stopped`）。
 - 每次调用现查控制口（失败按未接管/未终止处理），所以用户点「接手」后的下一次结果就显示 `user_control`。
 
-## 2. 契约 B：快照作用域引用
+## 2. 契约 B：元素绑定引用（0.7.37 起）
 
-**一句话**：一批 ref 只属于产出它的那次 `browser_snapshot`；再用必须重新快照。
+**一句话**：ref 绑定到元素本身；同一元素跨多次 `browser_snapshot` 与 `browser_eval` 保持同一个 `eN`，只有元素脱离文档或页面跳转才作废。
 
 规则：
 
-1. **单调发号**：页面上下文维护 `__rmbRefSeq`，新快照从上次序号继续 `++seq`，产出 `e<seq>`。新快照不重号、不复用旧号。
-2. **作废旧批**：每开新快照，把上一批 `__rmbEls` 的键并入 `__rmbOldRefs`，再建新 `Map`。上一批 ref 从此只用于给出「旧快照」报错。
-3. **`browser_eval` 主动作废**：执行页面表达式后立刻在页面里跑 `INVALIDATE_REFS_JS`（当前键并入 `__rmbOldRefs`、清空 `__rmbEls`），因为任意页面 JS 都可能重排 DOM。
+1. **单调发号**：页面上下文维护 `__rmbRefSeq`；首次见到的元素分配下一个 `e<seq>`，用 `__rmbRefOf`（WeakMap 元素→ref）记住；已见过的元素沿用旧号。`__rmbEls`（Map ref→元素）保留当前文档里仍有效的 ref，快照时清掉已 `!isConnected` 的项。
+2. **快照不再重编号**：再拍快照，同一元素仍是原来的 ref；新出现的元素拿新号（`e(N+1)` …）。
+3. **`browser_eval` 不再作废**：执行页面表达式后不销毁 ref 表（0.7.36 及以前会跑 `INVALIDATE_REFS_JS`）。任意页面 JS 改了 DOM 也没关系——动作使用 ref 时检查 `el.isConnected`。
 4. **解析判定树**（`click` / `fill` / `upload` 目标；`^e\d+$` 形态才按 ref 走，其余一律当 CSS 选择器）：
 
 | 情况 | 结果 |
 |---|---|
-| 在当前 `__rmbEls` 且 `el.isConnected` | 正常使用 |
-| 在当前 `__rmbEls` 但 `!el.isConnected`（快照后被页面移除/替换） | `{ok:false, error:"stale_ref: eN 元素已脱离文档（页面已变化），请重新 browser_snapshot"}` |
-| 不在当前表、在 `__rmbOldRefs`（旧快照 / eval 作废） | `{ok:false, error:"stale_ref: eN 来自旧快照，请重新 browser_snapshot"}` |
-| 两边都没有（从未发过号，或页面已导航到新文档丢了表） | `{ok:false, error:"unknown_ref: eN（请重新 browser_snapshot）"}` |
+| 在 `__rmbEls` 且 `el.isConnected` | 正常使用 |
+| 在 `__rmbEls` 但 `!el.isConnected`（快照后 / JS 后元素被移除或替换） | `{ok:false, error:"stale_ref: eN 元素已脱离文档（页面已变化），请重新 browser_snapshot"}` |
+| 不在 `__rmbEls`（从未发过号，或页面已导航到新文档丢了表） | `{ok:false, error:"unknown_ref: eN（请重新 browser_snapshot）"}` |
 | 非 ref 形态且 `querySelector` 找不到 | `{ok:false, error:"element not found: <target>"}`（旧行为不变） |
 
-5. **导航**：新文档没有 `__rmbEls`/`__rmbOldRefs`，旧 ref 落到 `unknown_ref`（测试 B 段断言）。
+5. **导航**：新文档没有 `__rmbEls`，旧 ref 落到 `unknown_ref`（测试 B 段断言）。
 6. **新任务**（`browser_task start` 成功新建空间后）清空会话标签表（`reset_for_new_task`），新任务从 `tabs 1` 重新计，旧任务标签句柄不沿用。
 
 错误以**步骤结果** `{ok:false, error}` 返回（不抛协议错误），与「element not found」同一层；`browser_act` 中该步失败后后续步骤是否执行沿用既有语义。
 
-**与 ego 的有意差异**（RMB 更严）：
+**与 ego 的对比**：
 
-| 场景 | ego 实测 | RMB |
+| 场景 | ego 实测 | RMB（0.7.37） |
 |---|---|---|
-| 再拍一次快照 | 旧 ref 仍可用（句柄式，元素保号） | 上一批立即作废（`stale_ref`） |
-| 页面 JS | `page.evaluate` 不清 ref；只有 `page.cdp` 清 | `browser_eval` 后立即作废 |
+| 再拍一次快照 | 旧 ref 仍可用（元素保号） | 同一元素保号、旧 ref 仍可用；新元素取新号 |
+| 页面 JS | `page.evaluate` 不清 ref | `browser_eval` 不清 ref |
 | 脱离节点 | 等 3 s 后报 `element is not connected` | 立即 `stale_ref` |
-
-理由：MCP 工具面向的调用方按「快照 → 动作」循环工作，旧 ref 指向的位置随时可能被新元素占住；宁可以明确 `stale_ref` 要求重拍，也不让旧 ref 静默点到别的东西。
 
 ## 3. 契约 C：`finish({ keep })` —— `browser_task action=end`
 
@@ -142,7 +139,7 @@ python tests/task_semantics.py \
 
 | 文件 | 改动 |
 |---|---|
-| `src/browser.rs` | `AI_TASK_FINISHED`；`SNAPSHOT_JS` 单调 `eN` + 旧批入 `__rmbOldRefs`；`CLICK_JS` / `FILL_JS` / `UPLOAD_CHECK_JS` / `UPLOAD_HANDLE_JS` 的 ref 判定树 → `stale_ref` / `unknown_ref`；`INVALIDATE_REFS_JS` + `eval()` 后作废；`state_line()` / `reset_for_new_task()` / `finish_task(keep)` |
+| `src/browser.rs` | `AI_TASK_FINISHED`；`SNAPSHOT_JS` 元素绑定 ref（`__rmbRefOf` WeakMap + 单调 `eN`，跨快照/`browser_eval` 保持）；`CLICK_JS` / `FILL_JS` / `UPLOAD_CHECK_JS` / `UPLOAD_HANDLE_JS` 的 ref 判定树（`isConnected` → `stale_ref`，缺表 → `unknown_ref`）；`state_line()` / `reset_for_new_task()` / `finish_task(keep)` |
 | `src/main.rs` | `TaskParams.keep`；`with_state` 给 `task/open/snapshot/act/tabs` 结果附 `state`；`browser_task end` 切到 `finish_task` 并加守卫；`start` 成功后 `reset_for_new_task`；工具描述同步 |
 | `shell/src/main.rs` | `RmbAiSpaceTask` 增 `op=close`；`close_space_now(id)`；`/control/space` 路由注释 |
 | `tests/task_semantics.py` | 新增端到端护栏（A / B / A2 / C1–C4） |
@@ -603,3 +600,49 @@ python tests/task_semantics.py \
 **第三层（`shell/src/shield.rs` 的 `WH_KEYBOARD_LL`）**：与鼠标盾同一处布防/撤防（`shield::update`，UI 线程）。布防期间、前台窗口就是被锁的 Agent 顶层窗、且 Agent 窗的 CEF 文本控件（地址栏）**没有**焦点（`main.rs::agent_chrome_text_focused()` → `View::from(&dw.address).has_focus()`）时：在消息投递前吞掉按键（`key_swallowed_on_locked_page(vk, ctrl_or_alt)`），输入法根本收不到，也就不会提交文本。放行规则：修饰键本身、`Esc`、`F1–F24`、任何带 Ctrl/Alt 的组合键（壳快捷键照旧先处理，再由 CEF 键盘锁决定页面是否接收）；其余按键（字母/数字/空格/回车/退格/Tab/方向/小键盘/`VK_PROCESSKEY` 等）一律吞掉。**地址栏有焦点时全部放行**——锁定期间在 Agent 窗地址栏打字（含中文输入法）照常。
 
 日志（节流 1 秒/条）：`[rmb-shield] key blocked at locked page vk=0x.. msg=0x..`、`[rmb-shield] key passed to chrome focus vk=0x.. msg=0x..`；被吞按键同时闪一次胶囊提示（复用 `note_shield_block`）。单测 `keyboard_shield_swallows_text_keys_but_keeps_shortcuts_and_modifiers`（`shield.rs` 内 1 条）。`tests/agent_input_lock.py` 新增 **[D2]**：锁定期间点 Agent 窗地址栏打字必须放行（日志出现 `key passed to chrome focus`，找不到地址栏或按键被吞即失败）；`[D]` 要求 `K` 与 `V` 都不变。Windows 真机：`AGENT INPUT LOCK OK`（A–G、D2、Z 全过），shell `cargo test` 104 passed。
+
+## 14. 0.7.37：后台静默 Agent 窗 + browser_key 修复 + 全页截图/细节修复（2026-12-29）
+
+依据：普通用户 18 项实测报告（2026-12-29）——`browser_key` 失效、`full_page` 截图超时、AI 任务时前台弹窗、以及 act url 滞后 / 快照 ref 重编号 / 网络 URL 过长 / downloads 混入用户文件 / 打不开的地址不报错。
+
+### 14.1 browser_key 失效（根因与修复）
+
+- **根因**：0.7.33 的页面输入锁 `page_key_locked(browser_id)` 在 `RmbKeyboardHandler::on_pre_key_event`（P0.7.36 又在 `RmbInputHandler::on_pre_keyboard_event`）把**所有**发往 Busy 状态 Agent 页面的按键都返回 1 吞掉；而 MCP 的 `browser_key` 走 CDP `Input.dispatchKeyEvent`，在 CEF 里同样会先经过这两个回调。实测（`tests/out/_probe_key3.py`）：Busy 下 Agent 页 session `K=0, value=''`，主窗未锁页 session `K=2, value='a'`；`POST /control/takeover` 后 Agent 页也 `K=2, value='a'` → 锁把 CDP 注入一并吞了。
+- **修复**：CEF `KeyboardHandler::OnPreKeyEvent` 的 `os_event` 参数对真实键盘 / IME 事件是 Windows `MSG`（`Some`），对 CDP 注入是 `None`。`on_pre_key_event` 及非 keydown 分支只在 `os_event.is_some()` 且 `page_key_locked(bid)` 时返回 1；`RmbInputHandler::on_pre_keyboard_event` 保持原逻辑（CDP keyDown-with-text 不产生独立 CHAR，字符由 keydown 自身带入；实测放行后文本正常写入）。
+- **验证**：`_probe_key3.py`（新 shell）Busy 下两个 session 均 `K=2, value='a'`；隐藏 Agent 窗下经 MCP `browser_open` + `browser_key(Enter)` + `browser_key(a)` → `K=2, value='a'`。人类真实按键路径未变：`WH_KEYBOARD_LL` 盾（`shield.rs`）与 `char_lock` 子类化只处理 OS 消息，`tests/agent_input_lock.py` 的锁定断言保持成立（脚本已更新为先显示任务窗）。
+
+### 14.2 AI 任务后台静默（Agent 窗默认隐藏）
+
+- `RmbAgentWindowDelegate::on_window_created`：`place_agent_window` 后 `prepare_hidden_window_style(hwnd)`（`WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE`、去 `WS_EX_APPWINDOW`）→ `window.show()` → `hide_main_window_native(hwnd)`（`SW_HIDE`），并保持 `SetForegroundWindow(prev_fg)` 不抢焦点。
+- 用户打开路径不变：Space 列表 / 总览选中该空间 → `switch_space_now` → `focus_agent_window(space_id)` → 新增 `restore_shown_window_style` 恢复普通窗口样式，最小化则 `SW_RESTORE`，再 `ShowWindow`+`SetForegroundWindow`。`/control/space?op=use` 是这条路径的控制口入口。
+- `agent_shield_target` 增加 `IsWindowVisible(hwnd)==0 || IsIconic(hwnd)!=0` → 返回 `None`：隐藏/最小化时不布防鼠标盾、键盘盾/字符锁与窗口光效（`apply_control_ui` 既定分支自动 disarm）。指针动作气泡原本已检查 `IsWindowVisible`。
+- **出帧保障**：`on_before_command_line_processing` 把 `disable-background-timer-throttling` / `disable-backgrounding-occluded-windows` / `disable-renderer-backgrounding` 改为全进程常开；`disable_features_value` 恒加 `CalculateNativeWinOcclusion`（单测同步改为断言恒含）。隐藏或被他窗遮挡的 Agent 窗仍持续产生新帧，CDP 视口/全页截图可用（隔离 MCP 探针：隐藏窗打开页面 + `browser_screenshot full_page:true` 0.35s/0.89s 成功；40000px 长页 4.75s 成功）。这同时针对用户报告的「`full_page:true` 在 `Page.captureScreenshot` 超时」：`captureBeyondViewport` 需要新帧，窗口被遮挡时 Chromium 停帧 → 20s 等不到响应（本机可见/前台窗口下无法复现，根因按遮挡停帧处理）。
+- **测试适配**：`tests/agent_window_lifecycle.py` / `tests/agent_input_lock.py` / `tests/mcp_cold_start.py` 改为先断言任务窗隐藏，再 `POST /control/space?op=use&id=<taskSpace>` 显示后继续原 UI 步骤。
+
+### 14.3 其余五项实测问题
+
+- **act url 一拍滞后**：`BrowsingSession::act` 末尾改为单次 eval 同时取 `{u:location.href, t:document.title, r:document.readyState}`；`r === "loading"` 时最多再等 8×150ms 再返回，避免 url 与 title 来自不同页面。
+- **快照 ref 稳定**：见 §2（元素绑定 ref，跨快照与 `browser_eval` 保持编号；元素脱离文档 `stale_ref`，跳转新文档 `unknown_ref`）；`tests/task_semantics.py` B 段同步更新。
+- **network log URL 截断**：`src/cdp.rs::NetInner::push_log` 对 `url` 超过 `NET_LOG_URL_MAX`（140 字符）保留前缀 + `…`，并写 `url_len`。
+- **downloads list 隔离**：`BrowserSession` 增 `session_start_ms`；`downloads()` 不传 `dir` 时 `scope:/"session/"`，只列 `mtime >= session_start_ms - 1500`（或 `wait` 返回过）的文件；`wait` 超时返回的 `files` 同样过滤；传 `dir` 时 `scope:/"dir/"` 列全目录。
+- **打不开的地址报错**：`open()` 读取最终 url，命中 `chrome-error://` / `edge-error://` / `about:neterror` / `chrome://network-error` 时返回错误 `failed to open <url>: the page could not be loaded (browser error page)`（`is_browser_error_url`）。
+- **附带修复**：`browser_task action=start` 改为先预检 stopped/taken_over → `new_ai_space` → 再 `/control/task?op=start`（原顺序先写 `task_title` 使同名判定命中旧空间，导致不同名新任务复用旧任务空间；`task_semantics.py` C1 断言 `sid_keep != sid_a` 暴露此问题）。
+
+### 14.4 变更文件（0.7.37）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/main.rs` | `RmbKeyboardHandler::on_pre_key_event` 输入锁仅限 OS（`os_event.is_some()`）；Agent 窗默认隐藏 + `restore_shown_window_style` + `focus_agent_window` 恢复样式/SW_RESTORE；`agent_shield_target` 可见性检查；后台出帧开关常开 + `disable_features_value` 恒含 `CalculateNativeWinOcclusion`；相关单测更新 |
+| `src/browser.rs` | 稳定 ref JS（`SNAPSHOT_JS` / 动作 JS / `eval` 不再作废）；`act` 状态读取防滞后；`open()` 错误页报错；`downloads` 会话范围（`session_start_ms`）；`is_browser_error_url` |
+| `src/cdp.rs` | `NET_LOG_URL_MAX=140`；`push_log` URL 截断 + `url_len` |
+| `src/main.rs` | `browser_task start` 预检/建空间/注标题顺序修复 |
+| `tests/task_semantics.py` | B 段改为稳定 ref 语义（eval 不作废、快照不重编号） |
+| `tests/agent_window_lifecycle.py` / `tests/agent_input_lock.py` / `tests/mcp_cold_start.py` | 先断言 Agent 窗隐藏，再 `/control/space?op=use` 显示 |
+| `README.md` / `docs/task-semantics.md` / 版本文件 | 0.7.37 口径与版本号 |
+
+### 14.5 验证（本机）
+
+- shell 单测 **104 passed**；MCP 单测 **6 passed**。
+- `tests/task_semantics.py` → `TASK SEMANTICS OK`；`tests/task_space_isolation.py` → `TASK SPACE ISOLATION OK`；`tests/smoke.py` → `SMOKE OK`；`tests/mcp_cold_start.py` → `COLD START OK`。
+- 隔离探针 `tests/out/_probe_key3.py` / `_probe_hidden_agent.py` / `_probe_fixes.py` / `_probe_mcp_shot.py` / `_probe_shot.py`（均为临时文件，发布前清理）。
+- 未跑：`tests/agent_input_lock.py` / `tests/agent_window_lifecycle.py` 的真鼠标/真键盘段——当前执行环境无交互前台（`GetForegroundWindow()==0`，截屏失败）；脚本已按新语义更新，需在有桌面的会话复跑。
