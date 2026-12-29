@@ -18,7 +18,7 @@ REL_DIR="${REL_DIR:-D:/AI/workbuddy/tools/cef-probe/target/x86_64-pc-windows-msv
 MCP_REL_DIR="${MCP_REL_DIR:-$REL_DIR}"
 OUT_DIR="${OUT_DIR:-D:/AI/workbuddy/tools/rmb-setup}"
 PAYLOAD="${PAYLOAD_DIR:-D:/AI/workbuddy/tools/rmb-payload}"
-VER="0.7.41"
+VER="0.7.42"
 
 rm -rf "$PAYLOAD"; mkdir -p "$PAYLOAD/locales" "$OUT_DIR"
 for f in rmb-shell.exe libcef.dll chrome_elf.dll d3dcompiler_47.dll dxcompiler.dll \

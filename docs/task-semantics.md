@@ -777,3 +777,40 @@ python tests/task_semantics.py \
   - 点击下载后 0.2s 内右下角出现气泡；下载中卡片截图（进度环 20%、`20% · 58.6 KB / 293.0 KB`、进度条）；完成后卡片截图（绿勾、`下载完成`、`11.8 KB · 已保存到下载文件夹`、`打开`/`打开文件夹`）；
   - 真实点击「打开文件夹」→ Explorer 打开下载目录并收起卡片；真实点击 ✕ → 立即收起；
   - 完成态无操作 10 秒后自动隐藏（验证 21s 时已不可见）；二次下载生成 `模板 (1).xlsx`；暗色主题渲染正常；日志无 `UpdateLayeredWindow failed`。
+
+## 19. 0.7.42：修复点下载气泡「打开」导致 UI 线程自死锁（无响应白屏）
+
+### 19.1 现象
+
+- 0.7.41 里在右下角下载完成气泡上点「打开」或「打开文件夹」后，整个浏览器窗口变白、不响应，Windows 报「应用程序没有响应」；被杀进程前主窗口标题仍在、下载卡片仍可见、UI 线程全部在 `Wait`。
+- 触发条件是「打开」的目标是带 `Zone.Identifier`（ZoneId=3，来自网络的 exe 等）：`ShellExecuteW` 会弹出「打开文件 - 安全警告」对话框。
+
+### 19.2 根因
+
+`shell/src/dl_toast.rs` 的 `wnd_proc` 在 `WM_LBUTTONDOWN` 分支里持 `TOAST` 互斥锁调用 `on_click` → `crate::shell_open`（`ShellExecuteW`）。安全警告框在 `ShellExecuteExW` 内部泵嵌套消息循环，后续消息回到同一线程的 `wnd_proc`；任何需要 `TOAST.lock()` 的分支（再次 `WM_LBUTTONDOWN`、`WM_MOUSEMOVE`、`WM_TIMER`）都会在同一线程上等待这把锁 → **自死锁**。
+
+dbghelp 栈（UI 线程 tid 34216，主窗 `Chrome_WidgetWin_1`）：
+`NtWaitForAlertByThreadId ← RtlWaitOnAddress ← WaitOnAddress ← Mutex::lock_contended ← dl_toast::win::wnd_proc ← CallWindowProcW ← DispatchMessageW ← …CoWaitForMultipleHandles ← shdocvw ← windows.storage (CheckSmartScreenWithAltFile) ← SHELL32.ShellExecuteExW ← ShellExecuteW ← rmb_shell::shell_open ← dl_toast::win::wnd_proc ← CallWindowProcW ← DispatchMessageW ← libcef ← main`。
+
+### 19.3 修复（语义）
+
+- 点击命中与动作执行分离：`WM_LBUTTONDOWN` 在锁内只调用 `take_click(&mut Toast, x, y)`——命中则先 `hide_toast`（卡片立即消失）并返回 `(Action, path)`，出锁后再派发。
+- 「打开」/「打开文件夹」不再在 UI 线程/持锁期间执行：投递到 `spawn_shell` 新建的工作线程（线程内 `CoInitializeEx(None, COINIT_APARTMENTTHREADED)` → 执行 → `CoUninitialize()`），由该线程弹安全警告并等用户确认；UI 线程保持消息泵运转、窗口不冻结。
+- 「查看下载」仍直接 `open_downloads_window()`（不碰 Shell 对话框）。
+- `ACTING: AtomicBool` 作为动作派发中的重入闸：动作期间新的 `WM_LBUTTONDOWN` 直接忽略，`WM_MOUSEMOVE` / `WM_TIMER` 开头短路。
+- 所有 `TOAST.lock()` 用 `unwrap_or_else(|e| e.into_inner())`，即使某处 panic 毒化锁也不会连带把后续消息卡死。
+- `WM_MOUSEMOVE` 锁内补 `if !t.visible { return 0; }`，隐藏态不做命中测试。
+
+### 19.4 变更文件（0.7.42）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/dl_toast.rs` | `ACTING: AtomicBool`、`spawn_shell`（工作线程 STA + `CoInitializeEx`）、`take_click`（锁内命中 + 先隐藏）、`WM_LBUTTONDOWN` 锁外派发、`WM_MOUSEMOVE`/`WM_TIMER` 短路、锁毒化恢复 |
+| 版本文件 | `Cargo.toml` / `shell/Cargo.toml` / `build-installer.sh` / `rmb-browser.nsi` / `shell/rmb.rc` / 两个 `Cargo.lock` → 0.7.42 |
+| 文档 | `README.md`、本文件 §19、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md`、`update.json` |
+
+### 19.5 验证（0.7.42）
+
+- shell 单测 **108 passed**；MCP 单测 **6 passed**。
+- `mcp_cold_start.py` / `task_semantics.py` / `task_space_isolation.py` / `smoke.py` 全过。
+- 隔离实例探针（本地 HTTP 页 + `RMB_DOWNLOAD_DIR` + `RMB_USER_DATA_DIR`，按卡片实际 rect 反推缩放点按钮，`PostMessage(WM_LBUTTONDOWN)`）：下载完成态点击「打开」→ 系统默认程序新进程出现、卡片 `IsWindowVisible=false`、`SendMessageTimeout(main, WM_NULL, SMTO_ABORTIFHUNG)=True`；点击「打开文件夹」→ 新 `CabinetWClass` 资源管理器窗口出现、卡片收起；无 MOTW 的 txt 同样 PASS；日志无 `UpdateLayeredWindow failed`。

@@ -174,6 +174,7 @@ mod win {
     use crate::downloads;
     use crate::space_preview::{colorref, over};
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -578,6 +579,11 @@ mod win {
 
     static TOAST: Mutex<Option<Toast>> = Mutex::new(None);
     static REG: OnceLock<bool> = OnceLock::new();
+    /// 0.7.42: true while a click action is being dispatched (the TOAST lock is NOT held then).
+    /// Nested messages pumped by Windows (e.g. the security prompt that ShellExecute shows for
+    /// a freshly downloaded exe) arrive on this same thread and must be ignored instead of
+    /// touching the toast state re-entrantly.
+    static ACTING: AtomicBool = AtomicBool::new(false);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -592,10 +598,16 @@ mod win {
         match msg {
             WM_ERASEBKGND => 1,
             WM_MOUSEMOVE => {
+                if ACTING.load(Ordering::SeqCst) {
+                    return 0;
+                }
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let mut guard = TOAST.lock().unwrap();
+                let mut guard = TOAST.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(t) = guard.as_mut() {
+                    if !t.visible {
+                        return 0;
+                    }
                     if let Some(c) = t.content.as_ref() {
                         let g = geom(t.scale, c.kind);
                         let h = hit(&g, c.kind, x as f32, y as f32);
@@ -610,16 +622,40 @@ mod win {
                 0
             }
             WM_LBUTTONDOWN => {
+                // 0.7.42: never call shell_open / reveal / open_downloads_window while holding
+                // the TOAST lock. ShellExecute pumps a nested message loop for downloaded exes
+                // (zone / SmartScreen prompt); those messages come back into this wnd_proc on
+                // the same thread and would deadlock on the non-reentrant Mutex.
+                if ACTING.swap(true, Ordering::SeqCst) {
+                    return 0;
+                }
                 let x = (lparam & 0xFFFF) as i16 as f32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
-                let mut guard = TOAST.lock().unwrap();
-                if let Some(t) = guard.as_mut() {
-                    on_click(t, x, y);
+                let job = {
+                    let mut guard = TOAST.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.as_mut().and_then(|t| take_click(t, x, y))
+                };
+                match job {
+                    Some((Action::Open, path)) if !path.is_empty() => {
+                        spawn_shell(move || {
+                            let _ = crate::shell_open(&path);
+                        });
+                    }
+                    Some((Action::Reveal, path)) if !path.is_empty() => {
+                        spawn_shell(move || {
+                            let _ = crate::platform::reveal_in_explorer(&path);
+                        });
+                    }
+                    Some((Action::Downloads, _)) => {
+                        crate::ui_windows::open_downloads_window();
+                    }
+                    _ => {}
                 }
+                ACTING.store(false, Ordering::SeqCst);
                 0
             }
             WM_TIMER => {
-                if wparam == TIMER_ID {
+                if wparam == TIMER_ID && !ACTING.load(Ordering::SeqCst) {
                     tick();
                 }
                 0
@@ -1102,33 +1138,31 @@ mod win {
         }
     }
 
-    unsafe fn on_click(t: &mut Toast, x: f32, y: f32) {
-        let Some(c) = t.content.clone() else {
-            return;
-        };
+    /// Hit-test a click on the card. Hides the card immediately (so it is gone before any
+    /// shell call runs) and returns the action to perform — the caller releases the lock
+    /// first. `None` when the click missed every target.
+    unsafe fn take_click(t: &mut Toast, x: f32, y: f32) -> Option<(Action, String)> {
+        let c = t.content.clone()?;
         let g = geom(t.scale, c.kind);
-        let Some(action) = hit(&g, c.kind, x, y) else {
-            return;
-        };
-        match action {
-            Action::Open => {
-                if !c.path.is_empty() {
-                    let _ = crate::shell_open(&c.path);
-                }
-                hide_toast(t);
+        let action = hit(&g, c.kind, x, y)?;
+        hide_toast(t);
+        Some((action, c.path))
+    }
+
+    /// Run a ShellExecute-based action on a worker thread: ShellExecute pumps a nested message
+    /// loop while Windows checks a freshly downloaded exe, which has no business running
+    /// inside our window procedure (it froze the whole UI thread in 0.7.41).
+    fn spawn_shell(f: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                );
             }
-            Action::Reveal => {
-                if !c.path.is_empty() {
-                    let _ = crate::platform::reveal_in_explorer(&c.path);
-                }
-                hide_toast(t);
-            }
-            Action::Downloads => {
-                crate::ui_windows::open_downloads_window();
-                hide_toast(t);
-            }
-            Action::Close => hide_toast(t),
-        }
+            f();
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        });
     }
 
     fn tick() {
