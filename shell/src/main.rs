@@ -589,6 +589,13 @@ struct UiHandles {
     find_field: Textfield,
     find_label: LabelButton,
     find_open: bool,
+    /// 0.7.40 bottom download bar (hidden until a page download starts): file name + status
+    /// text, plus 打开 / 文件夹 / ✕ buttons acting on `download_bar_path`.
+    download_bar: Panel,
+    download_label: LabelButton,
+    download_open_btn: LabelButton,
+    download_reveal_btn: LabelButton,
+    download_bar_path: String,
 }
 
 impl UiHandles {
@@ -12147,6 +12154,37 @@ wrap_button_delegate! {
     impl ButtonDelegate {}
 }
 
+/// Text label of the bottom download bar (not clickable).
+wrap_button_delegate! {
+    struct RmbDlBarText {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 120, height: 24 }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+/// Download-bar buttons: 1 = 打开 file, 2 = 文件夹, 3 = 关闭下载栏.
+wrap_button_delegate! {
+    struct RmbDlBarBtn {
+        action: i32,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size {
+                width: if self.action == 3 { 24 } else { 52 },
+                height: 24,
+            }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            download_bar_action(self.action);
+        }
+    }
+}
+
 wrap_button_delegate! {
     struct RmbTabAudioButton {
         tab_id: u64,
@@ -14288,6 +14326,96 @@ wrap_display_handler! {
     }
 }
 
+/// Bottom download bar buttons: 1 = open the downloaded file, 2 = show it in Explorer,
+/// 3 = hide the bar (the toolbar 下载内容 button / Ctrl+J still opens the full list).
+fn download_bar_action(action: i32) {
+    if action == 3 {
+        UI.with(|cell| {
+            if let Some(ui) = cell.borrow().as_ref() {
+                ui.download_bar.set_visible(0);
+            }
+        });
+        return;
+    }
+    let path = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|u| u.download_bar_path.clone())
+            .unwrap_or_default()
+    });
+    if path.is_empty() {
+        return;
+    }
+    if action == 1 {
+        let _ = shell_open(&path);
+    } else {
+        let _ = platform::reveal_in_explorer(&path);
+    }
+}
+
+/// Post a UI task that repaints the download bar from the record `id` (0.7.40).
+/// `show` also un-hides the bar — set on download start so the click is never silent.
+fn schedule_download_bar(id: u32, show: bool) {
+    let mut task = RmbDownloadBarTask::new(id, show);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    struct RmbDownloadBarTask {
+        id: u32,
+        show: bool,
+    }
+    impl Task {
+        fn execute(&self) {
+            let item = DOWNLOADS.with(|cell| {
+                cell.borrow()
+                    .iter()
+                    .find(|x| x.id == self.id)
+                    .cloned()
+            });
+            let Some(it) = item else {
+                return;
+            };
+            UI.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(ui) = borrow.as_mut() else {
+                    return;
+                };
+                let text = truncate_label(&downloads::bar_text(&it), 72);
+                ui.download_label.set_text(Some(&CefString::from(text.as_str())));
+                ui.download_bar_path = it.path.clone();
+                let done = it.state == "done";
+                ui.download_open_btn.set_visible(if done { 1 } else { 0 });
+                ui.download_reveal_btn.set_visible(1);
+                if self.show {
+                    ui.download_bar.set_visible(1);
+                }
+                View::from(&ui.download_bar).invalidate_layout();
+            });
+        }
+    }
+}
+
+/// Avoid silently overwriting an existing file in the download folder (Chrome/Edge
+/// behaviour): `模板.xlsx` → `模板 (1).xlsx`, `模板 (2).xlsx`, …
+fn unique_download_path(dir: &std::path::Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    for n in 1..10_000u32 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
 /// Actions on a download row: 3 pause, 4 resume, 5 cancel, 6 retry (re-download from URL).
 pub(crate) fn download_action(id: u32, action: i32) {
     match action {
@@ -14306,16 +14434,23 @@ pub(crate) fn download_action(id: u32, action: i32) {
             }
         }
         6 => {
-            let url = DOWNLOADS.with(|cell| {
+            let old = DOWNLOADS.with(|cell| {
                 cell.borrow()
                     .iter()
                     .find(|x| x.id == id)
-                    .map(|x| x.url.clone())
+                    .cloned()
             });
-            if let Some(url) = url.filter(|u| !u.is_empty()) {
-                if let Some(host) = main_browser().and_then(|b| b.host()) {
-                    host.start_download(Some(&CefString::from(url.as_str())));
-                    dbg_ui!("[rmb-download] retry id={id} url={url}");
+            if let Some(old) = old {
+                if !old.url.is_empty() {
+                    // Retry re-downloads into the same name: drop the leftover partial file
+                    // first, otherwise `unique_download_path` would pick "name (1)".
+                    if matches!(old.state.as_str(), "interrupted" | "canceled") && !old.path.is_empty() {
+                        let _ = std::fs::remove_file(&old.path);
+                    }
+                    if let Some(host) = main_browser().and_then(|b| b.host()) {
+                        host.start_download(Some(&CefString::from(old.url.as_str())));
+                        dbg_ui!("[rmb-download] retry id={id} url={}", old.url);
+                    }
                 }
             }
         }
@@ -14459,7 +14594,11 @@ wrap_download_handler! {
                 .unwrap_or_else(|| "download".to_string());
             let dir = configured_downloads_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let path = dir.join(safe_download_name(&suggested));
+            let path = unique_download_path(&dir, &safe_download_name(&suggested));
+            let file_name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| safe_download_name(&suggested));
             dbg_ui!(
                 "[rmb-download] before name={suggested} path={}",
                 path.display()
@@ -14474,7 +14613,7 @@ wrap_download_handler! {
                         &mut cell.borrow_mut(),
                         downloads::Item {
                             id,
-                            name: safe_download_name(&suggested),
+                            name: file_name,
                             path: path_string.clone(),
                             url,
                             received: item.received_bytes(),
@@ -14485,6 +14624,7 @@ wrap_download_handler! {
                     );
                 });
                 ui_windows::schedule_downloads_refresh();
+                schedule_download_bar(id, true);
             }
             callback.cont(Some(&CefString::from(path_string.as_str())), 0);
             1
@@ -14515,10 +14655,13 @@ wrap_download_handler! {
                 "downloading"
             };
             dbg_ui!(
-                "[rmb-download] updated path={path} received={} total={} percent={} state={state}",
+                "[rmb-download] updated path={path} received={} total={} percent={} state={state} valid={} in_progress={} complete={}",
                 item.received_bytes(),
                 item.total_bytes(),
-                item.percent_complete()
+                item.percent_complete(),
+                item.is_valid(),
+                item.is_in_progress(),
+                item.is_complete()
             );
             if let Some(cb) = callback {
                 DOWNLOAD_CTRL.with(|cell| {
@@ -14534,7 +14677,17 @@ wrap_download_handler! {
                 let mut list = cell.borrow_mut();
                 let prev = list.iter().find(|x| x.id == id).cloned().unwrap_or_default();
                 let path = if path.is_empty() { prev.path.clone() } else { path };
-                let name = if name.is_empty() { prev.name.clone() } else { safe_download_name(&name) };
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if name.is_empty() {
+                            prev.name.clone()
+                        } else {
+                            safe_download_name(&name)
+                        }
+                    });
                 let url = if url.is_empty() { prev.url.clone() } else { url };
                 downloads::upsert(
                     &mut list,
@@ -14551,6 +14704,7 @@ wrap_download_handler! {
                 );
             });
             ui_windows::schedule_downloads_refresh();
+            schedule_download_bar(id, false);
         }
     }
 }
@@ -15636,6 +15790,91 @@ wrap_browser_process_handler! {
             bookmarks_bar.set_visible(0);
             let (find_bar, find_field, find_label) =
                 ui_windows::build_find_bar().expect("create find bar");
+
+            // --- 0.7.40 bottom download bar: hidden until a page download starts ---
+            let download_bar = panel_create(None).expect("create download bar");
+            download_bar.set_background_color(ui_theme::colors().toolbar);
+            let download_bar_layout = download_bar
+                .set_to_box_layout(Some(&BoxLayoutSettings {
+                    horizontal: 1,
+                    between_child_spacing: 6,
+                    inside_border_insets: Insets { top: 4, left: 12, bottom: 4, right: 12 },
+                    cross_axis_alignment: AxisAlignment::CENTER,
+                    default_flex: 0,
+                    ..Default::default()
+                }))
+                .expect("download bar layout");
+            let mut dl_text_delegate = RmbDlBarText::new();
+            let download_label =
+                label_button_create(Some(&mut dl_text_delegate), Some(&CefString::from("")))
+                    .expect("create download bar label");
+            download_label.set_font_list(Some(&CefString::from(UI_FONT)));
+            download_label.set_background_color(ui_theme::colors().toolbar);
+            for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                download_label.set_text_color(state, ui_theme::colors().text_active);
+            }
+            download_label.set_horizontal_alignment(HorizontalAlignment::LEFT);
+            let mut dl_open_delegate = RmbDlBarBtn::new(1);
+            let download_open_btn = label_button_create(
+                Some(&mut dl_open_delegate),
+                Some(&CefString::from("打开")),
+            )
+            .expect("create download open button");
+            let mut dl_reveal_delegate = RmbDlBarBtn::new(2);
+            let download_reveal_btn = label_button_create(
+                Some(&mut dl_reveal_delegate),
+                Some(&CefString::from("文件夹")),
+            )
+            .expect("create download reveal button");
+            let mut dl_close_delegate = RmbDlBarBtn::new(3);
+            let download_close_btn = label_button_create(
+                Some(&mut dl_close_delegate),
+                Some(&CefString::from("✕")),
+            )
+            .expect("create download close button");
+            for b in [&download_open_btn, &download_reveal_btn, &download_close_btn] {
+                b.set_font_list(Some(&CefString::from(UI_FONT)));
+                for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+                    b.set_text_color(state, ui_theme::colors().text_active);
+                }
+            }
+            let download_open_chip = make_bar_chip(
+                &download_open_btn,
+                8,
+                2,
+                ui_theme::colors().toolbar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
+            )
+            .expect("create download open chip");
+            let download_reveal_chip = make_bar_chip(
+                &download_reveal_btn,
+                8,
+                2,
+                ui_theme::colors().toolbar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
+            )
+            .expect("create download reveal chip");
+            let download_close_chip = make_bar_chip(
+                &download_close_btn,
+                4,
+                2,
+                ui_theme::colors().toolbar,
+                ui_theme::colors().hover_neutral,
+                ui_theme::colors().pressed_neutral,
+            )
+            .expect("create download close chip");
+            let mut dl_label_view = View::from(&download_label);
+            download_bar.add_child_view(Some(&mut dl_label_view));
+            download_bar_layout.set_flex_for_view(Some(&mut dl_label_view), 1);
+            let mut dl_open_view = View::from(&download_open_chip);
+            download_bar.add_child_view(Some(&mut dl_open_view));
+            let mut dl_reveal_view = View::from(&download_reveal_chip);
+            download_bar.add_child_view(Some(&mut dl_reveal_view));
+            let mut dl_close_view = View::from(&download_close_chip);
+            download_bar.add_child_view(Some(&mut dl_close_view));
+            download_bar.set_visible(0);
             let mut tab_menu_delegate = RmbTabMenuButton::new();
             let tab_menu_button = menu_button_create(
                 Some(&mut tab_menu_delegate),
@@ -15806,6 +16045,11 @@ wrap_browser_process_handler! {
                     find_field: find_field.clone(),
                     find_label: find_label.clone(),
                     find_open: false,
+                    download_bar: download_bar.clone(),
+                    download_label: download_label.clone(),
+                    download_open_btn: download_open_btn.clone(),
+                    download_reveal_btn: download_reveal_btn.clone(),
+                    download_bar_path: String::new(),
                     spaces,
                     active_space: 0,
                     shown_tab: None,
@@ -15854,6 +16098,8 @@ wrap_browser_process_handler! {
             root_layout.set_flex_for_view(Some(&mut content_view), 1);
             let mut overview_flex = View::from(&overview_panel);
             root_layout.set_flex_for_view(Some(&mut overview_flex), 1);
+            let mut download_bar_view = View::from(&download_bar);
+            root.add_child_view(Some(&mut download_bar_view));
 
             let mut window_delegate = RmbWindowDelegate::new(
                 RefCell::new(None),
@@ -17660,5 +17906,23 @@ mod tests {
         let mut hinted = snap_of(7, true, true, false, false, false, false);
         hinted.shield_hint = true;
         assert_eq!(aura_state(&hinted).unwrap().base, aura::COLOR_BUSY);
+    }
+
+    #[test]
+    fn unique_download_path_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("rmb-uniq-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Missing file keeps the plain name.
+        assert_eq!(unique_download_path(&dir, "模板.xlsx"), dir.join("模板.xlsx"));
+        std::fs::write(dir.join("模板.xlsx"), b"a").unwrap();
+        assert_eq!(unique_download_path(&dir, "模板.xlsx"), dir.join("模板 (1).xlsx"));
+        std::fs::write(dir.join("模板 (1).xlsx"), b"b").unwrap();
+        std::fs::write(dir.join("模板 (2).xlsx"), b"c").unwrap();
+        assert_eq!(unique_download_path(&dir, "模板.xlsx"), dir.join("模板 (3).xlsx"));
+        // Names without an extension still get a numbered suffix.
+        std::fs::write(dir.join("README"), b"r").unwrap();
+        assert_eq!(unique_download_path(&dir, "README"), dir.join("README (1)"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

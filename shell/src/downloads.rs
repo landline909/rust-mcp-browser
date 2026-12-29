@@ -62,6 +62,34 @@ pub fn status_text(it: &Item) -> String {
     }
 }
 
+/// One-line text for the bottom download bar (0.7.40): progress while downloading, then
+/// "已下载：…" with the size once complete so a click on a download link never looks silent.
+pub fn bar_text(it: &Item) -> String {
+    match it.state.as_str() {
+        "done" => format!(
+            "已下载：{}（{}）",
+            it.name,
+            human_size(it.total.max(it.received))
+        ),
+        "canceled" => format!("已取消下载：{}", it.name),
+        "interrupted" => format!("下载中断：{}", it.name),
+        "paused" => {
+            if it.total > 0 {
+                format!("已暂停：{}（{}%）", it.name, it.percent)
+            } else {
+                format!("已暂停：{}", it.name)
+            }
+        }
+        _ => {
+            if it.total > 0 {
+                format!("正在下载：{}（{}%）", it.name, it.percent)
+            } else {
+                format!("正在下载：{}（{}）", it.name, human_size(it.received))
+            }
+        }
+    }
+}
+
 /// Insert or replace the record for `item.id`, keeping the newest download first.
 pub fn upsert(list: &mut Vec<Item>, item: Item) {
     if let Some(pos) = list.iter().position(|x| x.id == item.id) {
@@ -97,6 +125,42 @@ mod tests {
             ..it.clone()
         };
         assert_eq!(status_text(&done), "已完成 · 2.0 KB");
+    }
+
+    #[test]
+    fn bar_text_covers_every_state() {
+        let base = Item {
+            id: 1,
+            name: "模板.xlsx".into(),
+            total: 4096,
+            received: 1024,
+            percent: 25,
+            ..Default::default()
+        };
+        assert_eq!(
+            bar_text(&Item { state: "downloading".into(), ..base.clone() }),
+            "正在下载：模板.xlsx（25%）"
+        );
+        assert_eq!(
+            bar_text(&Item { state: "downloading".into(), total: 0, received: 512, ..base.clone() }),
+            "正在下载：模板.xlsx（512 B）"
+        );
+        assert_eq!(
+            bar_text(&Item { state: "done".into(), received: 4096, ..base.clone() }),
+            "已下载：模板.xlsx（4.0 KB）"
+        );
+        assert_eq!(
+            bar_text(&Item { state: "paused".into(), ..base.clone() }),
+            "已暂停：模板.xlsx（25%）"
+        );
+        assert_eq!(
+            bar_text(&Item { state: "interrupted".into(), ..base.clone() }),
+            "下载中断：模板.xlsx"
+        );
+        assert_eq!(
+            bar_text(&Item { state: "canceled".into(), ..base.clone() }),
+            "已取消下载：模板.xlsx"
+        );
     }
 
     #[test]

@@ -710,3 +710,35 @@ python tests/task_semantics.py \
 - shell 单测 **105 passed**（`settings::tests::defaults_and_unknown_values` 补 `agent_popout` 默认 true）；MCP 单测 **6 passed**。
 - `mcp_cold_start.py` / `task_semantics.py` / `task_space_isolation.py` / `smoke.py` 全过（默认开，既有 `op=use` 路径不变）。
 - 隔离探针（临时，已删）：默认开 → 建任务空间（Agent 窗隐藏）→ `op=use` 返回 `{ok:true}` 且窗口可见；真实点击新按钮 → `settings.json` `agent_popout=false` → `op=use` 返回 `{ok:true, silent:true}`；再点 → `agent_popout=true` → `op=use` 恢复弹出。
+
+## 17. 0.7.40：下载可见反馈（底部下载栏）+ 同名文件不覆盖
+
+### 17.1 语义
+
+- 网页触发下载（`<a download>` / 响应头 attachment / `start_download`）时，主窗口底部弹出**下载栏**（root BoxLayout 末尾的 `download_bar`，默认 `visible=0`）：
+  - 下载中：`正在下载：<文件名>（<进度>%）`（未知总大小时显示已下载大小）；此时隐藏「打开」按钮；
+  - 完成：`已下载：<文件名>（<大小>）`，显示「打开」「文件夹」「✕」；
+  - 暂停 / 中断 / 取消：`已暂停：…` / `下载中断：…` / `已取消下载：…`；
+  - 「打开」→ `shell_open(path)`；「文件夹」→ `platform::reveal_in_explorer(path)`；「✕」→ 仅收起下载栏（工具栏下载按钮 / Ctrl+J 仍打开完整下载记录窗口）。
+- 下载栏只显示最近一次下载事件对应的条目（`RmbDownloadBarTask { id, show }`，`on_before_download` 传 `show=true` 强制显示，`on_download_updated` 传 `show=false` 只刷新内容）。
+- **同名不覆盖**：`on_before_download` 用 `unique_download_path(dir, safe_name)` 选目标路径，已存在则依次尝试 `name (1).ext`、`name (2).ext`…；下载记录与下载栏显示最终文件名。下载窗口「重试」在重新下载前删除上次 `interrupted/canceled` 的残留分片，避免留下孤儿文件。
+- 局限：下载栏在主窗口内，Agent 任务窗触发的下载仍需回到主窗口查看（下载记录窗口不变）。
+
+### 17.2 变更文件（0.7.40）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/downloads.rs` | 新增 `bar_text(&Item)`（各状态一行文案）+ 单测 `bar_text_covers_every_state` |
+| `shell/src/main.rs` | `UiHandles` 加 `download_bar/download_label/download_open_btn/download_reveal_btn/download_bar_path`；`RmbDlBarText`、`RmbDlBarBtn`、`download_bar_action`、`schedule_download_bar`、`RmbDownloadBarTask`；`unique_download_path` + 单测；`on_before_download`/`on_download_updated` 接入下载栏并改用最终文件名；`download_action` 重试前清残留分片；主窗口 root 布局末尾加入隐藏的下载栏 |
+| 版本文件 | `Cargo.toml` / `shell/Cargo.toml` / `build-installer.sh` / `rmb-browser.nsi` / `shell/rmb.rc` / 两个 `Cargo.lock` → 0.7.40 |
+| 文档 | `README.md`、本文件 §17、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md` |
+
+### 17.3 验证（0.7.40）
+
+- shell 单测 **107 passed**；MCP 单测 **6 passed**。
+- `mcp_cold_start.py` / `task_semantics.py` / `task_space_isolation.py` / `smoke.py` 全过。
+- 隔离实例（临时 profile + 本地 HTTP 页 + `RMB_DOWNLOAD_DIR`）：
+  - 真实点击 `下载模板` → 底部下载栏出现（先「正在下载：模板.xlsx（100%）」、后「已下载：模板.xlsx（2.0 KB）」+ 打开/文件夹/✕，截图确认）；
+  - 再点一次 → 生成 `模板 (1).xlsx`，原文件未被覆盖；
+  - 真实点击 ✕ → 下载栏收起、页面恢复全高（截图确认）；
+  - 日志 `[rmb-download] updated … state=done valid=1 in_progress=0 complete=1`（小文件完成回调约在数秒内到达）。
