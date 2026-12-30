@@ -16,8 +16,8 @@
 
 use super::*;
 use cef::*;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -221,6 +221,10 @@ enum AttemptEnd {
 }
 
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// HWND of the open login window (0 when there is none).
+static WX_HWND: AtomicIsize = AtomicIsize::new(0);
+/// OAuth callback prefix (scheme://host/path) the open login window is waiting for.
+static WX_PREFIX: Mutex<Option<String>> = Mutex::new(None);
 
 thread_local! {
     static WX_CONTROLLER: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
@@ -252,6 +256,7 @@ pub fn open(qrconnect_url: &str) {
     if OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
+    *WX_PREFIX.lock().unwrap_or_else(|e| e.into_inner()) = callback_prefix(qrconnect_url);
     let dir = profile_dir_now()
         .map(|p| p.join("wx-webview2"))
         .unwrap_or_else(|| std::env::temp_dir().join("rmb-wx-webview2"));
@@ -263,11 +268,40 @@ pub fn open(qrconnect_url: &str) {
             if let Err(err) = run_host(&url, &dir) {
                 rmb_log!("[rmb-wx] login window failed: {err}");
             }
+            *WX_PREFIX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            WX_HWND.store(0, Ordering::SeqCst);
             OPEN.store(false, Ordering::SeqCst);
         });
     if spawned.is_err() {
+        *WX_PREFIX.lock().unwrap_or_else(|e| e.into_inner()) = None;
         OPEN.store(false, Ordering::SeqCst);
         rmb_log!("[rmb-wx] failed to spawn login thread");
+    }
+}
+
+/// The page's own QR code (or any other login path in the tab) reached the OAuth callback URL.
+/// The WebView2 window has done its job and must not linger over the logged-in page, so close it.
+/// Called on the CEF UI thread; `url` is a main-frame navigation of a tab.
+pub fn close_if_callback(url: &str) {
+    let prefix = WX_PREFIX
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+    if !is_callback_url(url, prefix.as_deref()) {
+        return;
+    }
+    let hwnd = WX_HWND.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+    rmb_log!("[rmb-wx] tab reached oauth callback; closing login window");
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd as *mut core::ffi::c_void)),
+            WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+        );
     }
 }
 
@@ -352,6 +386,7 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            WX_HWND.store(0, Ordering::SeqCst);
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -451,6 +486,7 @@ fn run_host_inner(qrconnect_url: &str, data_dir: &PathBuf) -> Result<(), String>
     // Same bull-tile app icon as every other RMB window (otherwise the plain registered class
     // falls back to the generic Windows icon in the caption / Alt+Tab).
     crate::apply_exe_icon(hwnd.0 as isize);
+    WX_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
     // 2. First attempt keeps WebView2's own sandbox; if the renderer cannot start in this process
     // tree (restricted launcher / job), retry once with `--no-sandbox` so the window still works.
@@ -889,7 +925,17 @@ fn run_attempt(
 
 #[cfg(test)]
 mod tests {
-    use super::auto_popup_enabled;
+    use super::{auto_popup_enabled, callback_prefix, is_callback_url};
+
+    #[test]
+    fn callback_prefix_matches_the_oauth_callback_url() {
+        let q = "https://open.weixin.qq.com/connect/qrconnect?appid=wx67b031cd23e5da1b&redirect_uri=https%3A%2F%2Fgkl.supay.tech%2Fes-wx%2Fcallback&response_type=code&scope=snsapi_login&state=abc123&login_type=jssdk&fast_login=0#wechat_redirect";
+        let prefix = callback_prefix(q);
+        assert_eq!(prefix.as_deref(), Some("https://gkl.supay.tech/es-wx/callback"));
+        assert!(is_callback_url("https://gkl.supay.tech/es-wx/callback?code=C&state=abc123", prefix.as_deref()));
+        assert!(!is_callback_url("https://gkl.supay.tech/es-wx/other?code=C", prefix.as_deref()));
+        assert!(!is_callback_url("https://easyshare.supay.tech/", prefix.as_deref()));
+    }
 
     #[test]
     fn quiet_launch_does_not_pop_the_login_window() {

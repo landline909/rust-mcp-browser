@@ -14767,6 +14767,8 @@ wrap_display_handler! {
             if frame.is_main() == 0 {
                 return;
             }
+            #[cfg(windows)]
+            wx_login::close_if_callback(&url.to_string());
             dbg_ui!("[rmb-display] address_change id={} url={:?}", browser.identifier(), url.to_string());
             handle_address_change(browser, &url.to_string());
             maybe_prompt_pending_login(browser.identifier(), &url.to_string(), "address");
