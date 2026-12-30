@@ -845,3 +845,88 @@ dbghelp 栈（UI 线程 tid 34216，主窗 `Chrome_WidgetWin_1`）：
 | `libcef.dll` 等 CEF 运行库 | 自编译 CEF 158（`proprietary_codecs=true ffmpeg_branding=Chrome`）替换官方包 |
 | 版本文件 | `Cargo.toml` / `shell/Cargo.toml` / `installer/build-installer.sh` / `installer/rmb-browser.nsi` / `shell/rmb.rc` / 两个 `Cargo.lock` / `update.json` → 0.7.43 |
 | 文档 | `README.md`、本文件 §20、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md`、`update.json` |
+
+## 21. 0.7.44：空间/任务窗「×」语义（点 × 不再误毁空间）+ 工具栏按钮尺寸修正
+
+### 21.1 现象与根因
+
+- 现象 1：在 AI 任务窗（独立顶层窗，`origin = agent` 的空间）标题栏点 × / Alt+F4，窗口和空间一起被销毁：任务被强行结束、标签全部消失、空间从总览里没了。用户只是想「先关掉这个窗口」，并不是要回收空间。
+- 现象 2：主窗处于某个 Space 视图时点标题栏 ×，整个浏览器直接退出；用户本意通常是「离开这个空间，回总览」。
+- 根因 1：Agent 窗的 × 走 CEF `WindowDelegate::on_window_closing`（**不可取消**）→ `Window::close()` 销毁窗口与 BrowserView，同时触发 `close_space_now` 回收空间——「用户关窗」与「程序化销毁空间」共用同一条销毁路径。
+- 根因 2：主窗自绘关闭按钮 `RmbWinCloseButton` 无条件 `MAIN_WINDOW.close()`，不看当前是否在空间总览。
+- 另（附带回传）：工具栏「显示收藏」眼睛按钮被拉成占满 tab 条的长条——`compute_tab_bar_geom` 里 `drag_idx = n + 4`（实际拖拽占位在 `n + 3`，`n + 4` 是眼睛 chip），弹性宽度给了错误项；加上眼睛 chip 用了 `pad_h = 5`，与其他 chip（2,2）不一致。
+
+### 21.2 行为矩阵（P0 契约）
+
+| # | 操作 | 结果 |
+|---|---|---|
+| A | 点 Agent 任务窗的 ×（含 Alt+F4 / `WM_CLOSE` / `SC_CLOSE`） | 窗口**隐藏不销毁**：BrowserView/页面状态/任务态/标签/卡片角标全部保留；主窗回到「我的空间」总览；点卡片恢复同一个窗口，页面不重载 |
+| A2 | 任务在 Busy / 需要你处理（handoff）时点 Agent 窗 × | 任务**不会**被终止（无 `task_stopped`、任务条不清），隐藏页仍可被 MCP 操作；handoff 角标跨越隐藏/重开保持不变 |
+| B | 主窗在 Space 视图点 × | 回到「我的空间」总览，进程存活，标签保留；点卡片可回到该 Space |
+| B2 | 主窗在总览页点 × | 真正退出浏览器（`rc=0`，隐藏的 Agent 窗随之销毁） |
+| C | 总览卡片小图 × | 仍是「彻底关闭空间」的**唯一 UI 入口**；守卫不变：AI 正在操作时拒绝并顶部提示；最后一个空间不可关（提示「至少保留一个空间」）；卡片小 × 的 `title` 改为「彻底关闭这个空间（会关闭它里面的所有标签）」 |
+| D | AI 操作中点卡片小 × | 拒绝 + 提示；空间与隐藏的 Agent 窗都还在；停止任务后再点才真删（隐藏窗一并销毁） |
+| E | 拖拽撕出的独立窗（detached tab）点 × | 语义不变：只关这个独立窗/它的标签，主窗与空间不动 |
+| F | 程序化销毁：`close_space_now` / `/control/space?op=close` / `browser_task end` / 退出 | 语义不变：真正销毁任务窗并回收空间 |
+| G | 任务条「终止任务」 | 语义不变（只停任务，不关空间） |
+
+不回退 0.7.37（AI 任务窗后台静默）与 0.7.39（「AI任务弹出」开关）的既有行为。
+
+### 21.3 实现
+
+- 新模块 `shell/src/space_close.rs`：
+  - 纯函数决策（跨平台，单测覆盖）：
+    - `main_close_action(overview_open: bool) -> MainCloseAction`（`BackToOverview` / `Quit`），L29；
+    - `agent_window_close_decision(space_alive: bool, closing_for_destroy: bool) -> AgentCloseAction`（`HideAndOverview` / `ReallyClose`），L51。
+  - Win32 子类化（`#[cfg(windows)] pub mod win`）：用 `SetWindowLongPtrW(GWLP_WNDPROC)` 替换主窗与 Agent 窗的 `WNDPROC`（同 `char_lock.rs` 写法），在 CEF `on_window_closing` 之前拦截：
+    - 命中 `WM_CLOSE` 或 `WM_SYSCOMMAND & 0xFFF0 == SC_CLOSE`；
+    - **Agent 窗**：`space_alive`（该 space 仍在 `AGENT_WINDOWS` 里，说明不是 `close_space_now` 先移除再关闭）+ 未 `QUITTING` → 调 `on_agent_user_close(space_id)`、返回 0（吞掉关闭）；否则 `CallWindowProcW` 放行原逻辑；
+    - **主窗**：总览未打开 + 未 `FORCE_MAIN_CLOSE`（`allow_main_close()`）+ 未 `QUITTING` → `on_main_back_to_overview()`、返回 0；总览打开时放行真正退出；
+    - `WM_QUERYENDSESSION` 置 `QUITTING`（系统关机永远不拦）；`WM_NCDESTROY` 时 `unhook` 恢复原 `WNDPROC`；
+    - `hook_main` L169 / `hook_agent` L174 / `unhook` L179 / `set_quitting` L201 / `allow_main_close` L207 / `hook_wnd_proc` L211；`ENTRIES`/`CALLBACKS` 均在 UI 线程访问，不持锁回调。
+  - 关键判断依据：`close_space_now` 先 `AGENT_WINDOWS.remove` 再 `win.close()`（`main.rs` L11927），所以钩子用「`AGENT_WINDOWS` 是否仍含该 space」区分「用户关窗」与「程序化销毁」。
+
+- `shell/src/main.rs`：
+  - `install_space_close_callbacks()`（L3781，`main()` 里在创建任何窗口前调用一次）：把 `agent_space_alive` / `main_overview_open` 状态查询与两个 post 到 UI 线程的 task 注入 `space_close::win::set_callbacks`；回调只投递任务，不做重活。
+  - `hide_agent_window_to_overview(space_id)`（L3812）：`prepare_hidden_window_style(hwnd)` + `ShowWindow(SW_HIDE)`——**只隐藏，绝不 `win.close()`**（`win.close()` 会销毁 BrowserView，页面就丢了）；顺带隐藏 `bubble` / `aura`；延迟调用 `show_main_overview()`；只 `ShowWindow` 该 hwnd，不碰 `Window::close()` 与空间数据、任务状态。
+  - `show_main_overview()`（L3840）：`restore_shown_window_style` + `ShowWindow(SW_RESTORE/SW_SHOW)` + `SetForegroundWindow` + `set_space_overview(true)`。
+  - `RmbAgentUserCloseTask`（L3857）/ `RmbMainBackToOverviewTask`（L3868）：`wrap_task!` 包装，在 UI 线程执行上面两个函数。
+  - Agent 窗：`RmbAgentWindowDelegate::on_window_created` 里 `space_close::win::hook_agent(hwnd, self.space_id)`（L3476）；`on_window_destroyed` 里 `space_close::win::unhook(h)`（L3509）。
+  - 主窗：`init_control_ui` 在 `MAIN_WINDOW_HWND.store` 后 `space_close::win::hook_main(hwnd)`（L4205）；`on_window_closing`（main 分支）首行 `set_quitting()`（L14408），保证真正退出时 Agent 窗的关闭不被误拦成隐藏。
+  - 自绘 × 按钮 `RmbWinCloseButton::on_button_pressed`（L8662）：`match space_close::main_close_action(overview)` → `BackToOverview` 投递 `RmbMainBackToOverviewTask`；`Quit` 才 `win.close()`。标题栏 tooltip 随 `set_space_overview` 在「退出浏览器」/「返回我的空间」之间切换。
+  - `finish_removed_tab` 的 `plan.all_empty` 分支（关掉唯一空间的最后一个标签要退出）：`window.close()` 前 `allow_main_close()`（L12254），保证这条程序化关闭仍真正退出。
+  - 工具栏修复：
+    - `compute_tab_bar_geom`：`drag_idx = n + 3`（L5009，原 `n + 4`）——弹性宽度回到真正的拖拽占位（`[mode][tabs×n][+][tab menu][drag][hide bm][AI popout][Space][-][max][x]` = n+10）；
+    - 眼睛 chip `make_bar_chip(&hide_bm_button, 2, 2, …)`（L16147，原 `pad_h = 5`），与其它 chip 等大（实测 28×28，与火花、▦ 空间按钮一致）；
+    - `update_agent_popout_button`（L4808）：开关 tooltip 改为 `"AI任务弹出"` / `"AI任务隐藏"`；
+    - `overview_page.rs` L383：卡片小 × 的 `title` 改为「彻底关闭这个空间（会关闭它里面的所有标签）」。
+  - 调试 / 测试接口：`/control/spaces`（`RmbSpacesTask`，L3030：每个空间的 `id/name/origin/ownership/tabs/active/taskSpace/agentWindow/agentWindowVisible/agentWindowClosed` + `overviewOpen`）；`/control/dev/ui` 增 `overviewOpen`、`overviewNotice`、`windows`（`dev_windows_json()`，L2971：main / agents / detached 的 hwnd、visible、closed）；`/control/dev/overview` 支持 `op=link&arg=<route>`（走 `RmbOverviewActionTask`，与真实点卡片同一路径）；`/control/dev/open?what=detach`（对活动标签 `detach_tab_now`，L2851）。
+
+### 21.4 验证（0.7.44）
+
+- 新增回归 `tests/space_close_semantics.py`（隔离 profile：CDP 9357 / CTL 9358，用 `PostMessageW(hwnd, WM_CLOSE, 0, 0)` 走真实关闭路径）：A1 / A2 / D1 / A3 / F1 / E1 / B1 / B2 全过，输出 `SPACE CLOSE SEMANTICS OK`。
+  - A1：Agent 窗 × 后窗口 `visible=false, closed=false`，主窗 `overviewOpen=true`，空间/标签/任务态不变；点卡片后同一 hwnd 重新可见，页面 `input` 值、`performance.timeOrigin`、运行中的计数器都保持（页面未重载）。
+  - A2：Busy / handoff 时 × 不产生 `task_stopped`，隐藏页仍能被 MCP `eval`，handoff 角标状态保留。
+  - D1 / A3：AI 操作中卡片小 × 被拒并提示，卡片与隐藏窗还在；停止后卡片小 × 真删（空间数 0、隐藏窗销毁）；最后一个空间不可关。
+  - F1：`browser_task end` 仍回收任务空间与任务窗、状态清零。
+  - E1：tear-off 窗 × 只关该窗，主窗存活。
+  - B1 / B2：Space 视图点主窗 × 回总览（进程活、标签在、点卡片能回去）；总览点 × 进程退出 `rc=0`、隐藏 Agent 窗一并消失。
+- shell 单测 **110 passed**（原 108 + `space_close::tests::main_close_action_matrix` / `agent_window_close_decision_matrix`）；因 wine 缺失，直接运行 `target/x86_64-pc-windows-msvc/release/build/rmb-shell/<hash>/out/rmb_shell-<hash>.exe` 得到 `110 passed; 0 failed`。
+- 工具栏截图 `tests/out/space-close-0.7.44-toolbar.png`：眼睛按钮已缩回 28×28，与火花开关、▦ 空间按钮同尺寸。
+
+### 21.5 已知问题与边界
+
+- 测试中发现既有潜在竞态（**非本次引入、未改代码**）：连续打开两个 data-URL 标签且间隔为 0 秒时偶发 shell 崩溃（`0xC0000005`，ConnectionRefused）；间隔 ≥ 约 1 秒不出现。回归测试里用 `time.sleep(1.5)` 规避，后续单独排查。
+- `space_close::win` 仅在 `#[cfg(windows)]` 编译，Linux 平台 `install_space_close_callbacks` 等为 no-op（`space_close.rs` 纯函数仍参与跨平台单测）。
+- 用户关 Agent 窗只 `ShowWindow(SW_HIDE)`，窗口对象与页面常驻内存（这是「点回来不重载」的前提）。
+
+### 21.6 变更文件（0.7.44）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/space_close.rs`（新） | `MainCloseAction` / `AgentCloseAction` 纯函数决策 + Win32 子类化钩子（`hook_main` / `hook_agent` / `unhook` / 回调）+ 2 条单测 |
+| `shell/src/main.rs` | 关闭钩子接入（主窗 + Agent 窗）、`hide_agent_window_to_overview` / `show_main_overview`、关闭按钮按总览分派、`set_quitting` / `allow_main_close`、工具栏 `drag_idx` 与眼睛 chip 修正、开关 tooltip 改「AI任务弹出 / AI任务隐藏」、`/control/spaces` / `dev/ui` / `dev/overview?op=link` / `dev/open?what=detach` |
+| `shell/src/overview_page.rs` | 卡片小 × 的 `title` 文案「彻底关闭这个空间（会关闭它里面的所有标签）」 |
+| `tests/space_close_semantics.py`（新） | A1 / A2 / D1 / A3 / F1 / E1 / B1 / B2 回归 |
+| 版本文件 | `Cargo.toml` / `shell/Cargo.toml` / `installer/build-installer.sh` / `installer/rmb-browser.nsi` / `shell/rmb.rc` / 两个 `Cargo.lock` / `update.json` → 0.7.44 |
+| 文档 | `README.md`、本文件 §21、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md`、`update.json` |

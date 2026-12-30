@@ -47,6 +47,7 @@ mod x11_linux;
 mod session;
 mod settings;
 mod shield;
+mod space_close;
 mod space_preview;
 mod ui_kit;
 mod ui_theme;
@@ -2397,6 +2398,17 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     let (status, body) = match (method, route) {
         ("GET", "/control/state") => ("200 OK", control_state_json()),
+        // Read-only Space list (0.7.44): ids / names / tab counts / origin / ownership and
+        // whether an AI Space currently owns an Agent window (visible or hidden).
+        ("GET", "/control/spaces") => {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+            let mut task = RmbSpacesTask::new(Some(tx));
+            post_task(ThreadId::UI, Some(&mut task));
+            match rx.recv_timeout(Duration::from_secs(4)) {
+                Ok(json) => ("200 OK", json),
+                Err(_) => ("504 Gateway Timeout", "{\"ok\":false,\"error\":\"spaces request timed out\"}".to_string()),
+            }
+        }
         // Debug-only: visible UI snapshot (address bar text, active Space, panel state).
         ("GET", "/control/dev/ui") if debug_ui() => {
             let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
@@ -2723,13 +2735,17 @@ fn handle_control_http(stream: &mut TcpStream) -> std::io::Result<()> {
         // Debug-only: open / close / refresh the Space overview for automated checks.
         ("POST", "/control/dev/overview") if debug_ui() => {
             let op = query_param(query, "op").unwrap_or_default();
+            let arg = query_param(query, "arg").unwrap_or_default();
+            // `op=link&arg=space/<idx>` / `close/<idx>` feeds the exact route a card / small ×
+            // click on the overview page sends (`RmbOverviewActionTask`), for automated tests.
             let action = match op.as_str() {
-                "close" => "close",
-                "refresh" => "refresh",
-                "diag" => "diag",
-                _ => "open",
+                "close" => "close".to_string(),
+                "refresh" => "refresh".to_string(),
+                "diag" => "diag".to_string(),
+                "link" => arg,
+                _ => "open".to_string(),
             };
-            let mut task = RmbOverviewActionTask::new(action.to_string());
+            let mut task = RmbOverviewActionTask::new(action);
             post_task(ThreadId::UI, Some(&mut task));
             ("200 OK", "{\"ok\":true}".to_string())
         }
@@ -2821,6 +2837,18 @@ wrap_task! {
                 "tab" => {
                     if let Ok(a) = self.arg.parse::<i32>() {
                         tab_menu_do(a);
+                    }
+                }
+                // 0.7.44 test hook: tear the active tab out into its own window (same path as
+                // dragging the tab off the strip), so the close hook regression can close it.
+                "detach" => {
+                    let tab_id = UI.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .and_then(|ui| ui.active_space_ref().and_then(|s| s.active_id))
+                    });
+                    if let Some(id) = tab_id {
+                        detach_tab_now(id, 0, 0);
                     }
                 }
                 other => dbg_ui!("[rmb-dev] unknown open target {other}"),
@@ -2924,6 +2952,133 @@ wrap_task! {
     }
 }
 
+/// Native WS_VISIBLE bit of an HWND (0 on non-Windows / invalid handles).
+fn window_visible_flag(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        hwnd != 0
+            && unsafe { IsWindowVisible(hwnd as windows_sys::Win32::Foundation::HWND) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+/// 0.7.44 (debug-only): live applies of the main window + Agent task windows + torn-off tab
+/// windows, for the close-semantics regression (`/control/dev/ui`).
+fn dev_windows_json() -> serde_json::Value {
+    let main_hwnd = MAIN_WINDOW_HWND.load(Ordering::Relaxed);
+    let agents: Vec<serde_json::Value> = AGENT_WINDOWS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .map(|w| {
+                let hwnd = w
+                    .window
+                    .as_ref()
+                    .map(|win| window_handle_id(win))
+                    .unwrap_or(0);
+                let closed = w
+                    .window
+                    .as_ref()
+                    .map(|win| win.is_closed() != 0)
+                    .unwrap_or(true);
+                serde_json::json!({
+                    "space": w.space_id,
+                    "hwnd": hwnd,
+                    "visible": window_visible_flag(hwnd),
+                    "closed": closed,
+                })
+            })
+            .collect()
+    });
+    let detached: Vec<serde_json::Value> = DETACHED.with(|cell| {
+        cell.borrow()
+            .iter()
+            .filter(|d| d.agent_space.is_none())
+            .map(|d| {
+                let hwnd = d
+                    .window
+                    .as_ref()
+                    .map(|win| window_handle_id(win))
+                    .unwrap_or(0);
+                let closed = d
+                    .window
+                    .as_ref()
+                    .map(|win| win.is_closed() != 0)
+                    .unwrap_or(true);
+                serde_json::json!({
+                    "dwId": d.dw_id,
+                    "hwnd": hwnd,
+                    "visible": window_visible_flag(hwnd),
+                    "closed": closed,
+                    "title": d.title,
+                })
+            })
+            .collect()
+    });
+    serde_json::json!({
+        "main": { "hwnd": main_hwnd, "visible": window_visible_flag(main_hwnd) },
+        "agents": agents,
+        "detached": detached,
+    })
+}
+
+// 0.7.44: snapshot of the Spaces for `GET /control/spaces` (UI thread).
+wrap_task! {
+    struct RmbSpacesTask {
+        reply: Option<std::sync::mpsc::SyncSender<String>>,
+    }
+    impl Task {
+        fn execute(&self) {
+            let snap = control_snapshot();
+            let payload = UI.with(|cell| {
+                let borrow = cell.borrow();
+                let Some(ui) = borrow.as_ref() else {
+                    return serde_json::json!({ "ok": false });
+                };
+                let spaces: Vec<serde_json::Value> = ui
+                    .spaces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let (hwnd, closed) = AGENT_WINDOWS.with(|c| {
+                            c.borrow()
+                                .iter()
+                                .find(|w| w.space_id == s.id)
+                                .and_then(|w| w.window.as_ref())
+                                .map(|win| (window_handle_id(win), win.is_closed() != 0))
+                                .unwrap_or((0, true))
+                        });
+                        serde_json::json!({
+                            "index": i,
+                            "id": s.id,
+                            "name": s.name,
+                            "origin": s.origin,
+                            "ownership": s.ownership,
+                            "tabs": s.tabs.len(),
+                            "active": i == ui.active_space,
+                            "taskSpace": s.id == snap.task_space,
+                            "agentWindow": hwnd,
+                            "agentWindowVisible": window_visible_flag(hwnd),
+                            "agentWindowClosed": closed,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "ok": true,
+                    "overviewOpen": ui.overview_open,
+                    "spaces": spaces,
+                })
+            });
+            if let Some(tx) = &self.reply {
+                let _ = tx.send(payload.to_string());
+            }
+        }
+    }
+}
+
 wrap_task! {
     struct RmbDevUiTask {
         reply: Option<std::sync::mpsc::SyncSender<String>>,
@@ -2948,6 +3103,11 @@ wrap_task! {
                     "space": space,
                     "shown": ui.shown_tab,
                     "panelOpen": ui.panel_open,
+                    // 0.7.44: overview state + native window handles for the close-semantics
+                    // regression (debug-only endpoint, `RMB_DEBUG_UI=1`).
+                    "overviewOpen": ui.overview_open,
+                    "overviewNotice": overview_notice(),
+                    "windows": dev_windows_json(),
                 }))
             });
             let payload = payload
@@ -3310,6 +3470,10 @@ wrap_window_delegate! {
             let hwnd = window_handle_id(window);
             #[cfg(windows)]
             self.hwnd.set(hwnd);
+            // 0.7.44: intercept the user closing this task window (× / Alt+F4): hide instead
+            // of destroying; programmatic closes (Space gone) still go through.
+            #[cfg(windows)]
+            crate::space_close::win::hook_agent(hwnd, self.space_id);
             #[cfg(windows)]
             let prev_fg = unsafe { GetForegroundWindow() };
             #[cfg(windows)]
@@ -3342,6 +3506,7 @@ wrap_window_delegate! {
             #[cfg(windows)]
             {
                 let h = self.hwnd.get();
+                crate::space_close::win::unhook(h);
                 crate::pill::detach(h);
                 crate::aura::detach(h);
                 crate::rebind_pill_to_main();
@@ -3608,6 +3773,105 @@ fn focus_agent_window(space_id: u64) -> bool {
         windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
     }
     true
+}
+
+/// 0.7.44: wire the Win32 close hooks to the shell's state (idempotent). Registered once in
+/// `main()` before any window exists; the hook itself only posts UI tasks.
+#[cfg(windows)]
+fn install_space_close_callbacks() {
+    space_close::win::set_callbacks(space_close::win::Callbacks {
+        agent_space_alive: |id| {
+            AGENT_WINDOWS.with(|cell| cell.borrow().iter().any(|w| w.space_id == id))
+        },
+        main_overview_open: || {
+            UI.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|ui| ui.overview_open)
+                    .unwrap_or(false)
+            })
+        },
+        on_agent_user_close: |id| {
+            let mut task = RmbAgentUserCloseTask::new(id);
+            post_task(ThreadId::UI, Some(&mut task));
+        },
+        on_main_back_to_overview: || {
+            let mut task = RmbMainBackToOverviewTask::new();
+            post_task(ThreadId::UI, Some(&mut task));
+        },
+    });
+}
+
+#[cfg(not(windows))]
+fn install_space_close_callbacks() {}
+
+/// 0.7.44: hide an Agent task window without destroying it (user clicked its × / Alt+F4).
+/// The window object, its BrowserView and the page stay alive; the main window comes to the
+/// front showing 「我的空间」. This is `ShowWindow(SW_HIDE)` only — never `win.close()`, which
+/// would take the BrowserView with it.
+fn hide_agent_window_to_overview(space_id: u64) {
+    #[cfg(windows)]
+    {
+        let hwnd = AGENT_WINDOWS.with(|cell| {
+            cell.borrow()
+                .iter()
+                .find(|w| w.space_id == space_id)
+                .and_then(|w| w.window.as_ref())
+                .map(|w| window_handle_id(w))
+                .unwrap_or(0)
+        });
+        if hwnd != 0 {
+            unsafe {
+                let h = hwnd as windows_sys::Win32::Foundation::HWND;
+                prepare_hidden_window_style(hwnd);
+                ShowWindow(h, SW_HIDE);
+            }
+            bubble::hide_action();
+            bubble::hide_hint();
+            aura::hide();
+        }
+    }
+    dbg_ui!("[rmb-space] user closed agent window space={space_id}: hidden, back to overview");
+    show_main_overview();
+}
+
+/// 0.7.44: bring the main window back to the Space overview (used when a user close of an
+/// Agent task window or of the main window in a Space view means "leave this view").
+fn show_main_overview() {
+    #[cfg(windows)]
+    if let Some(h) = main_window_hwnd() {
+        unsafe {
+            restore_shown_window_style(h as isize);
+            if IsIconic(h) != 0 {
+                ShowWindow(h, SW_RESTORE);
+            } else if IsWindowVisible(h) == 0 {
+                ShowWindow(h, windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW);
+            }
+            windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
+        }
+    }
+    set_space_overview(true);
+}
+
+wrap_task! {
+    struct RmbAgentUserCloseTask {
+        space_id: u64,
+    }
+    impl Task {
+        fn execute(&self) {
+            hide_agent_window_to_overview(self.space_id);
+        }
+    }
+}
+
+wrap_task! {
+    struct RmbMainBackToOverviewTask {}
+    impl Task {
+        fn execute(&self) {
+            dbg_ui!("[rmb-window] user closed main window in a Space view: back to overview");
+            show_main_overview();
+        }
+    }
 }
 
 /// Ensure the Agent window for `space_id` exists (creates it for an origin=agent Space).
@@ -3935,6 +4199,10 @@ pub(crate) fn apply_window_icon(_window: &Window) {}
 fn init_control_ui(window: &mut Window) -> Option<()> {
     let hwnd = window_handle_id(window);
     MAIN_WINDOW_HWND.store(hwnd, Ordering::Relaxed);
+    // 0.7.44: a user close (Alt+F4 / WM_CLOSE / the custom ×) in a Space view goes back to
+    // the overview; only closing from the overview really quits.
+    #[cfg(windows)]
+    crate::space_close::win::hook_main(hwnd);
     apply_exe_icon(hwnd);
     pill::init(hwnd, pill_action);
     bubble::init(hwnd);
@@ -4545,9 +4813,9 @@ fn update_agent_popout_button(ui: &UiHandles) {
         set_icon_states(&ui.agent_popout_button, 0xE8A7, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
     }
     ui.agent_popout_button.set_tooltip_text(Some(&CefString::from(if on {
-        "AI 任务弹出：开（/control/space?op=use 会直接弹出任务窗）"
+        "AI任务弹出"
     } else {
-        "AI 任务弹出：关（Agent 任务全部在空间内静默，op=use 不弹出）"
+        "AI任务隐藏"
     })));
 }
 
@@ -4735,7 +5003,10 @@ fn compute_tab_bar_geom(ui: &UiHandles) -> Option<TabBarGeom> {
     if count != n + 10 {
         return None;
     }
-    let drag_idx = n + 4;
+    // 0.7.44: [mode][tabs x n][+][tab menu][drag][hide bm][AI popout][Space][-][max][x]
+    // => drag is at n + 3 (it was n + 4, which handed the flex width to the eye chip and made
+    // the bookmarks-bar toggle stretch into a long bar across the tab strip).
+    let drag_idx = n + 3;
     let mut fixed_pref: Vec<(i32, i32, i32)> = Vec::new(); // (child idx, w, h)
     let mut fixed_w = 0i32;
     for i in 0..count {
@@ -7636,6 +7907,13 @@ fn set_space_overview(open: bool) {
         }
         rebuild_tab_bar(ui);
         update_tab_styles(ui);
+        // 0.7.44: the main × means "back to the overview" in a Space view and "quit" on the
+        // overview itself.
+        ui.win_close_button.set_tooltip_text(Some(&CefString::from(if open {
+            "退出浏览器"
+        } else {
+            "返回我的空间"
+        })));
         true
     });
     if !changed {
@@ -8373,11 +8651,27 @@ wrap_button_delegate! {
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            MAIN_WINDOW.with(|cell| {
-                if let Some(win) = cell.borrow().as_ref() {
-                    win.close();
-                }
+            // 0.7.44: × in a Space view = back to 「我的空间」 overview; × on the overview
+            // itself is the real "quit the browser".
+            let overview = UI.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|ui| ui.overview_open)
+                    .unwrap_or(false)
             });
+            match space_close::main_close_action(overview) {
+                space_close::MainCloseAction::BackToOverview => {
+                    let mut task = RmbMainBackToOverviewTask::new();
+                    post_task(ThreadId::UI, Some(&mut task));
+                }
+                space_close::MainCloseAction::Quit => {
+                    MAIN_WINDOW.with(|cell| {
+                        if let Some(win) = cell.borrow().as_ref() {
+                            win.close();
+                        }
+                    });
+                }
+            }
         }
     }
 }
@@ -11954,6 +12248,10 @@ fn finish_removed_tab(plan: RemovePlan, close_browser: bool) {
         // Only one Space and its last tab was closed: this is the user's own "close window".
         if let Some(window) = plan.window.as_ref() {
             if window.is_closed() == 0 {
+                // 0.7.44: closing the last tab is an explicit quit, not the "back to
+                // overview" close rule.
+                #[cfg(windows)]
+                crate::space_close::win::allow_main_close();
                 window.close();
             }
         }
@@ -14104,6 +14402,10 @@ wrap_window_delegate! {
         fn on_window_closing(&self, _window: Option<&mut Window>) {
             dbg_ui!("[rmb-window] on_window_closing main={}", self.root.borrow().is_some());
             if self.root.borrow().is_some() {
+                // 0.7.44: a real close of the main window is in progress — never let the
+                // Agent-window close hook turn a quitting teardown into "hide".
+                #[cfg(windows)]
+                crate::space_close::win::set_quitting();
                 // Main window is going away; close helper windows and stop tab bookkeeping
                 // before CEF tears browsers down.
                 close_vault_window();
@@ -15844,7 +16146,7 @@ wrap_browser_process_handler! {
             set_icon_states(&hide_bm_button, 0xED1A, ICON_GRAY, ICON_DARK, ICON_DARK, 16);
             let hide_bm_chip = make_bar_chip(
                 &hide_bm_button,
-                5,
+                2,
                 2,
                 ui_theme::colors().tab_bar,
                 ui_theme::colors().hover_neutral,
@@ -15918,7 +16220,7 @@ wrap_browser_process_handler! {
             let win_close_button =
                 label_button_create(Some(&mut wclose_delegate), Some(&CefString::from("")))
                     .expect("create close button");
-            win_close_button.set_tooltip_text(Some(&CefString::from("关闭")));
+            win_close_button.set_tooltip_text(Some(&CefString::from("返回我的空间")));
             set_icon_states(&win_close_button, 0xE8BB, ICON_GRAY, ICON_WHITE, ICON_WHITE, 16);
             let win_close_chip = make_bar_chip(
                 &win_close_button,
@@ -17457,6 +17759,8 @@ fn main() {
     // Dark theme: opt native Win32 controls (classic scrollbars, menus) into dark mode
     // before any window exists (no-op in light mode / where uxtheme lacks the ordinals).
     ui_kit::enable_dark_controls_early();
+    // 0.7.44: Win32 close hooks (main window × -> overview; Agent task window × -> hide).
+    install_space_close_callbacks();
     // Applies to every process (also the CEF helpers that re-enter this main).
     #[cfg(windows)]
     crash_guard::install(&data_dir);

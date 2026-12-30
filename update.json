@@ -1,9 +1,9 @@
 {
-  "version": "0.7.43",
-  "url": "https://rmb.supay.tech/RMBrowser-Setup-0.7.43.exe",
-  "file": "Z:/AI工具推荐/rmb浏览器/RMBrowser-Setup-0.7.43.exe",
-  "sha256": "8b7f984ddf1c9217bf4c94a8d2b5e7fdbc57cec5d8b49b6e6d667cfca313856b",
-  "size": 152265128,
+  "version": "0.7.44",
+  "url": "https://rmb.supay.tech/RMBrowser-Setup-0.7.44.exe",
+  "file": "Z:/AI工具推荐/rmb浏览器/RMBrowser-Setup-0.7.44.exe",
+  "sha256": "dbb776c82e048f6f1256894c0d4f9c3ab308f8e71116e578d1d90dec4594d517",
+  "size": 152257914,
   "page": "https://rmb.supay.tech/rmb/",
-  "notes": "更新内容：\n- 支持网页视频播放：内置 Chromium 158 内核开启 H.264 / AAC（MP4）专有编解码器，网页里的 MP4 视频（H.264 画面 + AAC 音频）现在可以直接播放，MSE（H.264/AAC）也可用；\n- 其余功能同 0.7.42（修复下载提示卡片点「打开」卡死等）。"
+  "notes": "更新内容：\n- 空间/任务窗「×」语义修正：点 AI 任务窗的 ×（或 Alt+F4）只会隐藏窗口、主窗回到「我的空间」总览，任务、标签、页面状态全部保留，点卡片打开还是同一个窗口且页面不重载；\n- 主窗在空间视图点 × 改为回到总览，在总览页点 × 才真正退出；总览卡片小图 × 仍是彻底关闭空间的唯一入口（AI 操作中拒绝并提示、最后一个空间不可关）；\n- 修复工具栏收藏栏开关（眼睛图标）按钮被拉成长条，现与火花开关、▦ 空间按钮同尺寸；开关提示改为「AI任务弹出」/「AI任务隐藏」。"
 }

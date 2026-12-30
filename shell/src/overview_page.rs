@@ -380,7 +380,7 @@ pub fn render_with(spaces: &[OverviewSpace], _ai_status: &str, notice: &str) -> 
         let owner_cls = if !owner_badge.is_empty() { " has-owner" } else { "" };
         let close_link = if can_close {
             format!(
-                r#"<a class="x" href="rmb-overview://close/{slot}" title="关闭这个空间（会关闭它里面的标签）" aria-label="关闭空间 {name}" draggable="false">{close}</a>"#,
+                r#"<a class="x" href="rmb-overview://close/{slot}" title="彻底关闭这个空间（会关闭它里面的所有标签）" aria-label="关闭空间 {name}" draggable="false">{close}</a>"#,
                 slot = s.index, name = name, close = CLOSE_SVG,
             )
         } else {
