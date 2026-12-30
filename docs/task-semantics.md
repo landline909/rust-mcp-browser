@@ -930,3 +930,37 @@ dbghelp 栈（UI 线程 tid 34216，主窗 `Chrome_WidgetWin_1`）：
 | `tests/space_close_semantics.py`（新） | A1 / A2 / D1 / A3 / F1 / E1 / B1 / B2 回归 |
 | 版本文件 | `Cargo.toml` / `shell/Cargo.toml` / `installer/build-installer.sh` / `installer/rmb-browser.nsi` / `shell/rmb.rc` / 两个 `Cargo.lock` / `update.json` → 0.7.44 |
 | 文档 | `README.md`、本文件 §21、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md`、`update.json` |
+
+
+## 22. 0.7.45：已登录后自动关闭「微信登录」WebView2 小窗
+
+### 22.1 现象与根因
+
+- 现象：在管理控台（`https://easyshare.supay.tech`）等内嵌 `open.weixin.qq.com/connect/qrconnect` 的登录页上，扫**页面里的二维码**登录成功后，「微信登录 - RM浏览器」小窗（独立 Win32 窗 `RmbWxLoginWnd`，WebView2 内核，356×563）仍挂在已登录页面上不消失；登录页上出现两个二维码（页面 iframe 一个 + 小窗一个）。
+- 根因：`shell/src/wx_login.rs` 的小窗只在**它自己**的 WebView2 内走到 OAuth 回调（`NavigationStarting` / `NewWindowRequested` 命中 `callback_prefix` → `deliver()` → `WM_CLOSE`）或被用户手动关闭时才关。扫页面自带二维码时回调发生在 CEF 标签页（如 `https://gkl.supay.tech/es-wx/callback` → 303 → 管理控台），小窗不知道已登录。该行为自 0.7.8 引入小窗即存在；0.7.13（牛标图标）、0.7.14（加载完成才显示 + `--no-sandbox` 回退）、0.7.15（`--hidden` 静默启动不弹）、0.7.26、0.7.29（356×563）只改显示时机与尺寸。
+- 12-29 的站点侧 `fast_login: 0` 属误修：关不掉小窗，只把小窗里的「微信快捷登录」卡片关掉；0.7.45 同步撤回。
+
+### 22.2 修复
+
+- `wx_login.rs`：新增 `WX_HWND: AtomicIsize`（当前小窗 HWND）、`WX_PREFIX: Mutex<Option<String>>`（= `callback_prefix(qrconnect_url)`，即 `redirect_uri` 的 scheme://host/path）。`open()` 记前缀；`run_host_inner` 建窗后记 HWND；`WM_DESTROY` / 线程退出清零。
+- 新增 `close_if_callback(url: &str)`：前缀匹配（`is_callback_url`）且 `WX_HWND != 0` 时 `PostMessageW(hwnd, WM_CLOSE, 0, 0)`，日志 `[rmb-wx] tab reached oauth callback; closing login window`。
+- `main.rs`：`RmbRequestHandler::on_address_change` 在 `frame.is_main() != 0` 之后 `#[cfg(windows)] wx_login::close_if_callback(&url.to_string());`。
+- 小窗自身路径不变（`deliver()` 照常投递回调并关闭）；手动关闭照常。
+
+### 22.3 验证（0.7.45）
+
+- 单测 `wx_login::tests::callback_prefix_matches_the_oauth_callback_url`；shell 单测 **111 passed**。
+- 腾讯云登录页（`https://cloud.tencent.com/login`，隔离 profile，`RMB_REMOTE_DEBUG_PORT=9360` / `RMB_CONTROL_PORT=9361` / `RMB_WX_LOGIN_SHOW=1`，release `rmb-shell.exe --show --url=https://cloud.tencent.com/login`，脚本 `D:/cef-build/escheck/wx_probe.py`）：
+  - 页面载入后 `RmbWxLoginWnd` 弹出且可见（`IsWindowVisible=1`），日志 `callback prefix = Some("https://cloud.tencent.com/login/callback")`；首轮 WebView2 渲染进程失败后 `--no-sandbox` 重试成功（`navigation completed success=true`）。
+  - CDP `Page.navigate` 让标签页主框架到 `https://cloud.tencent.com/login/callback?code=TESTCODE123&state=SYNTHETIC` → `FindWindowW("RmbWxLoginWnd")` 0.3 s 内为空，日志 `[rmb-wx] tab reached oauth callback; closing login window`、`[rmb-wx] login window closed`。
+  - 截图 `D:/cef-build/escheck/tencent_tab.png`（腾讯云登录页，二维码正常渲染）。
+- `RMBrowser-Setup-0.7.45.exe` 152,264,788 B，sha256 `58c86955490a3144309f6fc19421947b8c7a49caae8a22cf110bf113dbbe8af3`。
+
+### 22.4 变更文件（0.7.45）
+
+| 文件 | 改动 |
+|---|---|
+| `shell/src/wx_login.rs` | `WX_HWND` / `WX_PREFIX`、`close_if_callback`、`WM_DESTROY` 清理、单测 `callback_prefix_matches_the_oauth_callback_url` |
+| `shell/src/main.rs` | `on_address_change` 主框架调用 `wx_login::close_if_callback` |
+| 版本文件 | `Cargo.toml` / `shell/Cargo.toml` / `installer/build-installer.sh` / `installer/rmb-browser.nsi` / `shell/rmb.rc` / 两个 `Cargo.lock` / `update.json` → 0.7.45 |
+| 文档 | `README.md`、本文件 §22、`docs/RMB浏览器-安装与使用.txt`、`skills/rmb-browser/SKILL.md`、`shell/README.md`、`update.json` |
